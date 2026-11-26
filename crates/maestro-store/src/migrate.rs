@@ -4,7 +4,9 @@ use maestro_core::{ErrorCode, MaestroError, Profile, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
 const SCHEMA_V1: &str = include_str!("schema_v1.sql");
+const SCHEMA_V2: &str = include_str!("schema_v2.sql");
 const SCHEMA_VERSION_V1: &str = "1";
+const SCHEMA_VERSION_V2: &str = "2";
 
 pub(crate) fn store_err(err: impl fmt::Display) -> MaestroError {
     MaestroError::new(ErrorCode::StoreError, err.to_string())
@@ -39,6 +41,7 @@ pub(crate) fn init_or_verify(conn: &mut Connection, profile: Profile) -> Result<
             params![SCHEMA_VERSION_V1, profile.as_str()],
         )
         .map_err(store_err)?;
+        tx.execute_batch(SCHEMA_V2).map_err(store_err)?;
     } else {
         let stored_profile: Option<String> = tx
             .query_row("SELECT value FROM meta WHERE key = 'profile'", [], |row| {
@@ -73,7 +76,10 @@ pub(crate) fn init_or_verify(conn: &mut Connection, profile: Profile) -> Result<
             .map_err(store_err)?;
 
         match stored_version.as_deref() {
-            Some(SCHEMA_VERSION_V1) => {}
+            Some(SCHEMA_VERSION_V1) => {
+                tx.execute_batch(SCHEMA_V2).map_err(store_err)?;
+            }
+            Some(SCHEMA_VERSION_V2) => {}
             Some(other) => {
                 return Err(MaestroError::new(
                     ErrorCode::StoreError,
@@ -90,4 +96,25 @@ pub(crate) fn init_or_verify(conn: &mut Connection, profile: Profile) -> Result<
     }
 
     tx.commit().map_err(store_err)
+}
+
+pub(crate) fn read_schema_version(conn: &Connection) -> Result<u32> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(store_err)?;
+
+    let raw = raw.ok_or_else(|| {
+        MaestroError::new(
+            ErrorCode::StoreError,
+            "missing 'schema_version' entry in meta table",
+        )
+    })?;
+
+    raw.parse::<u32>()
+        .map_err(|e| store_err(format!("invalid schema_version '{raw}': {e}")))
 }
