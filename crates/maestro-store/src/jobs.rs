@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use maestro_core::{ErrorCode, JobId, JobStatus, MaestroError, ProjectId, Result};
+use maestro_core::{job_transition, ErrorCode, JobId, JobStatus, MaestroError, ProjectId, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::migrate::store_err;
@@ -13,30 +13,55 @@ pub struct JobRow {
     pub status: JobStatus,
     pub created_ms: i64,
     pub updated_ms: i64,
+    pub runner_pid: Option<u32>,
+    pub heartbeat_ms: Option<i64>,
 }
 
-pub(crate) fn is_valid_transition(from: JobStatus, to: JobStatus) -> bool {
-    matches!(
-        (from, to),
-        (JobStatus::Queued, JobStatus::Running)
-            | (
-                JobStatus::Running,
-                JobStatus::WaitingApproval
-                    | JobStatus::Verifying
-                    | JobStatus::Done
-                    | JobStatus::Blocked
-                    | JobStatus::Cancelled
-            )
-            | (
-                JobStatus::WaitingApproval,
-                JobStatus::Running | JobStatus::Blocked | JobStatus::Cancelled
-            )
-            | (
-                JobStatus::Verifying,
-                JobStatus::Done | JobStatus::Blocked | JobStatus::Running
-            )
-            | (JobStatus::Blocked, JobStatus::Queued | JobStatus::Cancelled)
-    )
+type RawJobTuple = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    Option<i64>,
+    Option<i64>,
+);
+
+fn row_to_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawJobTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+    ))
+}
+
+fn tuple_to_job_row(tuple: RawJobTuple) -> Result<JobRow> {
+    let (
+        job_raw,
+        project_raw,
+        workflow,
+        status_raw,
+        created_ms,
+        updated_ms,
+        runner_pid,
+        heartbeat_ms,
+    ) = tuple;
+    Ok(JobRow {
+        job: JobId::new(job_raw)?,
+        project: ProjectId::new(project_raw)?,
+        workflow,
+        status: JobStatus::from_str(&status_raw)?,
+        created_ms,
+        updated_ms,
+        runner_pid: runner_pid.and_then(|v| u32::try_from(v).ok()),
+        heartbeat_ms,
+    })
 }
 
 pub(crate) fn insert_job(
@@ -62,6 +87,48 @@ pub(crate) fn insert_job(
     Ok(())
 }
 
+pub(crate) fn insert_job_with_runner(
+    tx: &Transaction<'_>,
+    project: &ProjectId,
+    job: &JobId,
+    workflow: &str,
+    pid: u32,
+    ts_ms: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO jobs (job_id, project_id, workflow, status, created_ms, updated_ms, runner_pid, heartbeat_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            job.as_str(),
+            project.as_str(),
+            workflow,
+            JobStatus::Queued.as_str(),
+            ts_ms,
+            ts_ms,
+            i64::from(pid),
+            ts_ms,
+        ],
+    )
+    .map_err(store_err)?;
+    Ok(())
+}
+
+pub(crate) fn update_heartbeat(conn: &Connection, job: &JobId, pid: u32, ts_ms: i64) -> Result<()> {
+    let updated = conn
+        .execute(
+            "UPDATE jobs SET runner_pid = ?1, heartbeat_ms = ?2 WHERE job_id = ?3",
+            params![i64::from(pid), ts_ms, job.as_str()],
+        )
+        .map_err(store_err)?;
+    if updated == 0 {
+        return Err(MaestroError::new(
+            ErrorCode::StoreError,
+            format!("cannot update heartbeat for unknown job '{job}'"),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_status_change(
     tx: &Transaction<'_>,
     job: &JobId,
@@ -69,12 +136,7 @@ pub(crate) fn apply_status_change(
     to: JobStatus,
     ts_ms: i64,
 ) -> Result<()> {
-    if !is_valid_transition(from, to) {
-        return Err(MaestroError::new(
-            ErrorCode::WorkflowInvalid,
-            format!("invalid job status transition: {from} -> {to}"),
-        ));
-    }
+    job_transition(from, to)?;
 
     let current_raw: Option<String> = tx
         .query_row(
@@ -114,33 +176,85 @@ pub(crate) fn apply_status_change(
 pub(crate) fn get_job(conn: &Connection, job: &JobId) -> Result<Option<JobRow>> {
     let row = conn
         .query_row(
-            "SELECT job_id, project_id, workflow, status, created_ms, updated_ms
+            "SELECT job_id, project_id, workflow, status, created_ms, updated_ms, runner_pid, heartbeat_ms
              FROM jobs WHERE job_id = ?1",
             params![job.as_str()],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            },
+            row_to_tuple,
         )
         .optional()
         .map_err(store_err)?;
 
-    let Some((job_raw, project_raw, workflow, status_raw, created_ms, updated_ms)) = row else {
-        return Ok(None);
-    };
+    row.map(tuple_to_job_row).transpose()
+}
 
-    Ok(Some(JobRow {
-        job: JobId::new(job_raw)?,
-        project: ProjectId::new(project_raw)?,
-        workflow,
-        status: JobStatus::from_str(&status_raw)?,
-        created_ms,
-        updated_ms,
-    }))
+pub(crate) fn list_stale_jobs(
+    conn: &Connection,
+    now_ms: i64,
+    stale_after_ms: i64,
+) -> Result<Vec<JobRow>> {
+    let cutoff_ms = now_ms.saturating_sub(stale_after_ms);
+    let mut stmt = conn
+        .prepare(
+            "SELECT job_id, project_id, workflow, status, created_ms, updated_ms, runner_pid, heartbeat_ms
+             FROM jobs
+             WHERE status IN ('queued', 'running', 'waiting_approval', 'verifying')
+               AND heartbeat_ms IS NOT NULL
+               AND heartbeat_ms < ?1
+             ORDER BY created_ms ASC, job_id ASC",
+        )
+        .map_err(store_err)?;
+
+    let rows = stmt
+        .query_map(params![cutoff_ms], row_to_tuple)
+        .map_err(store_err)?;
+
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(tuple_to_job_row(item.map_err(store_err)?)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_jobs(
+    conn: &Connection,
+    project: Option<&ProjectId>,
+    limit: usize,
+) -> Result<Vec<JobRow>> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut out = Vec::new();
+
+    if let Some(proj) = project {
+        let mut stmt = conn
+            .prepare(
+                "SELECT job_id, project_id, workflow, status, created_ms, updated_ms, runner_pid, heartbeat_ms
+                 FROM jobs
+                 WHERE project_id = ?1
+                 ORDER BY created_ms DESC, job_id DESC
+                 LIMIT ?2",
+            )
+            .map_err(store_err)?;
+        let rows = stmt
+            .query_map(params![proj.as_str(), limit_i64], row_to_tuple)
+            .map_err(store_err)?;
+        for item in rows {
+            out.push(tuple_to_job_row(item.map_err(store_err)?)?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT job_id, project_id, workflow, status, created_ms, updated_ms, runner_pid, heartbeat_ms
+                 FROM jobs
+                 ORDER BY created_ms DESC, job_id DESC
+                 LIMIT ?1",
+            )
+            .map_err(store_err)?;
+        let rows = stmt
+            .query_map(params![limit_i64], row_to_tuple)
+            .map_err(store_err)?;
+        for item in rows {
+            out.push(tuple_to_job_row(item.map_err(store_err)?)?);
+        }
+    }
+
+    Ok(out)
 }

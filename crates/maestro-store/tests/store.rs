@@ -40,7 +40,7 @@ fn env(
 }
 
 #[test]
-fn open_creates_schema_v1_and_meta_profile() {
+fn open_creates_current_schema_and_meta_profile() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("maestro.sqlite");
     let store = Store::open(&db_path, Profile::Personal).unwrap();
@@ -61,7 +61,7 @@ fn open_creates_schema_v1_and_meta_profile() {
         })
         .unwrap();
 
-    assert_eq!(version, "1");
+    assert_eq!(version, "2");
     assert_eq!(profile, "personal");
 
     for table in ["meta", "events", "jobs", "agent_sessions"] {

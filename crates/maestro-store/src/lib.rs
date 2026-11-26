@@ -1,19 +1,26 @@
+mod approvals;
+mod controls;
 mod events;
+mod idempotency;
 mod jobs;
 mod migrate;
 mod sessions;
+mod steps;
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use maestro_core::{
-    now_ms, truncate_log_line, AgentKind, ErrorCode, Event, EventEnvelope, EventSink, JobId,
+    now_ms, truncate_log_line, AgentKind, Control, ControlOrigin, ControlQueue, ControlRow,
+    ErrorCode, Event, EventEnvelope, EventSink, IdempotencyLedger, IdempotencyState, JobId,
     MaestroError, Profile, ProjectId, Result, SessionRegistry, StepId, LOG_LINE_MAX_CHARS,
 };
 use rusqlite::Connection;
 
+pub use approvals::{ApprovalRow, ApprovalStatus};
 pub use jobs::JobRow;
 use migrate::store_err;
+pub use steps::StepRow;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -50,6 +57,11 @@ impl Store {
         self.profile
     }
 
+    pub fn schema_version(&self) -> Result<u32> {
+        let conn = self.lock_conn()?;
+        migrate::read_schema_version(&conn)
+    }
+
     fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>> {
         self.conn
             .lock()
@@ -79,9 +91,68 @@ impl Store {
         tx.commit().map_err(store_err)
     }
 
+    pub fn create_job_with_runner(
+        &self,
+        project: &ProjectId,
+        job: &JobId,
+        workflow: &str,
+        pid: u32,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(store_err)?;
+        let ts = now_ms();
+
+        jobs::insert_job_with_runner(&tx, project, job, workflow, pid, ts)?;
+
+        let envelope = EventEnvelope {
+            seq: None,
+            ts_ms: ts,
+            profile: self.profile,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: None,
+            event: Event::JobCreated {
+                workflow: workflow.to_owned(),
+            },
+        };
+        events::insert_event(&tx, &envelope)?;
+
+        tx.commit().map_err(store_err)
+    }
+
+    pub fn heartbeat(&self, job: &JobId, pid: u32) -> Result<()> {
+        let conn = self.lock_conn()?;
+        jobs::update_heartbeat(&conn, job, pid, now_ms())
+    }
+
+    pub fn stale_jobs(&self, now_ms: i64, stale_after_ms: i64) -> Result<Vec<JobRow>> {
+        let conn = self.lock_conn()?;
+        jobs::list_stale_jobs(&conn, now_ms, stale_after_ms)
+    }
+
+    pub fn jobs(&self, project: Option<&ProjectId>, limit: usize) -> Result<Vec<JobRow>> {
+        let conn = self.lock_conn()?;
+        jobs::list_jobs(&conn, project, limit)
+    }
+
     pub fn job(&self, job: &JobId) -> Result<Option<JobRow>> {
         let conn = self.lock_conn()?;
         jobs::get_job(&conn, job)
+    }
+
+    pub fn step_rows(&self, job: &JobId) -> Result<Vec<StepRow>> {
+        let conn = self.lock_conn()?;
+        steps::get_step_rows(&conn, job)
+    }
+
+    pub fn pending_approvals(&self, project: Option<&ProjectId>) -> Result<Vec<ApprovalRow>> {
+        let conn = self.lock_conn()?;
+        approvals::list_pending_approvals(&conn, project)
+    }
+
+    pub fn approval(&self, id: &str) -> Result<Option<ApprovalRow>> {
+        let conn = self.lock_conn()?;
+        approvals::get_approval(&conn, id)
     }
 
     pub fn events_for_project(
@@ -93,6 +164,26 @@ impl Store {
         let conn = self.lock_conn()?;
         events::query_events_for_project(&conn, project, after_seq, limit)
     }
+}
+
+fn require_job<'a>(e: &'a EventEnvelope, kind: &str) -> Result<&'a JobId> {
+    e.job.as_ref().ok_or_else(|| {
+        MaestroError::new(
+            ErrorCode::WorkflowInvalid,
+            format!("{kind} event requires a job id"),
+        )
+    })
+}
+
+fn require_job_and_step<'a>(e: &'a EventEnvelope, kind: &str) -> Result<(&'a JobId, &'a StepId)> {
+    let job_id = require_job(e, kind)?;
+    let step_id = e.step.as_ref().ok_or_else(|| {
+        MaestroError::new(
+            ErrorCode::WorkflowInvalid,
+            format!("{kind} event requires a step id"),
+        )
+    })?;
+    Ok((job_id, step_id))
 }
 
 impl EventSink for Store {
@@ -116,14 +207,37 @@ impl EventSink for Store {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(store_err)?;
 
-        if let Event::JobStatusChanged { from, to } = e.event {
-            let job_id = e.job.as_ref().ok_or_else(|| {
-                MaestroError::new(
-                    ErrorCode::WorkflowInvalid,
-                    "job_status_changed event requires a job id",
-                )
-            })?;
-            jobs::apply_status_change(&tx, job_id, from, to, e.ts_ms)?;
+        match &e.event {
+            Event::JobStatusChanged { from, to } => {
+                let job_id = require_job(&e, "job_status_changed")?;
+                jobs::apply_status_change(&tx, job_id, *from, *to, e.ts_ms)?;
+            }
+            Event::StepStatusChanged { from, to } => {
+                let (job_id, step_id) = require_job_and_step(&e, "step_status_changed")?;
+                steps::apply_step_status_change(&tx, job_id, step_id, *from, *to, e.ts_ms)?;
+            }
+            Event::StepSkipped { .. } => {
+                let (job_id, step_id) = require_job_and_step(&e, "step_skipped")?;
+                steps::apply_step_skipped(&tx, job_id, step_id, e.ts_ms)?;
+            }
+            Event::TokenUsage { usage, .. } => {
+                if let (Some(job_id), Some(step_id)) = (e.job.as_ref(), e.step.as_ref()) {
+                    steps::apply_token_usage(&tx, job_id, step_id, usage, e.ts_ms)?;
+                }
+            }
+            Event::AgentInit { agent, model, .. } => {
+                if let (Some(job_id), Some(step_id)) = (e.job.as_ref(), e.step.as_ref()) {
+                    steps::apply_agent_init(&tx, job_id, step_id, *agent, model, e.ts_ms)?;
+                }
+            }
+            Event::ApprovalRequested { id, summary } => {
+                let (job_id, step_id) = require_job_and_step(&e, "approval_requested")?;
+                approvals::insert_approval(&tx, id, job_id, step_id, summary, e.ts_ms)?;
+            }
+            Event::ApprovalResolved { id, approved } => {
+                approvals::resolve_approval(&tx, id, *approved, e.ts_ms)?;
+            }
+            _ => {}
         }
 
         let seq = events::insert_event(&tx, &e)?;
@@ -158,5 +272,45 @@ impl SessionRegistry for Store {
             model,
             now_ms(),
         )
+    }
+}
+
+impl ControlQueue for Store {
+    fn enqueue(&self, job: &JobId, c: Control, origin: ControlOrigin) -> Result<i64> {
+        let mut conn = self.lock_conn()?;
+        controls::enqueue_control(&mut conn, job, c, origin, now_ms())
+    }
+
+    fn pending(&self, job: &JobId) -> Result<Vec<ControlRow>> {
+        let conn = self.lock_conn()?;
+        controls::list_pending_controls(&conn, job)
+    }
+
+    fn consume(&self, id: i64) -> Result<()> {
+        let conn = self.lock_conn()?;
+        controls::consume_control(&conn, id, now_ms())
+    }
+}
+
+impl IdempotencyLedger for Store {
+    fn begin(
+        &self,
+        project: &ProjectId,
+        key: &str,
+        job: &JobId,
+        step: &StepId,
+    ) -> Result<IdempotencyState> {
+        let mut conn = self.lock_conn()?;
+        idempotency::begin_idempotency(&mut conn, project, key, job, step, now_ms())
+    }
+
+    fn restart(&self, project: &ProjectId, key: &str, job: &JobId, step: &StepId) -> Result<()> {
+        let conn = self.lock_conn()?;
+        idempotency::restart_idempotency(&conn, project, key, job, step, now_ms())
+    }
+
+    fn complete(&self, project: &ProjectId, key: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        idempotency::complete_idempotency(&conn, project, key, now_ms())
     }
 }
