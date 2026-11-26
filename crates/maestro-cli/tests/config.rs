@@ -13,7 +13,7 @@ use maestro_core::{ErrorCode, Profile, ProjectId};
 use tempfile::tempdir;
 
 use crate::config_loader::{load_profile, load_project_file, load_projects};
-use crate::paths::ConfigPaths;
+use crate::paths::{resolve_maestro_home_from, resolve_workflow_path_from, ConfigPaths};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -208,4 +208,81 @@ fn project_of_other_profile_is_rejected() {
     assert!(projects.is_empty());
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].1.code, ErrorCode::ProfileMismatch);
+}
+
+fn make_fake_maestro_home(root: &Path) {
+    fs::create_dir_all(root.join("profiles")).unwrap();
+    fs::create_dir_all(root.join("schemas")).unwrap();
+    fs::write(root.join("schemas/workflow.schema.json"), "{}").unwrap();
+}
+
+#[test]
+fn maestro_home_flag_wins_over_env() {
+    let dir = tempdir().unwrap();
+    let flag = dir.path().join("flag");
+    let env = dir.path().join("env");
+    let cwd = dir.path().join("cwd");
+    make_fake_maestro_home(&flag);
+    make_fake_maestro_home(&env);
+    make_fake_maestro_home(&cwd);
+
+    let root = repo_root();
+    let resolved =
+        resolve_maestro_home_from(Some(&flag), Some(&env), Some(&cwd), Some(&root)).unwrap();
+    assert_eq!(resolved, flag.canonicalize().unwrap());
+}
+
+#[test]
+fn maestro_home_env_used_when_no_flag() {
+    let dir = tempdir().unwrap();
+    let env_home = dir.path().join("from-env");
+    let cwd_home = dir.path().join("from-cwd");
+    make_fake_maestro_home(&env_home);
+    make_fake_maestro_home(&cwd_home);
+
+    let root = repo_root();
+    let resolved =
+        resolve_maestro_home_from(None, Some(&env_home), Some(&cwd_home), Some(&root)).unwrap();
+    assert_eq!(resolved, env_home.canonicalize().unwrap());
+}
+
+#[test]
+fn maestro_home_found_from_subdirectory() {
+    let dir = tempdir().unwrap();
+    let fake_repo = dir.path().join("maestro-repo");
+    make_fake_maestro_home(&fake_repo);
+    let nested = fake_repo.join("crates/maestro-cli/src");
+    fs::create_dir_all(&nested).unwrap();
+
+    let resolved = resolve_maestro_home_from(None, None, Some(&nested), None).unwrap();
+    assert_eq!(resolved, fake_repo.canonicalize().unwrap());
+
+    let empty_dir = dir.path().join("unrelated");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let root = repo_root();
+    let fallback = resolve_maestro_home_from(None, None, Some(&empty_dir), Some(&root)).unwrap();
+    assert_eq!(fallback, root);
+
+    let miss = dir.path().join("missing-source");
+    let err = resolve_maestro_home_from(None, None, Some(&empty_dir), Some(&miss)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ConfigInvalid);
+    assert!(err.message.contains("--repo"));
+    assert!(err.message.contains("MAESTRO_HOME"));
+
+    let wf_rel = Path::new("workflows/personal/demo.yaml");
+    let home_wf = fake_repo.join(wf_rel);
+    fs::create_dir_all(home_wf.parent().unwrap()).unwrap();
+    fs::write(&home_wf, "name: demo\n").unwrap();
+    assert_eq!(
+        resolve_workflow_path_from(wf_rel, Some(&empty_dir), &fake_repo),
+        home_wf
+    );
+
+    let cwd_wf = empty_dir.join(wf_rel);
+    fs::create_dir_all(cwd_wf.parent().unwrap()).unwrap();
+    fs::write(&cwd_wf, "name: local\n").unwrap();
+    assert_eq!(
+        resolve_workflow_path_from(wf_rel, Some(&empty_dir), &fake_repo),
+        cwd_wf
+    );
 }

@@ -22,6 +22,10 @@ pub struct Cli {
     #[arg(long, value_parser = parse_profile)]
     pub profile: Profile,
 
+    /// Path to the Maestro repository root (overrides `MAESTRO_HOME`).
+    #[arg(long, value_name = "PATH")]
+    pub repo: Option<PathBuf>,
+
     /// Focus this project tab when launching the TUI.
     #[arg(long, value_parser = parse_project_id)]
     pub project: Option<ProjectId>,

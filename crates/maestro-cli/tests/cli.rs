@@ -14,6 +14,7 @@ mod config_loader;
 #[path = "../src/validate_cmd.rs"]
 mod validate_cmd;
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -186,4 +187,61 @@ fn validate_cmd_exits_2_and_lists_issues() {
     let bin_stderr = String::from_utf8_lossy(&bin_out.stderr);
     assert!(bin_stderr.contains("/acceptance/0"));
     assert!(bin_stderr.contains("/steps/0/run"));
+}
+
+#[test]
+fn validate_works_from_another_directory_with_maestro_home() {
+    let root = repo_root();
+    let dir = tempdir().unwrap();
+    let other_cwd = dir.path().join("elsewhere");
+    fs::create_dir_all(&other_cwd).unwrap();
+
+    let bin_out = Command::new(env!("CARGO_BIN_EXE_maestro"))
+        .current_dir(&other_cwd)
+        .env("HOME", dir.path().join("home"))
+        .env("XDG_CONFIG_HOME", dir.path().join("xdg-config"))
+        .env("XDG_STATE_HOME", dir.path().join("xdg-state"))
+        .env("MAESTRO_HOME", &root)
+        .args([
+            "--profile",
+            "personal",
+            "validate",
+            "workflows/personal/side-project-feature.yaml",
+        ])
+        .output()
+        .expect("maestro validate should run from another directory");
+    assert_eq!(
+        bin_out.status.code(),
+        Some(0),
+        "expected exit 0, stderr: {}",
+        String::from_utf8_lossy(&bin_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&bin_out.stdout);
+    assert!(
+        stdout.contains("valid: side-project-feature"),
+        "unexpected stdout: {stdout}"
+    );
+
+    let flag_out = Command::new(env!("CARGO_BIN_EXE_maestro"))
+        .current_dir(&other_cwd)
+        .env("HOME", dir.path().join("home"))
+        .env("XDG_CONFIG_HOME", dir.path().join("xdg-config"))
+        .env("XDG_STATE_HOME", dir.path().join("xdg-state"))
+        .env_remove("MAESTRO_HOME")
+        .args([
+            "--profile",
+            "work",
+            "--repo",
+            root.to_str().expect("repo root should be valid UTF-8"),
+            "validate",
+            "workflows/work/ticket-to-pr.yaml",
+        ])
+        .output()
+        .expect("maestro validate --repo should run from another directory");
+    assert_eq!(
+        flag_out.status.code(),
+        Some(0),
+        "expected exit 0, stderr: {}",
+        String::from_utf8_lossy(&flag_out.stderr)
+    );
 }

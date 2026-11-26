@@ -9,7 +9,7 @@ use maestro_router::{Role as RouterRole, RouterConfig};
 use serde::Serialize;
 
 use crate::config_loader::LoadedProfile;
-use crate::paths::ConfigPaths;
+use crate::paths::{resolve_workflow_path, ConfigPaths};
 
 /// Non-fatal validation warning (for example `mcp:` declared on a step routed to `agy`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -49,9 +49,14 @@ pub fn validate_workflow(
     paths: &ConfigPaths,
     base_dir: Option<&Path>,
 ) -> std::result::Result<(ValidatedWorkflow, Vec<ValidationWarning>), Vec<ValidationIssue>> {
-    let guard = match base_dir {
+    let effective_base = base_dir.or(paths.maestro_home.as_deref());
+    let guard = match effective_base {
         Some(base) => loaded.guard.clone().with_base_dir(base),
         None => loaded.guard.clone(),
+    };
+    let resolved_path = match effective_base {
+        Some(home) => resolve_workflow_path(workflow_path, home),
+        None => workflow_path.to_path_buf(),
     };
     let allowed_dirs = [paths.workflows_dir()];
     let ctx = ValidationContext {
@@ -59,7 +64,7 @@ pub fn validate_workflow(
         allowed_dirs: &allowed_dirs,
     };
 
-    let validated = load_workflow(workflow_path, &ctx)?;
+    let validated = load_workflow(&resolved_path, &ctx)?;
     let warnings = collect_agy_mcp_warnings(&validated, &loaded.router);
     Ok((validated, warnings))
 }
