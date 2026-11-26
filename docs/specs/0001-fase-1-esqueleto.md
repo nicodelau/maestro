@@ -1,8 +1,8 @@
 # Spec 0001 — Fase 1: esqueleto (SDD + TDD)
 
-- Estado: **Draft**
+- Estado: **Aprobada** (Nico, t252u, 26/11)
 - Fecha: 26/11/2026, Buenos Aires (UTC-3)
-- Aprobaciones: **pendientes** (Nico)
+- Aprobaciones: Nico (t252u, 26/11): una DB por perfil con `project_id`; `mcp:` en agy = warning
 - Base: `docs/propuesta.md` (§4, §6, §7, §7b, §9, §11), `docs/decisions/0001-fase-0.md` (ADR 0001) y los fixtures de `tests/fixtures/{claude,agy}/`.
 - Reglas duras: solo suscripción (nada de API paga), **cero red en tests**, permisos nativos intactos, ningún secreto en el repo y **Maestro nunca toca sesiones de tmux** del usuario.
 
@@ -753,9 +753,9 @@ Snapshots: `ratatui::backend::TestBackend` 100×30, `insta::assert_snapshot!` de
 1. **Unidad de `--print-timeout`** en agy 1.5.11 no está confirmada (se asume segundos). Verificar con `agy --help` y dejarlo en `docs/adapters.md`.
 2. **`rate_limit_info.status`** puede valer algo como `allowed_warning`. Se aplica ADR 0001 literal (`!= allowed` → cupo) **solo cuando el paso ya falló**; confirmar con un fixture real.
 3. **Fixtures de cupo, auth y paid son sintéticos.** El parser es fail-closed; reemplazarlos por reales cuando ocurran (ADR §5). agy nunca devuelve `QUOTA_EXHAUSTED` en Fase 1.
-4. **MCP en agy:** no hay flag equivalente a `--strict-mcp-config`. ¿Rechazamos `mcp:` en pasos ruteados a agy o lo ignoramos con warning? Propuesta: warning en Fase 1, decisión en Fase 3.
+4. **MCP en agy — DECIDIDO (t252u):** no hay flag equivalente a `--strict-mcp-config`; `mcp:` en un paso ruteado a agy produce **solo un warning** de validación, nunca un rechazo.
 5. **Prompt de agy en argv** queda visible en `ps`. ¿Probar `--input-format stream-json` por stdin en Fase 2?
-6. **Una DB por perfil** (con `project_id`) en vez de una por proyecto (§7b de la propuesta): simplifica transacciones y semáforos globales. ¿OK?
+6. **Una DB por perfil con columna `project_id` — DECIDIDO (t252u).** Reemplaza el `projects/<id>/` por proyecto de §7b de la propuesta.
 7. **Pedidos de permiso en headless** no observados: Fase 1 solo mapea `permission_denials` a `POLICY_DENIED`; `waiting_approval` real queda para Fase 2.
 8. Snapshots de TUI sensibles al ancho de glifos Unicode (◉ ⚑): fijar ancho con `unicode-width` y no usar Nerd Font en tests.
 9. `Cargo.lock` en merges paralelos: se regenera en el merge de cada grupo; si un agente necesita un crate nuevo, lo pide y se agrega a T1 por un PR aparte.
@@ -803,4 +803,5 @@ Snapshots: `ratatui::backend::TestBackend` 100×30, `insta::assert_snapshot!` de
 3. **Prompt por stdin:** la Fase 0 pasó el prompt como argumento, no por stdin. El criterio 33 obliga a verificarlo. Si no funciona, se vuelve al argumento, con el riesgo de que quede visible en `ps` (igual que el riesgo 5 de agy).
 4. **Criterio 32 agregado:** el fixture sintético `api-key-source` necesitaba un criterio SÍ/NO explícito, porque la regla "solo suscripción" es dura.
 5. **Fan-out:** G1 y G2 tienen 3 sub-tasks cada uno, y ningún archivo aparece en dos sub-tasks. Eso respeta `agy.max_procs: 3`. `README.md` y `docs/architecture.md` quedan solo en T8.
-6. **Pendiente de Nico:** el riesgo 6 (¿una DB por perfil con `project_id`, o una por proyecto?) y el 4 (¿qué hacer con `mcp:` en pasos de agy?).
+6. **Decidido por Nico (t252u):** una DB SQLite por perfil con `project_id` (riesgo 6) y `mcp:` en pasos de agy = solo warning (riesgo 4). Spec **aprobada** el 26/11.
+7. **Permisos de agy en headless (observado el 26/11):** `write_file` dentro del cwd se permite con `request-review`; `run_command` se **auto-deniega** (step `state: ERROR`, `error.type: TOOL_ERROR`, `result.denied_actions: [{action: command}]` con `status: SUCCESS`, y stderr explica el deny). El parser debe tratar `denied_actions` no vacío como `POLICY_DENIED`/`waiting_approval`, no como éxito. Fixture: `tests/fixtures/agy/permission-denied-command.jsonl`.
