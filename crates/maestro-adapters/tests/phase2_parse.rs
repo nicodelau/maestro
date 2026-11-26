@@ -345,12 +345,11 @@ fn claude_denials_derive_exact_rules_from_tool_input() {
         assert!(!entry.contains("/etc/passwd"));
     }
 
-    // Exact in-memory rules derived from tool_input; out-of-repo & metachar denials omitted.
+    // Exact in-memory rules derived from tool_input; out-of-repo, comma & metachar denials omitted.
     assert_eq!(
         res.denied_tool_rules,
         vec![
             "Bash(cargo test --workspace)",
-            "Bash(cargo clippy:*)",
             "Write(src/lib.rs)",
             "Edit(src/main.rs)",
         ]
@@ -363,7 +362,7 @@ fn claude_denials_derive_exact_rules_from_tool_input() {
     assert!(!serialized.contains("src/lib.rs"));
     assert!(!serialized.contains("SECRET_CONTENT_NEVER_SERIALIZED"));
 
-    // Command builder accepts every derived rule and rejects bare Bash/Write/Edit and bad wildcards.
+    // Command builder accepts every derived rule and rejects bare non-read tools and bad wildcards.
     let adapter = ClaudeAdapter;
     let sessions = MemorySessions::default();
     let mcp = Path::new("/tmp/state/mcp/job-step.json");
@@ -384,7 +383,7 @@ fn claude_denials_derive_exact_rules_from_tool_input() {
     assert!(spec.args.windows(2).any(|w| {
         w == [
             "--allowedTools",
-            "Bash(cargo test --workspace),Bash(cargo clippy:*),Write(src/lib.rs),Edit(src/main.rs)",
+            "Bash(cargo test --workspace),Write(src/lib.rs),Edit(src/main.rs)",
         ]
     }));
 
@@ -392,6 +391,9 @@ fn claude_denials_derive_exact_rules_from_tool_input() {
         "Bash",
         "Write",
         "Edit",
+        "MultiEdit",
+        "NotebookEdit",
+        "WebFetch",
         "Bash(*)",
         "Bash(*:*)",
         "Bash(:*)",

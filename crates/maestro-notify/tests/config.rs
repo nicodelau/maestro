@@ -125,3 +125,42 @@ fn server_default_ntfy_sh_https_only_except_loopback() {
     let err_empty = validate_server_url("https://").unwrap_err();
     assert_eq!(err_empty.code, ErrorCode::ConfigInvalid);
 }
+
+#[test]
+fn notify_invalid_toml_never_leaks_topic() {
+    let dir = tempdir().unwrap();
+    let profile_dir = dir.path().join("work");
+    fs::create_dir_all(&profile_dir).unwrap();
+
+    let secret_topic = "mae-deadbeef0123456789abcdef01234567";
+    let secret_token = "tk_super_secret_token_98765";
+    let notify_path = profile_dir.join("notify.toml");
+
+    // Unterminated string on the topic line (line 3) must not leak the topic.
+    let bad_topic_toml = format!(
+        "enabled = true\nserver = \"https://ntfy.sh\"\ntopic = \"{secret_topic}\ndetail = \"minimal\"\n"
+    );
+    fs::write(&notify_path, bad_topic_toml).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&notify_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let err = load_or_init(&profile_dir, Profile::Work).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ConfigInvalid);
+    assert_eq!(err.message, "invalid TOML in notify.toml (line 3)");
+    assert!(!err.message.contains(secret_topic));
+    assert!(!err.to_string().contains(secret_topic));
+
+    // Unterminated string on the token line (line 4) must not leak either token or topic.
+    let bad_token_toml = format!(
+        "enabled = true\nserver = \"https://ntfy.sh\"\ntopic = \"{secret_topic}\"\ntoken = \"{secret_token}\n"
+    );
+    fs::write(&notify_path, bad_token_toml).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&notify_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let err_tok = load_or_init(&profile_dir, Profile::Work).unwrap_err();
+    assert_eq!(err_tok.code, ErrorCode::ConfigInvalid);
+    assert_eq!(err_tok.message, "invalid TOML in notify.toml (line 4)");
+    assert!(!err_tok.message.contains(secret_token));
+    assert!(!err_tok.message.contains(secret_topic));
+}

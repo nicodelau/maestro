@@ -757,11 +757,13 @@ steps:
 "#;
     let plan = parse_inline_plan(yaml, &repo);
     let shell = Arc::new(FakeExecutor::from_lines(vec![], 0));
+    let mut denied_report = fail_role_report(
+        ErrorCode::PolicyDenied,
+        vec!["Bash(cargo test:*)".to_owned()],
+    );
+    denied_report.result.denied_tool_rules = vec!["Bash(cargo test:*)".to_owned()];
     let roles = Arc::new(FakeRoleBackend::new(vec![
-        fail_role_report(
-            ErrorCode::PolicyDenied,
-            vec!["Bash(cargo test:*)".to_owned()],
-        ),
+        denied_report,
         ok_role_report("done after approval"),
     ]));
     let (deps, sink, controls, _, _) = make_deps(shell, roles.clone());

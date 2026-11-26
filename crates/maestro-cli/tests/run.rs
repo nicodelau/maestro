@@ -706,3 +706,106 @@ async fn run_exit_codes_blocked_3_cancelled_4() {
     assert_eq!(cancel_report.status, JobStatus::Cancelled);
     assert_eq!(cancel_report.code, Some(ErrorCode::Cancelled));
 }
+
+#[tokio::test]
+async fn run_unknown_project_exits_2() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let not_a_repo = dir.path().join("outside-git");
+    fs::create_dir_all(&not_a_repo).unwrap();
+
+    let paths = isolated_paths(dir.path(), Profile::Personal);
+    let loaded = load_profile(Profile::Personal, &paths).unwrap();
+    let backend_builds = Arc::new(AtomicUsize::new(0));
+
+    // 1. Unknown --project flag exits with 2 and spawns nothing.
+    let missing_project = ProjectId::new("missing-project").unwrap();
+    let builds_ref = Arc::clone(&backend_builds);
+    let unknown_out = execute_run_with(
+        RunOptions {
+            workflow: "hello-e2e",
+            project: Some(&missing_project),
+            inputs: &[],
+            cwd: &not_a_repo,
+            home: Some(&home),
+            install_signals: false,
+            exit_on_second_signal: false,
+        },
+        &loaded,
+        &paths,
+        CancellationToken::new(),
+        move |_job, _art| {
+            builds_ref.fetch_add(1, Ordering::SeqCst);
+            JobBackends {
+                agent_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+                shell_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+                transport: Arc::new(RecordingTransport::new()),
+                active_groups: ActiveGroups::new(),
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown_out.exit_code, 2);
+    assert!(unknown_out.job_id.is_none());
+    assert!(unknown_out.report.is_none());
+    assert!(unknown_out.stderr.contains("missing-project"));
+    assert_eq!(backend_builds.load(Ordering::SeqCst), 0);
+    assert!(!paths.sqlite_db().exists());
+
+    // 2. Running outside a git repository without --project also exits with 2.
+    let builds_ref2 = Arc::clone(&backend_builds);
+    let outside_out = execute_run_with(
+        RunOptions {
+            workflow: "hello-e2e",
+            project: None,
+            inputs: &[],
+            cwd: &not_a_repo,
+            home: Some(&home),
+            install_signals: false,
+            exit_on_second_signal: false,
+        },
+        &loaded,
+        &paths,
+        CancellationToken::new(),
+        move |_job, _art| {
+            builds_ref2.fetch_add(1, Ordering::SeqCst);
+            JobBackends {
+                agent_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+                shell_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+                transport: Arc::new(RecordingTransport::new()),
+                active_groups: ActiveGroups::new(),
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outside_out.exit_code, 2);
+    assert!(outside_out.job_id.is_none());
+    assert_eq!(backend_builds.load(Ordering::SeqCst), 0);
+    assert!(!paths.sqlite_db().exists());
+
+    // 3. CLI binary invocation exits with status 2 for unknown --project.
+    let bin_out = Command::new(env!("CARGO_BIN_EXE_maestro"))
+        .current_dir(&not_a_repo)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", dir.path().join("bin-cfg"))
+        .env("XDG_STATE_HOME", dir.path().join("bin-state"))
+        .env("MAESTRO_HOME", repo_root())
+        .args([
+            "--profile",
+            "personal",
+            "run",
+            "hello-e2e",
+            "--project",
+            "missing-project",
+        ])
+        .output()
+        .expect("maestro run should execute");
+    assert_eq!(bin_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bin_out.stderr).contains("missing-project"));
+    assert!(!dir
+        .path()
+        .join("bin-state/maestro/personal/maestro.sqlite")
+        .exists());
+}

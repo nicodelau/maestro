@@ -194,3 +194,41 @@ fn shell_rejects_dotdot_inside_args() {
         );
     }
 }
+
+#[test]
+fn shell_rejects_dotdot_on_lhs_of_equals() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    for allowed in [
+        "src/a.txt=val",
+        "src/../src/a.txt=val",
+        "--opt=src/out.txt",
+        "KEY=value",
+    ] {
+        assert!(
+            check_arg_path_in_repo(allowed, &repo, Some(&home)).is_ok(),
+            "expected '{allowed}' to be allowed inside repo"
+        );
+    }
+
+    for outside in [
+        "../x=1",
+        "..=1",
+        "src/../../x=1",
+        "/etc/passwd=1",
+        "~/secret=1",
+        "-o../x=1",
+        "a=b=../../x",
+    ] {
+        let err = check_arg_path_in_repo(outside, &repo, Some(&home)).unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::PolicyDenied,
+            "expected PolicyDenied for '{outside}'"
+        );
+    }
+}
