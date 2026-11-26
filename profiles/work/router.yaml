@@ -1,0 +1,29 @@
+models:
+  claude.top: opus
+  claude.cheap: haiku
+  agy.neon: gemini-4-neon-xhigh
+  agy.hydrogen: gemini-4-hydrogen-medium
+
+roles:
+  spec: [claude@claude.top, agy@agy.neon]
+  review: [claude@claude.top, agy@agy.neon]
+  implement: [agy@agy.neon, grok]
+  fanout-worker: [agy@agy.hydrogen]
+  summarize: [claude@claude.cheap]
+  classify: [claude@claude.cheap]
+  commit-msg: [claude@claude.cheap]
+
+limits:
+  agy:
+    max_procs: 3
+  never_touch: ["tmux:0:1"]
+  agy_forbidden_flags: ["-c", "--continue", "--dangerously-skip-permissions"]
+
+on_fallback:
+  notify:
+    via: ntfy
+    topic: "${profile}-maestro"
+    priority: high
+    message: "Claude sin cupo en ${step}: paso a agy Neon xhigh"
+
+fallback_on: [QUOTA_EXHAUSTED]

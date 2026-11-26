@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 maestro-core.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true

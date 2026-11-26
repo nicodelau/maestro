@@ -1,0 +1,11 @@
+name = "personal"
+accent = "teal"
+ntfy_topic_prefix = "personal-"
+
+[agy]
+max_procs = 3
+max_agy_per_project = 2
+print_timeout_grace_secs = 10
+
+[claude]
+max_procs = 1
