@@ -5,4 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+maestro-adapters = { path = "../maestro-adapters" }
 maestro-core.workspace = true
+nix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+maestro-store = { path = "../maestro-store" }
+tempfile.workspace = true
