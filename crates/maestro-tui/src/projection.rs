@@ -122,7 +122,10 @@ impl ProjectView {
                     if *to == JobStatus::Blocked {
                         has_failure = true;
                     }
-                    if matches!(to, JobStatus::Done | JobStatus::Blocked | JobStatus::Cancelled) {
+                    if matches!(
+                        to,
+                        JobStatus::Done | JobStatus::Blocked | JobStatus::Cancelled
+                    ) {
                         for agent in &mut view.agents {
                             if agent.status == JobStatus::Running {
                                 agent.status = *to;

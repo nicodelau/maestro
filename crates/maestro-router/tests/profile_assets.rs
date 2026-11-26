@@ -9,8 +9,7 @@ fn profiles_dir() -> PathBuf {
 
 #[test]
 fn profile_allowlist_theme_toml_parse_both_profiles() {
-    for (dir_name, expected_profile) in [("work", Profile::Work), ("personal", Profile::Personal)]
-    {
+    for (dir_name, expected_profile) in [("work", Profile::Work), ("personal", Profile::Personal)] {
         let base = profiles_dir().join(dir_name);
 
         let profile_raw = fs::read_to_string(base.join("profile.toml")).unwrap();
@@ -46,7 +45,12 @@ fn profile_assets_contain_no_secret_patterns() {
 
     for profile in ["work", "personal"] {
         let base = profiles_dir().join(profile);
-        for file in ["profile.toml", "allowlist.toml", "theme.toml", "router.yaml"] {
+        for file in [
+            "profile.toml",
+            "allowlist.toml",
+            "theme.toml",
+            "router.yaml",
+        ] {
             let path = base.join(file);
             let content = fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));

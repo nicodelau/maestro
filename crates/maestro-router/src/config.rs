@@ -198,7 +198,12 @@ impl RouterConfig {
         }
 
         for required in REQUIRED_AGY_FORBIDDEN_FLAGS {
-            if !self.limits.agy_forbidden_flags.iter().any(|f| f == required) {
+            if !self
+                .limits
+                .agy_forbidden_flags
+                .iter()
+                .any(|f| f == required)
+            {
                 return Err(MaestroError::new(
                     ErrorCode::ConfigInvalid,
                     format!("router.limits.agy_forbidden_flags must include '{required}'"),

@@ -169,7 +169,10 @@ fn prefix_x_confirms_when_jobs_alive_and_closes_when_idle() {
     let x = km.handle(plain('x'));
     assert_eq!(x, Action::Close);
     busy_app.apply(x);
-    assert!(matches!(busy_app.modal, Some(ModalState::ConfirmClose { .. })));
+    assert!(matches!(
+        busy_app.modal,
+        Some(ModalState::ConfirmClose { .. })
+    ));
     assert_eq!(busy_app.tabs.len(), 3);
 
     let mut idle_app = sample_app(false);

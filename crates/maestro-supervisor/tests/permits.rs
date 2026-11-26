@@ -7,8 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use maestro_adapters::{AgyAdapter, ClaudeAdapter, CommandSpec};
 use maestro_core::{
-    Allowlist, ErrorCode, ExitStatusInfo, JobId, Outcome, Profile, ProfileGuard, ProjectId,
-    Result, StepId,
+    Allowlist, ErrorCode, ExitStatusInfo, JobId, Outcome, Profile, ProfileGuard, ProjectId, Result,
+    StepId,
 };
 use maestro_store::Store;
 use maestro_supervisor::{
@@ -129,7 +129,11 @@ async fn agy_permits_cap_profile_at_max_procs() {
         ("agy/concurrent-1", "gemini-4-hydrogen-medium", "proj-a"),
         ("agy/concurrent-2", "gemini-4-hydrogen-medium", "proj-b"),
         ("agy/concurrent-3", "gemini-4-hydrogen-medium", "proj-c"),
-        ("agy/hydrogen-medium-ok", "gemini-4-hydrogen-medium", "proj-d"),
+        (
+            "agy/hydrogen-medium-ok",
+            "gemini-4-hydrogen-medium",
+            "proj-d",
+        ),
         ("agy/neon-xhigh-ok", "gemini-4-neon-xhigh", "proj-e"),
     ];
 
@@ -246,7 +250,8 @@ async fn permits_released_on_failure_timeout_and_cancel() {
     let project = ProjectId::new("proj-release").unwrap();
 
     // 1. Failure
-    let exec_fail = Arc::new(FakeExecutor::from_manifest(&fixtures_root(), "agy/badmodel").unwrap());
+    let exec_fail =
+        Arc::new(FakeExecutor::from_manifest(&fixtures_root(), "agy/badmodel").unwrap());
     let sup_fail = Supervisor::new(
         exec_fail,
         store.clone(),

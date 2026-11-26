@@ -14,11 +14,7 @@ pub fn render_log(
     zoomed: bool,
     theme: &ResolvedTheme,
 ) {
-    let title = if zoomed {
-        " LOG [ZOOM] "
-    } else {
-        " LOG "
-    };
+    let title = if zoomed { " LOG [ZOOM] " } else { " LOG " };
     let border_color = if zoomed { theme.accent } else { theme.muted };
     let block = Block::default()
         .borders(Borders::ALL)

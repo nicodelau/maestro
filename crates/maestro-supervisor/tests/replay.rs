@@ -51,11 +51,7 @@ fn test_catalog() -> McpCatalog {
     McpCatalog::from_servers(servers)
 }
 
-fn make_supervisor(
-    executor: Arc<dyn Executor>,
-    store: Arc<Store>,
-    state_dir: &Path,
-) -> Supervisor {
+fn make_supervisor(executor: Arc<dyn Executor>, store: Arc<Store>, state_dir: &Path) -> Supervisor {
     Supervisor::new(
         executor,
         store.clone(),
@@ -141,7 +137,9 @@ async fn run_claude_ok_appends_spawn_init_usage_quota_finished() {
     let spawn_pos = kinds.iter().position(|&k| k == "process_spawned").unwrap();
     let init_pos = kinds.iter().position(|&k| k == "agent_init").unwrap();
     assert!(spawn_pos < init_pos);
-    assert!(events.iter().any(|e| matches!(e.event, Event::AgentInit { .. })));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e.event, Event::AgentInit { .. })));
 }
 
 #[tokio::test]
@@ -265,10 +263,7 @@ impl Adapter for ForbiddenAdapter {
     ) -> Result<CommandSpec> {
         Ok(CommandSpec {
             program: "claude".to_owned(),
-            args: vec![
-                "-p".to_owned(),
-                "--dangerously-skip-permissions".to_owned(),
-            ],
+            args: vec!["-p".to_owned(), "--dangerously-skip-permissions".to_owned()],
             stdin: Some(inv.prompt.to_owned()),
             cwd: inv.cwd.to_path_buf(),
             prompt_arg_index: None,

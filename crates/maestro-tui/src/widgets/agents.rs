@@ -8,12 +8,7 @@ use ratatui::Frame;
 use crate::app::TabEntry;
 use crate::theme::ResolvedTheme;
 
-pub fn render_agents(
-    f: &mut Frame,
-    area: Rect,
-    tab: Option<&TabEntry>,
-    theme: &ResolvedTheme,
-) {
+pub fn render_agents(f: &mut Frame, area: Rect, tab: Option<&TabEntry>, theme: &ResolvedTheme) {
     let title = match tab {
         Some(t) => format!(" AGENTES ({}) ", t.config.name),
         None => " AGENTES ".to_owned(),

@@ -46,7 +46,11 @@ impl AgyPermits {
     }
 
     /// Acquires a per-project permit first and then a profile-wide permit, respecting cancellation.
-    pub async fn acquire(&self, project: &ProjectId, cancel: &CancellationToken) -> Result<AgyPermit> {
+    pub async fn acquire(
+        &self,
+        project: &ProjectId,
+        cancel: &CancellationToken,
+    ) -> Result<AgyPermit> {
         let project_sem = {
             let mut map = self.project_sems.lock().map_err(|_| {
                 MaestroError::new(ErrorCode::Unknown, "agy project_sems mutex poisoned")

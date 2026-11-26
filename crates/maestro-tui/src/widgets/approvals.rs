@@ -33,10 +33,13 @@ pub fn render_approvals(
     let line = if let Some((_idx, tab, apr)) = active_approval {
         Line::from(vec![
             Span::styled(
-                format!(" {} {} ({}): ", theme.icons.approval, tab.config.name, tab.view.approvals.len()),
-                Style::default()
-                    .fg(theme.warn)
-                    .add_modifier(Modifier::BOLD),
+                format!(
+                    " {} {} ({}): ",
+                    theme.icons.approval,
+                    tab.config.name,
+                    tab.view.approvals.len()
+                ),
+                Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!("{}  [a]probar [r]echazar", apr.summary)),
         ])
@@ -48,9 +51,7 @@ pub fn render_approvals(
                     " {} {tab_num}:{} espera aprobacion: ",
                     theme.icons.approval, tab.config.name
                 ),
-                Style::default()
-                    .fg(theme.warn)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!("{}  [Ctrl-a {tab_num}] para ir", apr.summary)),
         ])

@@ -40,14 +40,16 @@ fn make_project(id: &str, profile: Profile) -> ProjectConfig {
 }
 
 fn demo_app(profile: Profile, names: &[&str]) -> App {
-    let ids: Vec<ProjectId> = names
-        .iter()
-        .map(|n| ProjectId::new(*n).unwrap())
-        .collect();
+    let ids: Vec<ProjectId> = names.iter().map(|n| ProjectId::new(*n).unwrap()).collect();
     let events = demo::fake_events(profile, &ids);
     let views = ids
         .iter()
-        .map(|id| (make_project(id.as_str(), profile), ProjectView::fold(id, &events)))
+        .map(|id| {
+            (
+                make_project(id.as_str(), profile),
+                ProjectView::fold(id, &events),
+            )
+        })
         .collect();
     let session = Session::default_for(profile, &ids);
     let theme = ResolvedTheme::for_profile_default(profile).raw;
@@ -82,7 +84,10 @@ fn snapshot_personal_frame_uses_teal_accent() {
     let app = demo_app(Profile::Personal, &["maestro"]);
     let buf = render_app(&app);
     assert_eq!(buf[(0, 0)].fg, Color::Rgb(0x2E, 0xC4, 0xB6));
-    insta::assert_snapshot!("snapshot_personal_frame_uses_teal_accent", buffer_text(&buf));
+    insta::assert_snapshot!(
+        "snapshot_personal_frame_uses_teal_accent",
+        buffer_text(&buf)
+    );
 }
 
 #[test]
@@ -95,12 +100,7 @@ fn snapshot_tab_bar_badges() {
 
     let mut events = demo::fake_events(
         Profile::Personal,
-        &[
-            p_run.clone(),
-            p_apr.clone(),
-            p_done.clone(),
-            p_idle.clone(),
-        ],
+        &[p_run.clone(), p_apr.clone(), p_done.clone(), p_idle.clone()],
     );
     events.push(EventEnvelope {
         seq: Some(50),
@@ -153,10 +153,7 @@ fn snapshot_approvals_bar_shows_background_project() {
     assert_eq!(buf[(0, 0)].fg, Color::Rgb(0x2E, 0xC4, 0xB6));
     let text = buffer_text(&buf);
     assert!(text.contains("2:blog espera aprobacion: gh pr create"));
-    insta::assert_snapshot!(
-        "snapshot_approvals_bar_shows_background_project",
-        text
-    );
+    insta::assert_snapshot!("snapshot_approvals_bar_shows_background_project", text);
 }
 
 #[test]

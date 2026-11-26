@@ -15,12 +15,7 @@ fn fmt_k(tokens: u64) -> String {
     }
 }
 
-pub fn render_tokens(
-    f: &mut Frame,
-    area: Rect,
-    tab: Option<&TabEntry>,
-    theme: &ResolvedTheme,
-) {
+pub fn render_tokens(f: &mut Frame, area: Rect, tab: Option<&TabEntry>, theme: &ResolvedTheme) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(theme.frame_border)

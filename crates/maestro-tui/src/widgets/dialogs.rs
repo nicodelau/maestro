@@ -44,7 +44,10 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
                         Style::default()
                     };
                     lines.push(Line::from(Span::styled(
-                        format!("{marker} {} {badge}  {}  ({} tok)", item.name, item.repo, item.tokens),
+                        format!(
+                            "{marker} {} {badge}  {}  ({} tok)",
+                            item.name, item.repo, item.tokens
+                        ),
                         style,
                     )));
                 }

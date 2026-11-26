@@ -173,15 +173,18 @@ impl App {
             if self.active >= self.tabs.len() {
                 self.active = self.tabs.len() - 1;
             }
-            self.last = self.last.and_then(|l| {
-                if l == removed {
-                    None
-                } else if l > removed {
-                    Some(l - 1)
-                } else {
-                    Some(l)
-                }
-            }).filter(|&l| l != self.active);
+            self.last = self
+                .last
+                .and_then(|l| {
+                    if l == removed {
+                        None
+                    } else if l > removed {
+                        Some(l - 1)
+                    } else {
+                        Some(l)
+                    }
+                })
+                .filter(|&l| l != self.active);
         }
         self.modal = None;
     }

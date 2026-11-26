@@ -17,14 +17,12 @@ pub fn render_outer_frame(
         Profile::Work => "WORK",
         Profile::Personal => "PERSONAL",
     };
-    let title = Line::from(vec![
-        Span::styled(
-            format!(" MAESTRO · {profile_label} "),
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
+    let title = Line::from(vec![Span::styled(
+        format!(" MAESTRO · {profile_label} "),
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    )]);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(theme.frame_border)

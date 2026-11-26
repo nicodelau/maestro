@@ -334,18 +334,11 @@ impl Supervisor {
 
         if result.is_success() {
             if let Some(ref ext_id) = result.external_session_id {
-                let model = result
-                    .model_reported
-                    .as_deref()
-                    .unwrap_or(&req.model_slug);
-                if let Err(err) = self.sessions.record(
-                    agent,
-                    ext_id,
-                    &req.project,
-                    &req.job,
-                    &req.step,
-                    model,
-                ) {
+                let model = result.model_reported.as_deref().unwrap_or(&req.model_slug);
+                if let Err(err) =
+                    self.sessions
+                        .record(agent, ext_id, &req.project, &req.job, &req.step, model)
+                {
                     self.emit(
                         &req,
                         Event::Warning {

@@ -8,12 +8,7 @@ use ratatui::Frame;
 use crate::app::TabEntry;
 use crate::theme::ResolvedTheme;
 
-pub fn render_workflow(
-    f: &mut Frame,
-    area: Rect,
-    tab: Option<&TabEntry>,
-    theme: &ResolvedTheme,
-) {
+pub fn render_workflow(f: &mut Frame, area: Rect, tab: Option<&TabEntry>, theme: &ResolvedTheme) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(theme.frame_border)

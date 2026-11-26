@@ -59,9 +59,9 @@ impl Executor for RealExecutor {
             )
         })?;
 
-        let pid = child.id().ok_or_else(|| {
-            MaestroError::new(ErrorCode::Unknown, "spawned child has no pid")
-        })?;
+        let pid = child
+            .id()
+            .ok_or_else(|| MaestroError::new(ErrorCode::Unknown, "spawned child has no pid"))?;
         let pgid = i32::try_from(pid).map_err(|_| {
             MaestroError::new(ErrorCode::Unknown, format!("pid {pid} overflows i32"))
         })?;

@@ -1,6 +1,4 @@
-use maestro_core::{
-    Event, EventEnvelope, JobId, JobStatus, Outcome, Profile, ProjectId, StepId,
-};
+use maestro_core::{Event, EventEnvelope, JobId, JobStatus, Outcome, Profile, ProjectId, StepId};
 use maestro_tui::{demo, PickerItem, ProjectPicker, ProjectView, TabBadge};
 
 #[test]

@@ -124,11 +124,7 @@ pub fn save_session(path: &Path, s: &Session) -> Result<()> {
         )
     })?;
 
-    let tmp_name = format!(
-        ".session.json.tmp-{}-{}",
-        std::process::id(),
-        now_ms()
-    );
+    let tmp_name = format!(".session.json.tmp-{}-{}", std::process::id(), now_ms());
     let tmp_path = parent.join(tmp_name);
 
     let write_res = (|| -> std::io::Result<()> {
