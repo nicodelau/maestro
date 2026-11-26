@@ -935,6 +935,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "maestro-notify"
+version = "0.1.0"
+dependencies = [
+ "maestro-core",
+]
+
+[[package]]
 name = "maestro-router"
 version = "0.1.0"
 dependencies = [

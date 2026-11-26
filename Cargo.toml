@@ -9,6 +9,7 @@ members = [
     "crates/maestro-router",
     "crates/maestro-tui",
     "crates/maestro-cli",
+    "crates/maestro-notify",
 ]
 exclude = ["crates/maestro-context", "crates/maestro-tools"]
 
@@ -26,6 +27,7 @@ insta = "1"
 jsonschema = { version = "0.29", default-features = false }
 libc = "0.2"
 maestro-core = { path = "crates/maestro-core" }
+maestro-notify = { path = "crates/maestro-notify" }
 nix = { version = "0.29", features = ["signal", "process"] }
 ratatui = "0.29"
 rusqlite = { version = "0.32", features = ["bundled"] }
