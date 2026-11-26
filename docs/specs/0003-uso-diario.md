@@ -49,3 +49,24 @@ Chat multi-turno, editar el plan dentro de la TUI, correr comandos pedidos por a
 10. ¿`?` muestra la ayuda y la barra dice `?:ayuda`?
 11. ¿`maestro` sin `--profile` usa `MAESTRO_PROFILE` o da el error claro?
 12. ¿Siguen verdes todos los tests de Fase 1/2, clippy y fmt?
+
+## 4. Enmiendas tras la revisión de Claude opus (26/11, antes de implementar del todo)
+
+- **D8 (excepción a D3 y a la tabla §6 / criterio 10 de 0002), pendiente de OK formal de Nico:** (a) los jobs lanzados desde la TUI corren en segundo plano; si el runner muere, la recuperación por heartbeat los deja `blocked` como en 0002. (b) Denegaciones de agy: si agy terminó `SUCCESS`, **todas** las denegaciones son `command` **y** el workflow tiene después un paso `checks` con `check` no vacío, el paso sigue con `Warning`; en cualquier otro caso (sin `check`, denegación mixta con `Write`/otros, agy no-`SUCCESS`) rige 0002: `waiting_approval` → reintento único → `blocked`.
+- **`check` es argv, no string:** campo opcional `check: ["cargo", "test"]` en el YAML del proyecto, validado contra la allowlist del perfil al cargar el proyecto (primer token permitido, mismas reglas que `run:`). El modal de §1.1 tiene un tercer campo opcional **check** (se parte por espacios, sin comillas ni shell). El paso `checks` de `ask.yaml` ejecuta ese argv tal cual (sin re-partir, sin sustitución en el primer token).
+- **Spawn:** `setsid()` en `pre_exec` (nueva sesión, sin tty), stdin nulo, y un hilo que hace `wait()` del hijo (sin zombies).
+- **`--request-file`:** solo se acepta un archivo dentro de `<state_root>/requests/`, del usuario, modo `0600`, ≤ 128 KiB; la TUI lo crea con `O_EXCL` (`create_new`) y nombre `<ts>-<proyecto>-<rand>.md`; se borra cuando el job termina (`done`/`blocked`/`cancelled`).
+- **Logs:** `<state_root>/logs/` en `0700`, archivos `0600`.
+- **Un solo `ask` vivo por proyecto:** la TUI rechaza un segundo envío con "ya hay un pedido corriendo en <proyecto>".
+- **Diff para review:** paso `diff` (`run: git diff HEAD` → `diff.patch`, tope 128 KiB de 0002 §5.6) antes de `review`, que lo usa como contexto.
+- **Criterio 6 acotado:** el pedido no aparece en el argv de `maestro` ni en el event log. El prompt de agy viaja por argv (riesgo R2 de 0002, ya aceptado).
+
+### Criterios adicionales (SÍ/NO)
+13. ¿Con agy `SUCCESS` + solo `command` denegados pero **sin** `check`, el paso va a `waiting_approval` como en 0002?
+14. ¿Una denegación mixta (`command` + `Write`) o agy no-`SUCCESS` sigue el camino de 0002?
+15. ¿`check` se guarda como lista, se valida contra la allowlist y se ejecuta sin re-partir?
+16. ¿`--request-file` fuera de `<state_root>/requests/`, con modo distinto de `0600` o > 128 KiB se rechaza con exit 2?
+17. ¿Los logs y requests quedan `0700`/`0600`, el request se borra al terminar el job y la TUI no deja zombies?
+18. ¿Un segundo pedido al mismo proyecto con un `ask` vivo se rechaza?
+19. ¿`MAESTRO_PROFILE` inválido da error claro (exit 2)?
+20. ¿El YAML creado por `project add`/modal queda `0600` y una ruta que es symlink a un directorio sensible (`~/.ssh`, `/etc`) se rechaza?
