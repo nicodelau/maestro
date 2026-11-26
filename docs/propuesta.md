@@ -115,6 +115,15 @@ Flags confirmados con `agy --help` (1.5.11):
 - `--model` aplica solo a esa ejecución. Maestro nunca usa `/model`, porque cambiaría el default persistente de la sesión interactiva de Nico.
 - Fuentes: code.claude.com/docs/en/model-config, antigravity.google/docs/cli/headless y /cli/reference.
 
+#### 4.1b Hallazgos de la Fase 0 (26/11, ADR 0001)
+
+- **3 agy Hydrogen en paralelo funcionan** en worktrees separados: exit 0, `conversation_id` distintos, stderr vacío, unos 7 s cada uno.
+- **Claude:** `opus` resuelve a `claude-opus-5-5` y corre con la suscripción (`apiKeySource: none`). El evento `rate_limit_event` trae la utilización de las ventanas de 5 h y 7 d, y la TUI lo usa como medidor de cupo.
+- **Errores de Claude:** un error de modelo sale con exit 1 e `is_error: true` aunque `subtype` diga `"success"`. El parser se fija en `is_error`.
+- **agy:** no expone cupo. Un slug inválido da exit 1 y `status: ERROR`, sin caer en otro modelo. `--conversation` reanuda con el mismo id.
+- **Ahorro medido:** `--strict-mcp-config` con solo las MCP del paso baja el contexto base de Claude de 45.8k a 36k tokens (−22 %). Pasa a ser obligatorio en el adaptador.
+- **Pendiente:** fixtures de cupo agotado real, concurrencia con un agy interactivo abierto, pedidos de permiso en headless.
+
 #### 4.2 Fan-out seguro de agy (**decidido por Nico, t248u: hasta 3**)
 
 La regla "nunca un segundo proceso agy" nació para no pisar la sesión interactiva de Nico. Nico la actualizó: Maestro puede correr hasta 3 agy headless propios, con estas garantías:
@@ -145,6 +154,7 @@ La regla "nunca un segundo proceso agy" nació para no pisar la sesión interact
 | Fan-out con contexto mínimo | Cada worker Hydrogen recibe **solo su subtarea**, sus `files:` y los contratos o interfaces que toca, no la spec entera. El merge y la review ven solo el diff combinado | Tres subtareas de unos 3k de contexto cada una, en lugar de un implementador con 15k o más |
 | Effort por rol | Decidido: Neon `xhigh` (implementación y fallback de specs y reviews), Hydrogen `medium` (subtareas del fan-out). Va en el slug, así que el YAML solo elige el alias | |
 | Caché | Clave = hash del input empaquetado, el modelo y la versión del prompt. Si se repite, se reutiliza la salida | Volver a correr un workflow después de un fallo de test no repite la pre-spec |
+| MCP mínimas | Claude siempre con `--strict-mcp-config --mcp-config <solo las del paso>`. Medido: −22 % de contexto base por llamada (45.8k → 36k) | Un "OK" pasa de 45.8k a 36k |
 | Reanudar la sesión | `--resume` del mismo CLI dentro de un mismo rol. Al cambiar de agente se pasa el checkpoint, no el transcript | |
 | Presupuesto por paso | `budget: {tokens, turns, minutes}`. Al pasarse, el paso se corta y queda `blocked`, sin reintentos infinitos (1 reparación por defecto) | |
 | Salidas con esquema | `--json-schema` o validación estricta, para no gastar turnos en "reformateá esto" | |
@@ -287,6 +297,78 @@ fallback_on: [QUOTA_EXHAUSTED]    # nunca AUTH_REQUIRED / POLICY_DENIED / NETWOR
 - **Estilo:** marco redondeado; el color de acento según el perfil (ámbar work, verde agua personal); íconos de estado ●◉○✔✖⚑; tipografía de la terminal con glifos Nerd Font opcionales; título en ASCII de "MAESTRO" con una batuta en el splash; tema configurable en `profiles/*/theme.toml`. Un guiño a la música (Batuta, Taquilla…): los workflows son "partituras" y los pasos "compases".
 - **Teclado primero**, mouse opcional. Funciona por SSH (para el cliente remoto).
 
+## 7b. Proyectos: una pantalla por proyecto ("tmux adentro de tmux")
+
+Pedido de Nico (t250u): cada proyecto es **su propia pantalla** dentro de Maestro, con sus agentes, workflows, logs, medidor de tokens, repo y perfil. Los proyectos se crean, cambian y cierran con teclas, y los que quedan en segundo plano siguen corriendo.
+
+### Modelo
+
+- **Proyecto** = `{id, nombre, perfil (work|personal), repo_path, workflows, router override, MCP, presupuesto diario}`. Cada uno tiene su **propio** event log, jobs, colas y medidor dentro del estado del perfil (`~/.local/state/maestro/<perfil>/projects/<id>/`).
+- **Una instancia de Maestro = un perfil.** Una sesión `--profile work` solo puede abrir proyectos `work`, y lo mismo para `personal`. Si se quiere ver los dos a la vez, se abren dos Maestro, cada uno en su terminal, con colores distintos. No se mezclan nunca.
+- **Límites compartidos:** `agy.max_procs: 3` y el cupo de Claude son **globales del perfil**, no por proyecto. El scheduler los reparte con una prioridad por proyecto (por defecto, *round-robin* entre proyectos con jobs listos). Un proyecto en segundo plano no puede dejar sin agy a los demás: `max_agy_per_project` vale 2 por defecto.
+- **Segundo plano:** cambiar de pantalla **no pausa** nada. Los jobs siguen en el supervisor (que es el daemon, no la TUI). La barra de tabs muestra el estado de cada proyecto y, si un proyecto de fondo necesita aprobación o falla, aparece un badge y se manda un ntfy.
+- **Persistencia:** las pestañas abiertas, el orden, el proyecto activo y el layout de cada pantalla se guardan en `session.json` del perfil. Al reabrir Maestro, todo vuelve igual. Los jobs que seguían corriendo en el daemon se re-adjuntan sin relanzarse.
+- **Cerrar ≠ cancelar:** cerrar un proyecto con jobs vivos pide confirmar: (a) dejarlo corriendo oculto, (b) pausar en un checkpoint seguro o (c) cancelar. Nunca se mata un proceso que está escribiendo sin checkpoint.
+
+### Teclas (prefijo `Ctrl-a`, configurable; elegido para no chocar con el `Ctrl-b` de tmux)
+
+| Tecla | Acción |
+|---|---|
+| `Ctrl-a 1…9` | Ir al proyecto N |
+| `Ctrl-a n` / `Ctrl-a p` | Proyecto siguiente / anterior |
+| `Ctrl-a Tab` | Volver al último proyecto |
+| `Ctrl-a w` | **Selector de proyectos** (búsqueda difusa por nombre o repo, con estado y tokens del día) |
+| `Ctrl-a c` | Crear proyecto: asistente con nombre, repo y workflows; el perfil es el de la sesión |
+| `Ctrl-a ,` | Renombrar |
+| `Ctrl-a x` | Cerrar (con la confirmación de arriba) |
+| `Ctrl-a z` | Zoom del panel enfocado (log o diff a pantalla completa) |
+| `Ctrl-a a` | Mandar un `Ctrl-a` literal al panel (por ejemplo, a un PTY) |
+
+### Layout con barra de proyectos
+
+```
+╭─ MAESTRO · WORK ▲ ───────────────────────────────────────────── 08:45 BA ─╮
+│ 1:app-link ◉  2:new-sms-app ⚑1  3:auth-system ✔  4:maestro ○   [Ctrl-a w] │
+├──────────────────────┬─────────────────────────────────────────────────────┤
+│ AGENTES (app-link)   │ WORKFLOW  ticket-to-pr · PROJ-123                    │
+│ ● claude·opus   5%·5h│  ✔ fetch ─ ✔ prespec ─ ✔ approve ─ ◉ fanout[3]      │
+│ ◉ agy·H #1  run      │  ○ merge ─ ○ verify ─ ○ review ─ ○ pr              │
+│ ◉ agy·H #2  run      │                                                     │
+├──────────────────────┼─────────────────────────────────────────────────────┤
+│ TOKENS (proyecto)    │ LOG  agy·H #1 › subtask 1                           │
+│ hoy  52.1k           │ 08:44 edit internal/bridge/token.go (+12 −2)        │
+│ perfil agy 2/3 procs │ 08:45 run go test ./internal/bridge/... → ok        │
+├──────────────────────┴─────────────────────────────────────────────────────┤
+│ ⚑ 2:new-sms-app espera aprobación: gh pr create    [Ctrl-a 2] para ir      │
+╰────────────────────────────────────────────────────────────────────────────╯
+```
+
+Íconos de la barra: `◉` corriendo, `⚑N` N aprobaciones pendientes, `✖` falló/bloqueado, `✔` terminado, `○` inactivo. El proyecto activo va resaltado con el color del perfil.
+
+### Configuración: `projects/<id>.yaml` (en `~/.config/maestro/<perfil>/projects/`, fuera del repo)
+
+```yaml
+id: app-link
+name: app-link
+profile: work                       # tiene que coincidir con la sesión, si no, no carga
+repo: ~/code/app-link
+default_branch: main
+workflows: [ticket-to-pr, bugfix-red-green]
+router:                             # override opcional sobre profiles/work/router.yaml
+  limits: { max_agy_per_project: 2 }
+mcp: [context7]
+budget: { tokens_per_day: 400000 }
+memory: { notion_topic: "app-link" }
+notify: { ntfy_topic: "work-maestro" }
+layout: default                      # o "focus-log", "review"
+```
+
+El repo incluye solo **ejemplos** en `projects/examples/` (por ejemplo `maestro.yaml` personal, apuntando al propio repo). No se versionan proyectos reales de la empresa.
+
+### CLI
+
+`maestro --profile work` abre la última sesión. Además: `maestro --profile work --project app-link`, `maestro project new|list|close <id>` y `maestro attach` (re-adjunta la TUI al daemon de ese perfil).
+
 ## 8. Stack
 
 | | Go + Bubble Tea | **Rust + Ratatui** | TS + Ink |
@@ -308,20 +390,22 @@ maestro/
 ├── Cargo.toml                 # workspace
 ├── crates/
 │   ├── maestro-cli/           # binario: args, perfil, arranque TUI / daemon / remoto
-│   ├── maestro-tui/           # Ratatui: paneles, tema, keymap
+│   ├── maestro-tui/           # Ratatui: paneles, tema, keymap, barra de proyectos, selector
 │   ├── maestro-core/          # tipos: Job, Step, Event, errores tipados
 │   ├── maestro-engine/        # parser YAML, validación, DAG, estados, leases
 │   ├── maestro-router/        # roles → agente@modelo, cupo, fallback, semáforos, fan-out
 │   ├── maestro-supervisor/    # procesos, PTY, timeouts, cancelación
 │   ├── maestro-adapters/      # claude, agy, grok opcional (+ fixtures por versión)
 │   ├── maestro-context/       # packer, presupuestos, caché, recorte de logs
-│   ├── maestro-store/         # SQLite: event log, jobs, outbox
+│   ├── maestro-store/         # SQLite: event log, jobs, outbox, sesión y proyectos por perfil
 │   └── maestro-tools/         # jira, gh, notion, aws-ro, ntfy, mcp
 ├── workflows/
 │   ├── work/ticket-to-pr.yaml
 │   ├── work/bugfix-red-green.yaml
 │   └── personal/side-project-feature.yaml
 ├── schemas/                   # workflow.schema.json, prespec.json, handoff.json
+├── projects/
+│   └── examples/              # proyectos de ejemplo (los reales viven en ~/.config/maestro/<perfil>/projects/)
 ├── profiles/
 │   ├── work/{profile.toml,router.yaml,theme.toml,allowlist.toml}
 │   └── personal/{profile.toml,router.yaml,theme.toml,allowlist.toml}
@@ -382,12 +466,13 @@ Pre-alfa. Ver docs/architecture.md y docs/decisions/.
 
 ## 11. Plan por fases (MVP)
 
-- **Fase 0, spike (sin repo de producto):** `agy models` ya se corrió en la PC del laburo (falta en casa), probar concurrencia de `agy -p` en una carpeta de prueba (sin tocar tmux 0:1) y grabar fixtures de stream-json de los CLI (éxito, error de permisos, cupo, cancelación), confirmar los flags headless y resume, y verificar que se pueden mantener los permisos nativos. Entregable: `docs/adapters.md`.
+- **Fase 0, spike: ✅ hecho el 26/11 (ver `docs/decisions/0001-fase-0.md`).** Lo planeado era: `agy models` ya se corrió en la PC del laburo (falta en casa), probar concurrencia de `agy -p` en una carpeta de prueba (sin tocar tmux 0:1) y grabar fixtures de stream-json de los CLI (éxito, error de permisos, cupo, cancelación), confirmar los flags headless y resume, y verificar que se pueden mantener los permisos nativos. Entregable: `docs/adapters.md`.
 - **Fase 1, núcleo:** crear el repo, `maestro-core/store/engine` con un executor falso, parser YAML con validación y tests verdes (TDD).
 - **Fase 2, un agente:** adaptador Claude, supervisor y una TUI mínima (agentes, progreso, log, aprobaciones). Workflow `ticket-to-pr` hasta la pre-spec en modo acompañado.
 - **Fase 3, ruteo:** adaptador agy (Neon), router agente@modelo con fallback por cupo, panel de tokens. Grok como adaptador opcional.
 - **Fase 3b, fan-out:** worktrees, hasta 3 workers Hydrogen en paralelo (aprobado) después de verificar la concurrencia en el spike, y merge determinista.
 - **Fase 4, ahorro:** caché, context packer, presupuestos, recorte de logs y medición frente a la línea base.
+- **Fase 4b, proyectos:** barra de tabs, selector, `projects/*.yaml`, sesión persistente y scheduler que reparte agy y cupo entre proyectos.
 - **Fase 5, perfiles y remoto:** perfil personal en casa, cliente remoto SSH para work, ntfy y tema final.
 
 ## 12. Criterios de aceptación (SÍ/NO)
@@ -424,3 +509,14 @@ Pre-alfa. Ver docs/architecture.md y docs/decisions/.
 30. ¿Un resume de agy usa solo `--conversation <id>` con un ID que Maestro creó y registró?
 31. ¿Si falla la prueba de concurrencia de 3 agy, el fan-out baja a serie y avisa por ntfy?
 32. ¿El aviso por ntfy del fallback llega al tópico del perfil activo y nunca al del otro perfil?
+33. ¿`Ctrl-a 1…9` cambia al proyecto N y `Ctrl-a w` abre el selector con el estado de cada proyecto?
+34. ¿Cambiar de proyecto deja corriendo los jobs del proyecto anterior?
+35. ¿Un proyecto en segundo plano que pide aprobación muestra `⚑` en la barra de tabs y manda un ntfy?
+36. ¿Cada proyecto muestra solo sus propios logs, workflows y tokens?
+37. ¿Al cerrar y reabrir Maestro vuelven los mismos proyectos, el mismo orden y el mismo proyecto activo, y los jobs vivos se re-adjuntan sin relanzarse?
+38. ¿Una sesión `--profile work` rechaza abrir un `projects/*.yaml` con `profile: personal`, y viceversa?
+39. ¿La suma de procesos agy de todos los proyectos del perfil nunca supera `agy.max_procs: 3`?
+40. ¿Un proyecto nunca usa más de `max_agy_per_project` procesos agy a la vez?
+41. ¿Cerrar un proyecto con jobs vivos pide elegir entre seguir oculto, pausar o cancelar, y nunca mata un proceso sin checkpoint?
+42. ¿El prefijo `Ctrl-a` no interfiere con el `Ctrl-b` de un tmux exterior?
+43. ¿Cada llamada de Claude que lanza Maestro incluye `--strict-mcp-config`?

@@ -1,0 +1,15 @@
+# Ejemplo de proyecto (perfil personal). Los proyectos reales viven en
+# ~/.config/maestro/<perfil>/projects/ y no se versionan.
+id: maestro
+name: maestro
+profile: personal
+repo: ~/Projects/maestro
+default_branch: main
+workflows: [ticket-to-pr]
+router:
+  limits: { max_agy_per_project: 2 }
+mcp: [context7]
+budget: { tokens_per_day: 200000 }
+memory: { notion_topic: "maestro" }
+notify: { ntfy_topic: "personal-maestro" }
+layout: default
