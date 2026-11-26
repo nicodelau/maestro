@@ -1,0 +1,214 @@
+# Fixture manifest for maestro-adapters & maestro-supervisor tests.
+# Real fixtures were captured in Phase 0 (ADR 0001); synthetic fixtures cover
+# error paths not yet observed in real captures.
+
+[[fixture]]
+id = "claude/ok"
+stdout = "claude/ok.jsonl"
+agent = "claude"
+cli_version = "2.1.332"
+requested_model = "claude-opus-5-5"
+exit_code = 0
+synthetic = false
+
+[[fixture]]
+id = "claude/ok-strict-mcp"
+stdout = "claude/ok-strict-mcp.jsonl"
+agent = "claude"
+cli_version = "2.1.332"
+requested_model = "claude-opus-5-5"
+exit_code = 0
+synthetic = false
+
+[[fixture]]
+id = "claude/resume"
+stdout = "claude/resume.jsonl"
+agent = "claude"
+cli_version = "2.1.332"
+requested_model = "claude-opus-5-5"
+exit_code = 0
+synthetic = false
+
+[[fixture]]
+id = "claude/badmodel"
+stdout = "claude/badmodel.jsonl"
+stderr = "claude/badmodel.stderr.txt"
+agent = "claude"
+cli_version = "2.1.332"
+requested_model = "no-such-model-xyz"
+exit_code = 1
+synthetic = false
+
+[[fixture]]
+id = "agy/neon-xhigh-ok"
+stdout = "agy/neon-xhigh-ok.jsonl"
+agent = "agy"
+cli_version = "1.5.11"
+requested_model = "gemini-4-neon-xhigh"
+exit_code = 0
+synthetic = false
+
+[[fixture]]
+id = "agy/hydrogen-medium-ok"
+stdout = "agy/hydrogen-medium-ok.jsonl"
+agent = "agy"
+cli_version = "1.5.11"
+requested_model = "gemini-4-hydrogen-medium"
+exit_code = 0
+synthetic = false
+
+[[fixture]]
+id = "agy/resume-conversation"
+stdout = "agy/resume-conversation.jsonl"
+agent = "agy"
+cli_version = "1.5.11"
+requested_model = "gemini-4-hydrogen-medium"
+exit_code = 0
+synthetic = false
+
+[[fixture]]
+id = "agy/concurrent-1"
+stdout = "agy/concurrent-1.jsonl"
+agent = "agy"
+cli_version = "1.5.11"
+requested_model = "gemini-4-hydrogen-medium"
+exit_code = 0
+synthetic = false
+
+[[fixture]]
+id = "agy/concurrent-2"
+stdout = "agy/concurrent-2.jsonl"
+agent = "agy"
+cli_version = "1.5.11"
+requested_model = "gemini-4-hydrogen-medium"
+exit_code = 0
+synthetic = false
+
+[[fixture]]
+id = "agy/concurrent-3"
+stdout = "agy/concurrent-3.jsonl"
+agent = "agy"
+cli_version = "1.5.11"
+requested_model = "gemini-4-hydrogen-medium"
+exit_code = 0
+synthetic = false
+
+[[fixture]]
+id = "agy/badmodel"
+stdout = "agy/badmodel.jsonl"
+stderr = "agy/badmodel.stderr.txt"
+agent = "agy"
+cli_version = "1.5.11"
+requested_model = "gemini-4-nope"
+exit_code = 1
+synthetic = false
+
+[[fixture]]
+id = "agy/permission-denied-command"
+stdout = "agy/permission-denied-command.jsonl"
+stderr = "agy/permission-denied-command.stderr.txt"
+agent = "agy"
+cli_version = "1.5.11"
+requested_model = "gemini-4-hydrogen-medium"
+exit_code = 0
+synthetic = false
+
+[[fixture]]
+id = "synthetic/claude/exit0-is-error"
+stdout = "synthetic/claude/exit0-is-error.jsonl"
+agent = "claude"
+requested_model = "claude-opus-5-5"
+exit_code = 0
+synthetic = true
+derived_from = "claude/badmodel.jsonl"
+changes = "exit_code 0 with is_error=true and api_error_status=null"
+
+[[fixture]]
+id = "synthetic/claude/quota-429"
+stdout = "synthetic/claude/quota-429.jsonl"
+agent = "claude"
+requested_model = "claude-opus-5-5"
+exit_code = 1
+synthetic = true
+derived_from = "claude/badmodel.jsonl"
+changes = "api_error_status 404->429, api_error_type rate_limit_error"
+
+[[fixture]]
+id = "synthetic/claude/rate-limit-rejected"
+stdout = "synthetic/claude/rate-limit-rejected.jsonl"
+agent = "claude"
+requested_model = "claude-opus-5-5"
+exit_code = 1
+synthetic = true
+derived_from = "claude/ok.jsonl"
+changes = "rate_limit_info.status allowed->rejected, result is_error=true"
+
+[[fixture]]
+id = "synthetic/claude/auth-401"
+stdout = "synthetic/claude/auth-401.jsonl"
+agent = "claude"
+requested_model = "claude-opus-5-5"
+exit_code = 1
+synthetic = true
+derived_from = "claude/badmodel.jsonl"
+changes = "api_error_status 404->401, api_error_type authentication_error"
+
+[[fixture]]
+id = "synthetic/claude/auth-403"
+stdout = "synthetic/claude/auth-403.jsonl"
+agent = "claude"
+requested_model = "claude-opus-5-5"
+exit_code = 1
+synthetic = true
+derived_from = "claude/badmodel.jsonl"
+changes = "api_error_status 404->403, api_error_type permission_error"
+
+[[fixture]]
+id = "synthetic/claude/api-key-source"
+stdout = "synthetic/claude/api-key-source.jsonl"
+agent = "claude"
+requested_model = "claude-opus-5-5"
+exit_code = 0
+synthetic = true
+derived_from = "claude/ok.jsonl"
+changes = "init.apiKeySource none->ANTHROPIC_API_KEY"
+
+[[fixture]]
+id = "synthetic/claude/truncated"
+stdout = "synthetic/claude/truncated.jsonl"
+agent = "claude"
+requested_model = "claude-opus-5-5"
+exit_code = 1
+synthetic = true
+derived_from = "claude/ok.jsonl"
+changes = "removed result event to simulate truncated stream"
+
+[[fixture]]
+id = "synthetic/claude/invalid-json"
+stdout = "synthetic/claude/invalid-json.jsonl"
+agent = "claude"
+requested_model = "claude-opus-5-5"
+exit_code = 1
+synthetic = true
+derived_from = "claude/ok.jsonl"
+changes = "inserted malformed JSON line"
+
+[[fixture]]
+id = "synthetic/agy/error-other"
+stdout = "synthetic/agy/error-other.jsonl"
+agent = "agy"
+requested_model = "gemini-4-neon-xhigh"
+exit_code = 1
+synthetic = true
+derived_from = "agy/badmodel.jsonl"
+changes = "result.error changed to non-model internal error"
+
+[[fixture]]
+id = "synthetic/agy/truncated"
+stdout = "synthetic/agy/truncated.jsonl"
+agent = "agy"
+requested_model = "gemini-4-neon-xhigh"
+exit_code = 1
+synthetic = true
+derived_from = "agy/neon-xhigh-ok.jsonl"
+changes = "removed result event to simulate truncated stream"

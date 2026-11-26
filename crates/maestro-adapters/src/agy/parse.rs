@@ -1,0 +1,278 @@
+use maestro_core::{
+    truncate_stderr_tail, AgentKind, ErrorCode, ExecutionResult, ExitStatusInfo, Outcome,
+    TokenUsage,
+};
+use serde_json::Value;
+
+use crate::contract::{AgentEvent, StreamParser};
+
+#[derive(Debug)]
+pub struct AgyStreamParser {
+    requested_model: String,
+    model_reported: Option<String>,
+    external_session_id: Option<String>,
+    permission_mode: Option<String>,
+    accumulated_text: String,
+    result_text: Option<String>,
+    result_status: Option<String>,
+    result_error: Option<String>,
+    usage: TokenUsage,
+    permission_denials: Vec<String>,
+    saw_result: bool,
+    invalid_json: bool,
+}
+
+impl AgyStreamParser {
+    pub fn new(requested_model: &str) -> Self {
+        Self {
+            requested_model: requested_model.to_string(),
+            model_reported: None,
+            external_session_id: None,
+            permission_mode: None,
+            accumulated_text: String::new(),
+            result_text: None,
+            result_status: None,
+            result_error: None,
+            usage: TokenUsage::default(),
+            permission_denials: Vec::new(),
+            saw_result: false,
+            invalid_json: false,
+        }
+    }
+
+    fn capture_conversation_id(&mut self, id: Option<&str>) {
+        if self.external_session_id.is_none() {
+            if let Some(conv_id) = id {
+                if !conv_id.is_empty() {
+                    self.external_session_id = Some(conv_id.to_string());
+                }
+            }
+        }
+    }
+}
+
+impl StreamParser for AgyStreamParser {
+    fn feed_line(&mut self, line: &str) -> Vec<AgentEvent> {
+        if line.trim().is_empty() {
+            return Vec::new();
+        }
+
+        let value: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => {
+                self.invalid_json = true;
+                return Vec::new();
+            }
+        };
+
+        let mut events = Vec::new();
+        let event_kind = value.get("event").and_then(Value::as_str).unwrap_or("");
+
+        match event_kind {
+            "init" => {
+                let conv_id = value.get("conversation_id").and_then(Value::as_str);
+                self.capture_conversation_id(conv_id);
+
+                let model = value
+                    .pointer("/init/model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let permission_mode = value
+                    .pointer("/init/permission_mode")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+
+                if !model.is_empty() {
+                    self.model_reported = Some(model.clone());
+                }
+                self.permission_mode = permission_mode.clone();
+
+                events.push(AgentEvent::Init {
+                    model,
+                    external_session_id: conv_id.unwrap_or("").to_string(),
+                    permission_mode,
+                    api_key_source: None,
+                });
+            }
+            "step_update" => {
+                let conv_id = value
+                    .pointer("/step_update/conversation_id")
+                    .and_then(Value::as_str);
+                self.capture_conversation_id(conv_id);
+
+                if let Some(delta) = value
+                    .pointer("/step_update/text_delta")
+                    .and_then(Value::as_str)
+                {
+                    if !delta.is_empty() {
+                        self.accumulated_text.push_str(delta);
+                        events.push(AgentEvent::TextDelta(delta.to_string()));
+                    }
+                }
+            }
+            "result" => {
+                self.saw_result = true;
+                if let Some(res) = value.get("result") {
+                    self.capture_conversation_id(res.get("conversation_id").and_then(Value::as_str));
+
+                    self.result_status = res
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    self.result_error = res
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    self.result_text = res
+                        .get("response")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+
+                    if let Some(usage_obj) = res.get("usage") {
+                        let usage = parse_agy_usage(usage_obj);
+                        self.usage = usage;
+                        events.push(AgentEvent::Usage(usage));
+                    }
+
+                    if let Some(denied) = res.get("denied_actions").and_then(Value::as_array) {
+                        for item in denied {
+                            self.permission_denials.push(format_denied_action(item));
+                        }
+                    }
+                }
+                events.push(AgentEvent::Finished);
+            }
+            _ => {}
+        }
+
+        events
+    }
+
+    fn finish(
+        self: Box<Self>,
+        exit: ExitStatusInfo,
+        stderr_tail: &str,
+        duration_ms: u64,
+    ) -> ExecutionResult {
+        let outcome = if exit.timed_out {
+            Outcome::Failure(ErrorCode::Timeout)
+        } else if exit.cancelled {
+            Outcome::Failure(ErrorCode::Cancelled)
+        } else if !self.saw_result || self.invalid_json {
+            Outcome::Failure(ErrorCode::OutputInvalid)
+        } else if !self.permission_denials.is_empty() {
+            Outcome::Failure(ErrorCode::PolicyDenied)
+        } else if exit.code == Some(0) && self.result_status.as_deref() == Some("SUCCESS") {
+            if self.model_reported.as_deref() == Some(self.requested_model.as_str()) {
+                Outcome::Success
+            } else {
+                Outcome::Failure(ErrorCode::AdapterUnsupported)
+            }
+        } else if self.result_status.as_deref() == Some("ERROR")
+            && self
+                .result_error
+                .as_deref()
+                .is_some_and(|err| err.starts_with("invalid model selection"))
+        {
+            Outcome::Failure(ErrorCode::AdapterUnsupported)
+        } else {
+            Outcome::Failure(ErrorCode::Unknown)
+        };
+
+        let response_text = match self.result_text {
+            Some(text) => Some(text),
+            None if !self.accumulated_text.is_empty() => Some(self.accumulated_text),
+            None => None,
+        };
+
+        let error_detail = if outcome.is_success() {
+            None
+        } else if self.invalid_json {
+            Some("invalid JSON line in agy stream".to_string())
+        } else if !self.saw_result {
+            Some("missing result event in agy stream".to_string())
+        } else if outcome == Outcome::Failure(ErrorCode::PolicyDenied) {
+            let denied = self.permission_denials.join(", ");
+            Some(format!("agy denied actions: {denied}"))
+        } else if self.result_error.is_some() {
+            self.result_error
+        } else if outcome == Outcome::Failure(ErrorCode::AdapterUnsupported) {
+            Some(format!(
+                "model mismatch: requested '{}', reported '{:?}'",
+                self.requested_model, self.model_reported
+            ))
+        } else {
+            Some(format!(
+                "agy exited with {:?} and status {:?}",
+                exit.code, self.result_status
+            ))
+        };
+
+        ExecutionResult {
+            agent: AgentKind::Agy,
+            outcome,
+            exit,
+            model_reported: self.model_reported,
+            external_session_id: self.external_session_id,
+            permission_mode: self.permission_mode,
+            response_text,
+            usage: self.usage,
+            quota: None,
+            permission_denials: self.permission_denials,
+            list_price_equivalent_usd: None,
+            duration_ms,
+            stderr_tail: truncate_stderr_tail(stderr_tail),
+            error_detail,
+        }
+    }
+}
+
+fn parse_agy_usage(usage_obj: &Value) -> TokenUsage {
+    let input = usage_obj
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = usage_obj
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage_obj
+        .get("cache_read_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let thinking = usage_obj
+        .get("thinking_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = usage_obj
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| input.saturating_add(output).saturating_add(cache_read));
+
+    TokenUsage {
+        input,
+        output,
+        cache_read,
+        cache_creation: 0,
+        thinking,
+        total,
+    }
+}
+
+fn format_denied_action(item: &Value) -> String {
+    if let Some(text) = item.as_str() {
+        return text.to_string();
+    }
+    match (
+        item.get("action").and_then(Value::as_str),
+        item.get("display_name").and_then(Value::as_str),
+    ) {
+        (Some(action), Some(display)) if !action.is_empty() && !display.is_empty() => {
+            format!("{action} ({display})")
+        }
+        (Some(action), _) if !action.is_empty() => action.to_string(),
+        (_, Some(display)) if !display.is_empty() => display.to_string(),
+        _ => item.to_string(),
+    }
+}
