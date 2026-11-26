@@ -45,6 +45,11 @@ impl Keymap {
     }
 
     pub fn handle(&mut self, key: KeyEvent) -> Action {
+        if key.code == KeyCode::Char('b') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.pending = false;
+            return Action::Passthrough(key);
+        }
+
         if !self.pending {
             if key.code == self.prefix.code && key.modifiers == self.prefix.modifiers {
                 self.pending = true;

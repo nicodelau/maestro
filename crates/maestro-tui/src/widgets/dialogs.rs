@@ -93,6 +93,50 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
             ];
             (popup, " RENOMBRAR PROYECTO ", lines)
         }
+        ModalState::ConfirmApprove {
+            approval_id,
+            summary,
+        } => {
+            let popup = centered_rect(area, 56, 7);
+            let lines = vec![
+                Line::from(format!("¿Aprobar {approval_id}?")),
+                Line::from(summary.as_str()),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "[y] confirmar  [n/Esc] cancelar",
+                    Style::default().fg(theme.muted),
+                )),
+            ];
+            (popup, " CONFIRMAR APROBACION ", lines)
+        }
+        ModalState::ConfirmReject {
+            approval_id,
+            summary,
+        } => {
+            let popup = centered_rect(area, 56, 7);
+            let lines = vec![
+                Line::from(format!("¿Rechazar {approval_id}?")),
+                Line::from(summary.as_str()),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "[y] confirmar  [n/Esc] cancelar",
+                    Style::default().fg(theme.muted),
+                )),
+            ];
+            (popup, " CONFIRMAR RECHAZO ", lines)
+        }
+        ModalState::ConfirmCancelJob { job_id } => {
+            let popup = centered_rect(area, 50, 6);
+            let lines = vec![
+                Line::from(format!("¿Cancelar job {job_id}?")),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "[y] confirmar  [n/Esc] cancelar",
+                    Style::default().fg(theme.muted),
+                )),
+            ];
+            (popup, " CANCELAR JOB ", lines)
+        }
         ModalState::ConfirmQuit => {
             let popup = centered_rect(area, 36, 5);
             let lines = vec![
