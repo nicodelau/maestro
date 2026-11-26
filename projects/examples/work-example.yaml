@@ -1,0 +1,15 @@
+# Ejemplo de proyecto (perfil work). Los proyectos reales viven en
+# ~/.config/maestro/<perfil>/projects/ y no se versionan.
+id: work-example
+name: work-example
+profile: work
+repo: ~/code/work-example
+default_branch: develop
+workflows: [ticket-to-pr]
+router:
+  limits: { max_agy_per_project: 2 }
+mcp: [context7]
+budget: { tokens_per_day: 250000 }
+memory: { notion_topic: "work-example" }
+notify: { ntfy_topic: "work-example" }
+layout: default

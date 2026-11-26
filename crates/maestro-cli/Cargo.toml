@@ -5,7 +5,28 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+clap.workspace = true
+crossterm.workspace = true
+dirs.workspace = true
+maestro-adapters = { path = "../maestro-adapters" }
 maestro-core.workspace = true
+maestro-engine = { path = "../maestro-engine" }
+maestro-router = { path = "../maestro-router" }
+maestro-store = { path = "../maestro-store" }
+maestro-supervisor = { path = "../maestro-supervisor" }
+maestro-tui = { path = "../maestro-tui" }
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
 [[bin]]
 name = "maestro"
 path = "src/main.rs"
