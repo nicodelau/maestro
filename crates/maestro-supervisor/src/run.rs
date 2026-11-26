@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use maestro_adapters::{Adapter, AgentEvent, Invocation};
 use maestro_core::{
-    countable_tokens, now_ms, AgentKind, ErrorCode, Event, EventEnvelope, EventSink,
+    countable_tokens, now_ms, sha256_hex, AgentKind, ErrorCode, Event, EventEnvelope, EventSink,
     ExecutionResult, ExitStatusInfo, JobId, MaestroError, Outcome, ProfileGuard, ProjectId,
     SessionRegistry, StepId, TokenUsage,
 };
@@ -246,8 +246,9 @@ impl Supervisor {
         let pid = proc.pid();
         let pgid = proc.pgid();
 
+        let logged_args = redact_allowed_tools_args(&spec.args);
         let argv = maestro_core::RedactedArgv::new(
-            &spec.args,
+            &logged_args,
             spec.prompt_arg_index,
             spec.stdin.as_deref(),
         );
@@ -607,6 +608,43 @@ impl Supervisor {
             append_error.get_or_insert(err);
         }
     }
+}
+
+fn redact_allowed_tools_args(args: &[String]) -> Vec<String> {
+    let mut out = args.to_vec();
+    let mut i = 0;
+    while i < out.len() {
+        if out[i] == "--allowedTools" {
+            if let Some(val) = out.get_mut(i + 1) {
+                *val = redact_allowed_tools_list(val);
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = out[i].strip_prefix("--allowedTools=") {
+            let redacted = format!("--allowedTools={}", redact_allowed_tools_list(val));
+            out[i] = redacted;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn redact_allowed_tools_list(raw: &str) -> String {
+    raw.split(',')
+        .map(redact_allowed_tool_entry)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn redact_allowed_tool_entry(entry: &str) -> String {
+    if let Some((name, rest)) = entry.split_once('(') {
+        if let Some(spec) = rest.strip_suffix(')') {
+            let digest = sha256_hex(spec);
+            let short = digest.get(..8).unwrap_or(&digest);
+            return format!("{name}(<sha256:{short}>)");
+        }
+    }
+    entry.to_owned()
 }
 
 fn apply_store_error(result: &mut ExecutionResult, err: MaestroError) {

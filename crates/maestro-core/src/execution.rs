@@ -164,6 +164,28 @@ pub struct ExecutionResult {
     pub error_detail: Option<String>,
 }
 
+impl Default for ExecutionResult {
+    fn default() -> Self {
+        Self {
+            agent: AgentKind::Claude,
+            outcome: Outcome::Success,
+            exit: ExitStatusInfo::default(),
+            model_reported: None,
+            external_session_id: None,
+            permission_mode: None,
+            response_text: None,
+            usage: TokenUsage::default(),
+            quota: None,
+            permission_denials: Vec::new(),
+            denied_tool_rules: Vec::new(),
+            list_price_equivalent_usd: None,
+            duration_ms: 0,
+            stderr_tail: String::new(),
+            error_detail: None,
+        }
+    }
+}
+
 impl ExecutionResult {
     pub fn is_success(&self) -> bool {
         self.outcome.is_success()

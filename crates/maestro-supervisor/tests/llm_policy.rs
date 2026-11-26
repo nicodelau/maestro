@@ -547,8 +547,9 @@ async fn session_recorded_only_on_success_within_budget() {
     assert!(!store.is_recorded(AgentKind::Claude, session_id).unwrap());
 
     // 2. Non-resumable failure (AuthRequired) does NOT record the session.
-    let exec_auth =
-        Arc::new(FakeExecutor::from_manifest(&fixtures_root(), "synthetic/claude/auth-401").unwrap());
+    let exec_auth = Arc::new(
+        FakeExecutor::from_manifest(&fixtures_root(), "synthetic/claude/auth-401").unwrap(),
+    );
     let sup_auth = make_supervisor(exec_auth, store.clone(), dir.path());
     let auth_fail = sup_auth
         .run_step_with(

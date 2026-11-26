@@ -887,10 +887,7 @@ steps:
         fs::read_to_string(repo.join(".maestro/j-perm-e2e-1/plan.md")).unwrap(),
         "OK2"
     );
-    assert_eq!(
-        store.job(&job).unwrap().unwrap().status,
-        JobStatus::Done
-    );
+    assert_eq!(store.job(&job).unwrap().unwrap().status, JobStatus::Done);
 
     let events = store.events_for_project(&project, 0, 500).unwrap();
     assert_eq!(
@@ -909,12 +906,20 @@ steps:
     )));
     for ev in &events {
         let json = serde_json::to_string(ev).unwrap();
-        assert!(!json.contains("NEVER_LEAK_INPUT"), "event leaked input: {json}");
+        assert!(
+            !json.contains("NEVER_LEAK_INPUT"),
+            "event leaked input: {json}"
+        );
         assert!(
             !json.contains("/tmp/never-leak-path.txt"),
             "event leaked denied path: {json}"
         );
     }
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        Event::ProcessSpawned { argv, .. }
+            if argv.as_slice().iter().any(|a| a.contains("Bash(<sha256:"))
+    )));
 }
 
 #[tokio::test]
@@ -932,7 +937,8 @@ async fn ntfy_transport_error_never_contains_topic() {
         Detail::Minimal,
         Some(secret_token.to_owned()),
     );
-    let notifier: Arc<dyn Notifier> = Arc::new(NtfyNotifier::new(cfg, Arc::new(UreqTransport::new())));
+    let notifier: Arc<dyn Notifier> =
+        Arc::new(NtfyNotifier::new(cfg, Arc::new(UreqTransport::new())));
 
     let project = ProjectId::new("proj-ntfy-noleak").unwrap();
     let direct_err = notifier
@@ -1021,7 +1027,8 @@ async fn ntfy_transport_error_never_contains_topic() {
 #[tokio::test]
 async fn agy_resource_exhausted_detail_and_not_retried() {
     let stdout = fs::read_to_string(fixtures_root().join("agy/quota-exhausted.jsonl")).unwrap();
-    let stderr = fs::read_to_string(fixtures_root().join("agy/quota-exhausted.stderr.txt")).unwrap();
+    let stderr =
+        fs::read_to_string(fixtures_root().join("agy/quota-exhausted.stderr.txt")).unwrap();
     let mut parser = AgyAdapter.new_parser("gemini-4-neon-xhigh");
     for line in stdout.lines() {
         let _ = parser.feed_line(line);
