@@ -10,7 +10,7 @@ pub mod real;
 pub mod run;
 pub mod slots;
 
-pub use env::{sanitize_path, EnvPolicy};
+pub use env::{sanitize_path, sanitize_path_excluding, EnvPolicy};
 pub use executor::{Executor, RunningProcess};
 pub use fake::{FakeExecutor, ScriptedCall, ScriptedExecutor};
 pub use guard::pre_spawn_check;

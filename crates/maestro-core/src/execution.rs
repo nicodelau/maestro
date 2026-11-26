@@ -156,6 +156,8 @@ pub struct ExecutionResult {
     pub usage: TokenUsage,
     pub quota: Option<QuotaSnapshot>,
     pub permission_denials: Vec<String>,
+    #[serde(skip)]
+    pub denied_tool_rules: Vec<String>,
     pub list_price_equivalent_usd: Option<f64>,
     pub duration_ms: u64,
     pub stderr_tail: String,

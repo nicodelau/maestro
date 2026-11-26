@@ -1,13 +1,20 @@
 use std::fs;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use maestro_adapters::{Adapter, AgyAdapter, AGY_QUOTA_EXHAUSTED_DETAIL};
 use maestro_core::{
-    AgentKind, Allowlist, ErrorCode, Event, JobId, Notifier, Outcome, Profile, ProfileGuard,
-    ProjectId, ResumeRequest, RoleBackend, RoleRequest, SessionRegistry, StepBudget, StepId,
+    AgentKind, Allowlist, Control, ControlOrigin, ControlQueue, ErrorCode, Event, ExitStatusInfo,
+    JobId, JobStatus, Notifier, NotifyEvent, NotifyKind, Outcome, Profile, ProfileGuard,
+    ProjectConfig, ProjectId, ResumeRequest, RoleBackend, RoleRequest, SessionRegistry, StepBudget,
+    StepId,
 };
-use maestro_notify::{Detail, NotifyConfig, NtfyNotifier, RecordingTransport};
+use maestro_engine::{
+    parse_and_validate, preflight, run_job, JobDeps, JobEnv, RunInputs, ValidationContext,
+};
+use maestro_notify::{Detail, NotifyConfig, NtfyNotifier, RecordingTransport, UreqTransport};
 use maestro_router::{candidates, next_candidate, Dispatcher, Role, RouterConfig};
 use maestro_store::Store;
 use maestro_supervisor::{
@@ -701,4 +708,447 @@ async fn fallback_agy_counts_against_slots() {
     assert!(report.result.is_success());
     assert!(report.fell_back);
     assert_eq!(exec.spawned().len(), 2);
+}
+
+fn engine_guard(repo_root: &Path) -> ProfileGuard {
+    let allowlist = Allowlist {
+        profile: Profile::Personal,
+        binaries: vec!["claude".to_owned(), "agy".to_owned(), "git".to_owned()],
+        mcp: vec![],
+        repos: vec![format!("{}/*", repo_root.parent().unwrap().display())],
+        workflow_dirs: vec!["workflows/personal".to_owned()],
+    };
+    ProfileGuard::new(Profile::Personal, allowlist)
+        .unwrap()
+        .with_base_dir(repo_root)
+}
+
+fn engine_env(repo_root: &Path, project_str: &str, job_str: &str) -> JobEnv {
+    let project = ProjectConfig {
+        id: ProjectId::new(project_str).unwrap(),
+        name: "Integration Proj".to_owned(),
+        profile: Profile::Personal,
+        repo: repo_root.to_string_lossy().into_owned(),
+        default_branch: "main".to_owned(),
+        workflows: vec![],
+        router: None,
+        mcp: vec![],
+        budget: None,
+        layout: "default".to_owned(),
+        memory: None,
+        notify: None,
+    };
+    JobEnv {
+        profile: Profile::Personal,
+        project,
+        repo_root: repo_root.to_path_buf(),
+        job: JobId::new(job_str).unwrap(),
+        guard: engine_guard(repo_root),
+    }
+}
+
+fn parse_engine_plan(yaml: &str, repo_root: &Path) -> maestro_engine::RunPlan {
+    let guard = engine_guard(repo_root);
+    let origin = repo_root.join("workflows/personal/inline.yaml");
+    let ctx = ValidationContext {
+        guard: &guard,
+        allowed_dirs: &[repo_root.join("workflows/personal")],
+    };
+    let wf = parse_and_validate(yaml, &origin, &ctx).expect("inline workflow must validate");
+    let (plan, _) = preflight(&wf, RunInputs::default(), &guard).expect("preflight must succeed");
+    plan
+}
+
+#[tokio::test]
+async fn approval_rerun_resumes_recorded_session_after_policy_denied() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let yaml = r#"
+name: perm-resume-e2e
+profile: personal
+steps:
+  - id: plan
+    role: spec
+    out: plan.md
+"#;
+    let plan = parse_engine_plan(yaml, &repo);
+
+    let store = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
+    let exec = Arc::new(
+        ScriptedExecutor::new(
+            &fixtures_root(),
+            vec![
+                ScriptedCall {
+                    program: "claude".to_owned(),
+                    fixture_id: "synthetic/claude/permission-denied".to_owned(),
+                    exit_code: None,
+                    on_spawn: None,
+                },
+                ScriptedCall {
+                    program: "claude".to_owned(),
+                    fixture_id: "claude/resume".to_owned(),
+                    exit_code: None,
+                    on_spawn: None,
+                },
+            ],
+        )
+        .unwrap(),
+    );
+    let sup = make_supervisor(exec.clone(), store.clone(), dir.path());
+    let (_, notifier) = make_notifier();
+    let dispatcher = Arc::new(Dispatcher::new(
+        router_yaml_personal(),
+        sup,
+        notifier.clone(),
+        store.clone(),
+        Profile::Personal,
+    ));
+
+    let job = JobId::new("j-perm-e2e-1").unwrap();
+    let project = ProjectId::new("proj-perm-e2e").unwrap();
+    let store_bg = store.clone();
+    let job_bg = job.clone();
+    let bg = tokio::spawn(async move {
+        for _ in 0..200 {
+            let pending = store_bg.pending_approvals(None).unwrap();
+            if let Some(row) = pending.into_iter().find(|r| r.job == job_bg) {
+                assert!(row.summary.contains("Bash"));
+                assert!(!row.summary.contains("NEVER_LEAK_INPUT"));
+                store_bg
+                    .enqueue(
+                        &job_bg,
+                        Control::Approve {
+                            approval_id: row.id,
+                        },
+                        ControlOrigin::Cli,
+                    )
+                    .unwrap();
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    });
+
+    let deps = JobDeps {
+        sink: store.clone(),
+        shell: Arc::new(FakeExecutor::from_lines(vec![], 0)),
+        roles: dispatcher,
+        controls: store.clone(),
+        idempotency: store.clone(),
+        notifier,
+    };
+
+    let report = run_job(
+        plan,
+        engine_env(&repo, project.as_str(), job.as_str()),
+        deps,
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert!(bg.await.unwrap(), "approval was never requested");
+    assert_eq!(report.status, JobStatus::Done);
+
+    let session_id = "00000000-0000-4000-8000-000000000001";
+    assert!(store.is_recorded(AgentKind::Claude, session_id).unwrap());
+
+    let spawned = exec.spawned();
+    assert_eq!(spawned.len(), 2);
+    assert_eq!(spawned[0].program, "claude");
+    assert_eq!(spawned[1].program, "claude");
+    assert!(spawned[1]
+        .args
+        .windows(2)
+        .any(|w| w == ["--resume", session_id]));
+
+    let allowed_idx = spawned[1]
+        .args
+        .iter()
+        .position(|a| a == "--allowedTools")
+        .expect("--allowedTools present on rerun");
+    let allowed_val = &spawned[1].args[allowed_idx + 1];
+    let allowed_list: Vec<&str> = allowed_val.split(',').collect();
+    assert!(allowed_list.contains(&"Read"));
+    assert!(allowed_list.contains(&"Bash(cargo test --workspace --arg=NEVER_LEAK_INPUT_1)"));
+    assert!(!allowed_list.contains(&"Bash"));
+    assert!(!allowed_list.contains(&"Write"));
+    assert!(!allowed_val.contains("/tmp/never-leak-path.txt"));
+
+    let rerun_stdin = spawned[1].stdin.as_deref().unwrap_or("");
+    assert!(
+        rerun_stdin.contains("permission granted") && rerun_stdin.contains("continue"),
+        "expected non-empty continuation prompt on stdin, got '{rerun_stdin}'"
+    );
+
+    assert_eq!(
+        fs::read_to_string(repo.join(".maestro/j-perm-e2e-1/plan.md")).unwrap(),
+        "OK2"
+    );
+    assert_eq!(
+        store.job(&job).unwrap().unwrap().status,
+        JobStatus::Done
+    );
+
+    let events = store.events_for_project(&project, 0, 500).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.event, Event::JobCreated { .. }))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        Event::PermissionDenied {
+            agent: AgentKind::Claude,
+            tools,
+        } if tools == &vec!["Bash".to_owned(), "Write".to_owned()]
+    )));
+    for ev in &events {
+        let json = serde_json::to_string(ev).unwrap();
+        assert!(!json.contains("NEVER_LEAK_INPUT"), "event leaked input: {json}");
+        assert!(
+            !json.contains("/tmp/never-leak-path.txt"),
+            "event leaked denied path: {json}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ntfy_transport_error_never_contains_topic() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let secret_topic = "mae-deadbeef0123456789abcdef01234567";
+    let secret_token = "tk_secret_never_leak_9999";
+    let cfg = NotifyConfig::new(
+        true,
+        format!("http://{addr}"),
+        secret_topic,
+        Detail::Minimal,
+        Some(secret_token.to_owned()),
+    );
+    let notifier: Arc<dyn Notifier> = Arc::new(NtfyNotifier::new(cfg, Arc::new(UreqTransport::new())));
+
+    let project = ProjectId::new("proj-ntfy-noleak").unwrap();
+    let direct_err = notifier
+        .notify(&NotifyEvent {
+            kind: NotifyKind::Test,
+            profile: Profile::Personal,
+            project: project.clone(),
+            workflow: "wf".to_owned(),
+            job: JobId::new("j-ntfy-1").unwrap(),
+            step: None,
+            code: None,
+            approval_id: None,
+            tokens_total: None,
+        })
+        .expect_err("closed loopback port must return a network transport error");
+    assert_eq!(direct_err.code, ErrorCode::Network);
+    assert!(
+        !direct_err.message.contains(secret_topic),
+        "transport error leaked topic: {}",
+        direct_err.message
+    );
+    assert!(
+        !direct_err.message.contains(secret_token),
+        "transport error leaked token: {}",
+        direct_err.message
+    );
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
+    let exec = Arc::new(
+        ScriptedExecutor::new(
+            &fixtures_root(),
+            vec![
+                ScriptedCall {
+                    program: "claude".to_owned(),
+                    fixture_id: "synthetic/claude/quota-429".to_owned(),
+                    exit_code: None,
+                    on_spawn: None,
+                },
+                ScriptedCall {
+                    program: "agy".to_owned(),
+                    fixture_id: "agy/neon-xhigh-ok".to_owned(),
+                    exit_code: None,
+                    on_spawn: None,
+                },
+            ],
+        )
+        .unwrap(),
+    );
+    let sup = make_supervisor(exec, store.clone(), dir.path());
+    let dispatcher = Dispatcher::new(
+        router_yaml_personal(),
+        sup,
+        notifier,
+        store.clone(),
+        Profile::Personal,
+    );
+
+    let req = sample_request(dir.path(), project.as_str(), "spec");
+    let report = dispatcher.run_role(req, CancellationToken::new()).await;
+    assert!(report.result.is_success());
+    assert!(report.fell_back);
+
+    let events = store.events_for_project(&project, 0, 200).unwrap();
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        Event::NotificationSent {
+            delivered: false,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        Event::Warning {
+            code: ErrorCode::Network,
+            ..
+        }
+    )));
+    for ev in &events {
+        let json = serde_json::to_string(ev).unwrap();
+        assert!(!json.contains(secret_topic), "event leaked topic: {json}");
+        assert!(!json.contains(secret_token), "event leaked token: {json}");
+    }
+}
+
+#[tokio::test]
+async fn agy_resource_exhausted_detail_and_not_retried() {
+    let stdout = fs::read_to_string(fixtures_root().join("agy/quota-exhausted.jsonl")).unwrap();
+    let stderr = fs::read_to_string(fixtures_root().join("agy/quota-exhausted.stderr.txt")).unwrap();
+    let mut parser = AgyAdapter.new_parser("gemini-4-neon-xhigh");
+    for line in stdout.lines() {
+        let _ = parser.feed_line(line);
+    }
+    let parsed = parser.finish(ExitStatusInfo::exited(3), &stderr, 1_000);
+    assert_eq!(parsed.outcome, Outcome::Failure(ErrorCode::Unknown));
+    assert_eq!(
+        parsed.error_detail.as_deref(),
+        Some(AGY_QUOTA_EXHAUSTED_DETAIL)
+    );
+    assert_eq!(AGY_QUOTA_EXHAUSTED_DETAIL, "agy quota exhausted (429)");
+
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let yaml = r#"
+name: agy-429-no-retry
+profile: personal
+steps:
+  - id: prep
+    role: summarize
+    out: prep.md
+  - id: work
+    role: implement
+    on_fail: { retry_with: prep, max: 1 }
+"#;
+    let plan = parse_engine_plan(yaml, &repo);
+
+    let store = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
+    let exec = Arc::new(
+        ScriptedExecutor::new(
+            &fixtures_root(),
+            vec![
+                ScriptedCall {
+                    program: "claude".to_owned(),
+                    fixture_id: "claude/ok".to_owned(),
+                    exit_code: None,
+                    on_spawn: None,
+                },
+                ScriptedCall {
+                    program: "agy".to_owned(),
+                    fixture_id: "agy/quota-exhausted".to_owned(),
+                    exit_code: None,
+                    on_spawn: None,
+                },
+            ],
+        )
+        .unwrap(),
+    );
+    let sup = make_supervisor(exec.clone(), store.clone(), dir.path());
+    let (_, notifier) = make_notifier();
+    let dispatcher = Arc::new(Dispatcher::new(
+        router_yaml_personal(),
+        sup,
+        notifier.clone(),
+        store.clone(),
+        Profile::Personal,
+    ));
+
+    let deps = JobDeps {
+        sink: store.clone(),
+        shell: Arc::new(FakeExecutor::from_lines(vec![], 0)),
+        roles: dispatcher,
+        controls: store.clone(),
+        idempotency: store,
+        notifier,
+    };
+
+    let report = run_job(
+        plan,
+        engine_env(&repo, "proj-agy-429", "j-agy-429-1"),
+        deps,
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert_eq!(report.status, JobStatus::Blocked);
+    assert_eq!(report.code, Some(ErrorCode::Unknown));
+    assert_eq!(report.failed_step, Some(StepId::new("work").unwrap()));
+    assert_eq!(exec.spawned().len(), 2);
+}
+
+#[tokio::test]
+async fn fallback_to_disabled_grok_preserves_primary_error() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
+    let yaml = r#"
+models:
+  claude.top: opus
+roles:
+  spec: [claude@claude.top, grok]
+grok:
+  enabled: false
+limits:
+  agy_forbidden_flags: ["-c", "--continue", "--dangerously-skip-permissions"]
+fallback_on: [QUOTA_EXHAUSTED]
+"#;
+    let cfg = RouterConfig::from_yaml(yaml).unwrap();
+    let exec = Arc::new(
+        ScriptedExecutor::new(
+            &fixtures_root(),
+            vec![ScriptedCall {
+                program: "claude".to_owned(),
+                fixture_id: "synthetic/claude/quota-429".to_owned(),
+                exit_code: None,
+                on_spawn: None,
+            }],
+        )
+        .unwrap(),
+    );
+    let sup = make_supervisor(exec.clone(), store.clone(), dir.path());
+    let (_, notifier) = make_notifier();
+    let dispatcher = Dispatcher::new(cfg, sup, notifier, store, Profile::Personal);
+
+    let report = dispatcher
+        .run_role(
+            sample_request(dir.path(), "proj-m2-grok", "spec"),
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(
+        report.result.outcome,
+        Outcome::Failure(ErrorCode::QuotaExhausted)
+    );
+    assert_eq!(report.agent, AgentKind::Claude);
+    assert!(!report.fell_back);
+    assert_eq!(exec.spawned().len(), 1);
 }

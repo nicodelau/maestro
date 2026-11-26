@@ -540,6 +540,7 @@ fn idempotency_fresh_done_uncertain_and_restart() {
     let p = proj("maestro");
     let j1 = job("j-idem-1");
     let j2 = job("j-idem-2");
+    let j3 = job("j-idem-3");
     let s = step("deploy");
     let key = "deploy-v1";
 
@@ -554,8 +555,12 @@ fn idempotency_fresh_done_uncertain_and_restart() {
 
     store.restart(&p, key, &j2, &s).unwrap();
     assert_eq!(
-        store.begin(&p, key, &j2, &s).unwrap(),
+        store.begin(&p, key, &j3, &s).unwrap(),
         IdempotencyState::Uncertain
+    );
+    assert_eq!(
+        store.begin(&p, key, &j2, &s).unwrap(),
+        IdempotencyState::Fresh
     );
 
     store.complete(&p, key).unwrap();
@@ -563,6 +568,126 @@ fn idempotency_fresh_done_uncertain_and_restart() {
         store.begin(&p, key, &j2, &s).unwrap(),
         IdempotencyState::AlreadyDone
     );
+}
+
+#[test]
+fn idempotency_started_same_job_is_fresh() {
+    let store = Store::open_in_memory(Profile::Personal).unwrap();
+    let p = proj("maestro");
+    let j1 = job("j-same-1");
+    let j2 = job("j-same-2");
+    let s = step("verify");
+    let key = "verify-step-key";
+
+    // First begin for j1 -> Fresh; retry within the SAME job j1 -> still Fresh (no spurious approval).
+    assert_eq!(
+        store.begin(&p, key, &j1, &s).unwrap(),
+        IdempotencyState::Fresh
+    );
+    assert_eq!(
+        store.begin(&p, key, &j1, &s).unwrap(),
+        IdempotencyState::Fresh
+    );
+
+    // Different job j2 sees Uncertain while j1's started row exists.
+    assert_eq!(
+        store.begin(&p, key, &j2, &s).unwrap(),
+        IdempotencyState::Uncertain
+    );
+
+    // Wrong job j2 cannot clear j1's started row.
+    store.abort(&p, key, &j2).unwrap();
+    assert_eq!(
+        store.begin(&p, key, &j2, &s).unwrap(),
+        IdempotencyState::Uncertain
+    );
+
+    // When j1 fails cleanly and aborts its started row, j2 sees Fresh.
+    store.abort(&p, key, &j1).unwrap();
+    assert_eq!(
+        store.begin(&p, key, &j2, &s).unwrap(),
+        IdempotencyState::Fresh
+    );
+
+    // Once completed, abort must never clear a done row.
+    store.complete(&p, key).unwrap();
+    store.abort(&p, key, &j2).unwrap();
+    assert_eq!(
+        store.begin(&p, key, &j2, &s).unwrap(),
+        IdempotencyState::AlreadyDone
+    );
+}
+
+#[test]
+fn job_created_event_inserts_row_idempotently_without_duplicate() {
+    let store = Store::open_in_memory(Profile::Personal).unwrap();
+    let p = proj("maestro");
+    let j1 = job("j-append-created");
+    let j2 = job("j-runner-created");
+
+    // 1. Appending Event::JobCreated directly creates the jobs row so status transitions succeed.
+    let seq1 = store
+        .append(env(
+            Profile::Personal,
+            &p,
+            Some(&j1),
+            None,
+            Event::JobCreated {
+                workflow: "hello-e2e".to_owned(),
+            },
+        ))
+        .unwrap();
+    assert_eq!(store.job(&j1).unwrap().unwrap().status, JobStatus::Queued);
+
+    // Re-appending JobCreated for the same job is idempotent and does not duplicate the event.
+    let seq1_dup = store
+        .append(env(
+            Profile::Personal,
+            &p,
+            Some(&j1),
+            None,
+            Event::JobCreated {
+                workflow: "hello-e2e".to_owned(),
+            },
+        ))
+        .unwrap();
+    assert_eq!(seq1_dup, seq1);
+
+    // 2. After create_job_with_runner, appending JobCreated preserves runner_pid/heartbeat and does not duplicate.
+    store
+        .create_job_with_runner(&p, &j2, "hello-e2e", 4242)
+        .unwrap();
+    let before_count = store
+        .events_for_project(&p, 0, 100)
+        .unwrap()
+        .iter()
+        .filter(|e| e.job.as_ref() == Some(&j2) && matches!(e.event, Event::JobCreated { .. }))
+        .count();
+    assert_eq!(before_count, 1);
+
+    store
+        .append(env(
+            Profile::Personal,
+            &p,
+            Some(&j2),
+            None,
+            Event::JobCreated {
+                workflow: "hello-e2e".to_owned(),
+            },
+        ))
+        .unwrap();
+
+    let row2 = store.job(&j2).unwrap().unwrap();
+    assert_eq!(row2.runner_pid, Some(4242));
+    assert!(row2.heartbeat_ms.is_some());
+
+    let after_count = store
+        .events_for_project(&p, 0, 100)
+        .unwrap()
+        .iter()
+        .filter(|e| e.job.as_ref() == Some(&j2) && matches!(e.event, Event::JobCreated { .. }))
+        .count();
+    assert_eq!(after_count, 1);
 }
 
 #[test]

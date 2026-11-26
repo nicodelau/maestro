@@ -63,22 +63,37 @@ fallback_on: [QUOTA_EXHAUSTED]
         )
     };
 
-    let valid =
-        RouterConfig::from_yaml(&base("  spec: [Read, Grep, \"Bash(cargo test:*)\"]")).unwrap();
+    let valid = RouterConfig::from_yaml(&base(
+        "  spec: [Read, Grep, \"Bash(cargo test:*)\", \"Bash(cargo test --workspace)\", \"Write(src/lib.rs)\", \"Edit(src/main.rs)\"]",
+    ))
+    .unwrap();
     assert_eq!(
         valid.tools.get(&Role::Spec),
         Some(&vec![
             "Read".to_owned(),
             "Grep".to_owned(),
-            "Bash(cargo test:*)".to_owned()
+            "Bash(cargo test:*)".to_owned(),
+            "Bash(cargo test --workspace)".to_owned(),
+            "Write(src/lib.rs)".to_owned(),
+            "Edit(src/main.rs)".to_owned(),
         ])
     );
 
     for bad_tool in [
         "\"*\"",
         "Bash",
+        "Write",
+        "Edit",
         "\"Bash(*)\"",
         "\"Bash( * )\"",
+        "\"Bash(*:*)\"",
+        "\"Bash(:*)\"",
+        "\"Bash(cargo *:*)\"",
+        "\"Write(*)\"",
+        "\"Edit(*)\"",
+        "\"Write(src/*)\"",
+        "\"Write(/etc/passwd)\"",
+        "\"Write(../escape.rs)\"",
         "bypassPermissions",
         "my-bypass-tool",
     ] {

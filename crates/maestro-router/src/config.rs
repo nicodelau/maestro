@@ -221,23 +221,77 @@ impl<'de> Deserialize<'de> for RouterConfig {
     }
 }
 
-/// Validates a single `--allowedTools` entry according to §5.1 / §6.2.
+/// Validates a single `--allowedTools` entry according to §5.1 / §6.2 / criterion 39.
 ///
-/// Rejects empty values, `*`, `Bash`, `Bash(*)`, and any token containing `bypass`.
+/// Rejects empty values, bare `Bash`/`Write`/`Edit`, `*` outside a non-empty trailing `:*`
+/// suffix, wildcards/out-of-repo paths in `Write`/`Edit`, commas, newlines, and `bypass`.
 pub fn validate_allowed_tool(tool: &str) -> Result<()> {
     let trimmed = tool.trim();
-    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    if trimmed.is_empty()
-        || trimmed == "*"
-        || compact.eq_ignore_ascii_case("bash")
-        || compact.eq_ignore_ascii_case("bash(*)")
-        || trimmed.to_ascii_lowercase().contains("bypass")
-    {
-        return Err(MaestroError::new(
+    let deny = || {
+        MaestroError::new(
             ErrorCode::ConfigInvalid,
             format!("forbidden allowed tool '{tool}'"),
-        ));
+        )
+    };
+
+    if trimmed.is_empty()
+        || trimmed.contains(',')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
+        || trimmed.to_ascii_lowercase().contains("bypass")
+    {
+        return Err(deny());
     }
+
+    if !trimmed.contains('(') && !trimmed.contains(')') {
+        if trimmed.contains('*')
+            || trimmed.eq_ignore_ascii_case("bash")
+            || trimmed.eq_ignore_ascii_case("write")
+            || trimmed.eq_ignore_ascii_case("edit")
+        {
+            return Err(deny());
+        }
+        return Ok(());
+    }
+
+    let Some((name_raw, rest)) = trimmed.split_once('(') else {
+        return Err(deny());
+    };
+    let Some(spec_raw) = rest.strip_suffix(')') else {
+        return Err(deny());
+    };
+
+    let name = name_raw.trim();
+    let spec = spec_raw.trim();
+    if name.is_empty()
+        || name.contains('*')
+        || name.chars().any(char::is_whitespace)
+        || spec.is_empty()
+        || spec.contains('(')
+        || spec.contains(')')
+    {
+        return Err(deny());
+    }
+
+    if let Some(prefix) = spec.strip_suffix(":*") {
+        let prefix_trimmed = prefix.trim();
+        if prefix_trimmed.is_empty() || prefix_trimmed.contains('*') {
+            return Err(deny());
+        }
+    } else if spec.contains('*') {
+        return Err(deny());
+    }
+
+    if (name.eq_ignore_ascii_case("write") || name.eq_ignore_ascii_case("edit"))
+        && (spec.contains('*')
+            || spec.starts_with('/')
+            || spec.starts_with('~')
+            || spec.split('/').any(|seg| seg == ".."))
+    {
+        return Err(deny());
+    }
+
     Ok(())
 }
 

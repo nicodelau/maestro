@@ -101,6 +101,7 @@ impl RoleBackend for SlowCancelRoleBackend {
                 usage: TokenUsage::default(),
                 quota: None,
                 permission_denials: Vec::new(),
+                denied_tool_rules: Vec::new(),
                 list_price_equivalent_usd: None,
                 duration_ms: 10,
                 stderr_tail: String::new(),
@@ -257,6 +258,7 @@ fn ok_role_report(text: &str) -> RoleReport {
             },
             quota: None,
             permission_denials: Vec::new(),
+            denied_tool_rules: Vec::new(),
             list_price_equivalent_usd: None,
             duration_ms: 50,
             stderr_tail: String::new(),
@@ -289,6 +291,7 @@ fn fail_role_report(code: ErrorCode, denials: Vec<String>) -> RoleReport {
             },
             quota: None,
             permission_denials: denials,
+            denied_tool_rules: Vec::new(),
             list_price_equivalent_usd: None,
             duration_ms: 30,
             stderr_tail: String::new(),
@@ -1204,4 +1207,97 @@ steps:
     assert!(!ckpt_raw.contains("SECRET_TRANSCRIPT_TEXT"));
     assert!(ckpt_raw.contains("\"previous\": null"));
     assert!(ckpt_raw.contains("\"ref\": \"status.txt\""));
+}
+
+#[tokio::test]
+async fn fallback_failure_with_retryable_code_blocks_without_on_fail() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let yaml = r#"
+name: fallback-no-on-fail
+profile: personal
+steps:
+  - id: prep
+    role: summarize
+    out: s.md
+  - id: work
+    role: implement
+    on_fail: { retry_with: prep, max: 1 }
+"#;
+    let plan = parse_inline_plan(yaml, &repo);
+    let shell = Arc::new(FakeExecutor::from_lines(vec![], 0));
+    let mut fb_fail = fail_role_report(ErrorCode::Unknown, vec![]);
+    fb_fail.fell_back = true;
+    let roles = Arc::new(FakeRoleBackend::new(vec![ok_role_report("s"), fb_fail]));
+    let (deps, _, _, _, notifier) = make_deps(shell, roles.clone());
+
+    let report = run_job(
+        plan,
+        test_env(&repo, "j-fb-noretry-1"),
+        deps,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(report.status, JobStatus::Blocked);
+    assert_eq!(report.code, Some(ErrorCode::Unknown));
+    assert_eq!(report.failed_step, Some(StepId::new("work").unwrap()));
+    assert_eq!(roles.requests().len(), 2);
+
+    let sent = notifier.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].kind, NotifyKind::JobBlocked);
+    assert_eq!(sent[0].code, Some(ErrorCode::Unknown));
+}
+
+struct FailOnStepStatusSink;
+
+impl EventSink for FailOnStepStatusSink {
+    fn append(&self, e: EventEnvelope) -> Result<i64> {
+        if matches!(e.event, Event::StepStatusChanged { .. }) {
+            return Err(MaestroError::new(
+                ErrorCode::StoreError,
+                "simulated step status append error",
+            ));
+        }
+        Ok(1)
+    }
+}
+
+#[tokio::test]
+async fn emit_step_status_error_propagates_and_blocks_job() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let yaml = r#"
+name: sink-err-test
+profile: personal
+steps:
+  - id: s1
+    run: git status --short
+"#;
+    let plan = parse_inline_plan(yaml, &repo);
+    let shell = Arc::new(FakeExecutor::from_lines(vec!["ok".into()], 0));
+    let roles = Arc::new(FakeRoleBackend::new(vec![]));
+    let deps = JobDeps {
+        sink: Arc::new(FailOnStepStatusSink),
+        shell: shell.clone(),
+        roles,
+        controls: Arc::new(FakeControls::default()),
+        idempotency: Arc::new(FakeLedger::default()),
+        notifier: Arc::new(FakeNotifier::default()),
+    };
+
+    let report = run_job(
+        plan,
+        test_env(&repo, "j-sink-err-1"),
+        deps,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(report.status, JobStatus::Blocked);
+    assert_eq!(report.code, Some(ErrorCode::StoreError));
+    assert_eq!(shell.spawn_count(), 0);
 }

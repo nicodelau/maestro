@@ -294,3 +294,39 @@ fn never_signals_unowned_pgid_and_agy_deadline_is_print_timeout_plus_grace() {
     );
     assert_eq!(claude_deadline, Duration::from_secs(150));
 }
+
+#[tokio::test]
+async fn real_wait_kills_surviving_group_before_unregistering() {
+    let dir = TempDir::new().unwrap();
+    let pidfile = dir.path().join("bg_pid.txt");
+    let cmd_str = format!(
+        "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}'; echo ready; exit 0",
+        pidfile.display()
+    );
+
+    let exec = RealExecutor::new();
+    let spec = CommandSpec {
+        program: "sh".to_owned(),
+        args: vec!["-c".to_owned(), cmd_str],
+        stdin: None,
+        cwd: dir.path().to_path_buf(),
+        prompt_arg_index: None,
+        hard_timeout: Duration::from_secs(10),
+    };
+
+    let mut proc = exec.spawn(&spec).await.unwrap();
+    let pgid = proc.pgid();
+    let line = proc.next_stdout_line().await;
+    assert_eq!(line.as_deref(), Some("ready"));
+
+    let exit = proc.wait().await;
+    assert_eq!(exit.code, Some(0));
+    assert!(!exec.registry().is_owned(pgid));
+
+    let bg_pid: i32 = fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_pid_dead(bg_pid).await;
+}

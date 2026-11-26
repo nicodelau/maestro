@@ -19,6 +19,7 @@ use crate::process_group::ProcessGroupRegistry;
 
 const STDERR_BUFFER_CAP: usize = STDERR_TAIL_MAX_BYTES * 2;
 const STDERR_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
+const WAIT_CLEANUP_GRACE: Duration = Duration::from_millis(250);
 
 /// Spawns real OS child processes in their own process group (`process_group(0)`).
 #[derive(Debug, Clone, Default)]
@@ -54,7 +55,7 @@ impl RealExecutor {
 impl Executor for RealExecutor {
     async fn spawn(&self, spec: &CommandSpec) -> Result<Box<dyn RunningProcess>> {
         let mut cmd = Command::new(&spec.program);
-        self.env.apply(&mut cmd);
+        self.env.apply_with_cwd(&mut cmd, Some(&spec.cwd));
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
             .stdout(Stdio::piped())
@@ -169,6 +170,31 @@ impl RealProcess {
             let _ = tokio::time::timeout(STDERR_FLUSH_TIMEOUT, handle).await;
         }
     }
+
+    async fn reap_remaining_group(&self, grace: Duration) {
+        if !self.registry.group_is_alive(self.pgid) {
+            return;
+        }
+        let _ = self.registry.signal_group(self.pgid, Signal::SIGTERM);
+        let deadline = tokio::time::Instant::now() + grace;
+        while self.registry.group_is_alive(self.pgid) {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = (deadline - now).min(Duration::from_millis(10));
+            tokio::time::sleep(remaining).await;
+        }
+        if self.registry.group_is_alive(self.pgid) {
+            let _ = self.registry.signal_group(self.pgid, Signal::SIGKILL);
+            for _ in 0..20 {
+                if !self.registry.group_is_alive(self.pgid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
 }
 
 impl Drop for RealProcess {
@@ -205,6 +231,7 @@ impl RunningProcess for RealProcess {
             Err(_) => ExitStatusInfo::default(),
         };
 
+        self.reap_remaining_group(WAIT_CLEANUP_GRACE).await;
         self.flush_stderr().await;
         self.registry.unregister(self.pgid);
         self.exited = Some(info);

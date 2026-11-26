@@ -320,3 +320,98 @@ fn claude_cmd_has_permission_mode_default_allowed_tools_and_max_turns() {
         assert_eq!(err.code, ErrorCode::PolicyDenied);
     }
 }
+
+#[test]
+fn claude_denials_derive_exact_rules_from_tool_input() {
+    let mut parser = ClaudeAdapter.new_parser("claude-opus-5-5");
+    parser.feed_line(
+        r#"{"type":"system","subtype":"init","cwd":"/repo","model":"claude-opus-5-5","session_id":"sess-b3","permissionMode":"default","apiKeySource":"none"}"#,
+    );
+    parser.feed_line(
+        r#"{"type":"result","is_error":false,"session_id":"sess-b3","num_turns":1,"result":"denied","usage":{"input_tokens":20,"output_tokens":10},"permission_denials":[{"tool_name":"Bash","tool_input":{"command":"cargo test --workspace"}},{"tool_name":"Bash","tool_input":{"command":"cargo clippy --tests,all"}},{"tool_name":"Write","tool_input":{"file_path":"/repo/src/lib.rs","content":"SECRET_CONTENT_NEVER_SERIALIZED"}},{"tool_name":"Edit","tool_input":{"file_path":"src/main.rs","old_string":"a","new_string":"b"}},{"tool_name":"Write","tool_input":{"file_path":"/etc/passwd","content":"nope"}},{"tool_name":"Edit","tool_input":{"file_path":"../escape.rs"}},{"tool_name":"Bash","tool_input":{"command":"cargo test && rm -rf /"}}]}"#,
+    );
+
+    let res = parser.finish(ExitStatusInfo::exited(0), "", 50);
+    assert_eq!(res.outcome, Outcome::Failure(ErrorCode::PolicyDenied));
+
+    // Safe tool names only in permission_denials (for events / approval summary).
+    assert_eq!(
+        res.permission_denials,
+        vec!["Bash", "Bash", "Write", "Edit", "Write", "Edit", "Bash"]
+    );
+    for entry in &res.permission_denials {
+        assert!(!entry.contains("cargo"));
+        assert!(!entry.contains("SECRET_CONTENT"));
+        assert!(!entry.contains("/etc/passwd"));
+    }
+
+    // Exact in-memory rules derived from tool_input; out-of-repo & metachar denials omitted.
+    assert_eq!(
+        res.denied_tool_rules,
+        vec![
+            "Bash(cargo test --workspace)",
+            "Bash(cargo clippy:*)",
+            "Write(src/lib.rs)",
+            "Edit(src/main.rs)",
+        ]
+    );
+
+    // denied_tool_rules must NOT be serialized into JSON.
+    let serialized = serde_json::to_string(&res).expect("serialize ExecutionResult");
+    assert!(!serialized.contains("denied_tool_rules"));
+    assert!(!serialized.contains("cargo test --workspace"));
+    assert!(!serialized.contains("src/lib.rs"));
+    assert!(!serialized.contains("SECRET_CONTENT_NEVER_SERIALIZED"));
+
+    // Command builder accepts every derived rule and rejects bare Bash/Write/Edit and bad wildcards.
+    let adapter = ClaudeAdapter;
+    let sessions = MemorySessions::default();
+    let mcp = Path::new("/tmp/state/mcp/job-step.json");
+    let inv = Invocation {
+        prompt: "permission granted; continue",
+        model_slug: "claude-opus-5-5",
+        max_turns: Some(3),
+        timeout: Duration::from_secs(60),
+        resume: None,
+        mcp_config: Some(mcp),
+        allowed_tools: &res.denied_tool_rules,
+        permission_mode: Some("default"),
+        cwd: Path::new("/repo"),
+    };
+    let spec = adapter
+        .build_command(&inv, &sessions)
+        .expect("derived exact rules must pass allowedTools validation");
+    assert!(spec.args.windows(2).any(|w| {
+        w == [
+            "--allowedTools",
+            "Bash(cargo test --workspace),Bash(cargo clippy:*),Write(src/lib.rs),Edit(src/main.rs)",
+        ]
+    }));
+
+    for forbidden in [
+        "Bash",
+        "Write",
+        "Edit",
+        "Bash(*)",
+        "Bash(*:*)",
+        "Bash(:*)",
+        "Write(*)",
+        "Edit(*)",
+        "Write(src/*)",
+        "Write(/etc/passwd)",
+        "Write(../escape.rs)",
+        "Edit(~/secret.rs)",
+    ] {
+        let bad_tools = vec![forbidden.to_string()];
+        let mut bad_inv = inv.clone();
+        bad_inv.allowed_tools = &bad_tools;
+        let err = adapter
+            .build_command(&bad_inv, &sessions)
+            .expect_err("bare or wildcard tool must be denied");
+        assert_eq!(
+            err.code,
+            ErrorCode::PolicyDenied,
+            "expected PolicyDenied for '{forbidden}'"
+        );
+    }
+}

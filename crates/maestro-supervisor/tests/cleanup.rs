@@ -6,7 +6,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use maestro_adapters::CommandSpec;
-use maestro_supervisor::{sanitize_path, EnvPolicy, Executor, RealExecutor};
+use maestro_supervisor::{
+    sanitize_path, sanitize_path_excluding, EnvPolicy, Executor, RealExecutor,
+};
 use nix::errno::Errno;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
@@ -204,6 +206,25 @@ async fn minimal_env_policy_clears_environment() {
     );
     assert_eq!(
         sanitize_path(".:relative"),
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    );
+
+    // 4. Path sanitizer excludes directories inside the repository root (M6).
+    let repo = dir.path().join("repo-under-test");
+    let repo_bin = repo.join("bin");
+    fs::create_dir_all(&repo_bin).unwrap();
+    let raw_with_repo = format!(
+        "{}:{}:/usr/bin:.:/bin",
+        repo.display(),
+        repo_bin.display()
+    );
+    assert_eq!(
+        sanitize_path_excluding(&raw_with_repo, Some(&repo)),
+        "/usr/bin:/bin"
+    );
+    let only_repo = format!("{}:{}:./bin", repo.display(), repo_bin.display());
+    assert_eq!(
+        sanitize_path_excluding(&only_repo, Some(&repo)),
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     );
 }

@@ -6,6 +6,8 @@ use serde_json::Value;
 
 use crate::contract::{truncate_activity, AgentEvent, StreamParser};
 
+pub const AGY_QUOTA_EXHAUSTED_DETAIL: &str = "agy quota exhausted (429)";
+
 #[derive(Debug)]
 pub struct AgyStreamParser {
     requested_model: String,
@@ -227,6 +229,10 @@ impl StreamParser for AgyStreamParser {
         } else if outcome == Outcome::Failure(ErrorCode::PolicyDenied) {
             let denied = self.permission_denials.join(", ");
             Some(format!("agy denied actions: {denied}"))
+        } else if outcome == Outcome::Failure(ErrorCode::Unknown)
+            && is_agy_quota_exhausted_stderr(stderr_tail)
+        {
+            Some(AGY_QUOTA_EXHAUSTED_DETAIL.to_string())
         } else if self.result_error.is_some() {
             self.result_error
         } else if outcome == Outcome::Failure(ErrorCode::AdapterUnsupported) {
@@ -252,12 +258,34 @@ impl StreamParser for AgyStreamParser {
             usage: self.usage,
             quota: None,
             permission_denials: self.permission_denials,
+            denied_tool_rules: Vec::new(),
             list_price_equivalent_usd: None,
             duration_ms,
             stderr_tail: truncate_stderr_tail(stderr_tail),
             error_detail,
         }
     }
+}
+
+fn is_agy_quota_exhausted_stderr(stderr_tail: &str) -> bool {
+    for line in stderr_tail.lines() {
+        let trimmed = line.trim();
+        let Some(json_part) = trimmed.strip_prefix("AGY_ERROR:") else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(json_part.trim()) else {
+            continue;
+        };
+        let status_match = val
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "RESOURCE_EXHAUSTED");
+        let code_match = val.get("error_code").and_then(Value::as_u64) == Some(429);
+        if status_match || code_match {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_agy_usage(usage_obj: &Value) -> TokenUsage {

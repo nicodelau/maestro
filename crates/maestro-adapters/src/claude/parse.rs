@@ -1,3 +1,5 @@
+use std::path::{Component, Path, PathBuf};
+
 use maestro_core::{
     truncate_stderr_tail, AgentKind, ErrorCode, ExecutionResult, ExitStatusInfo, Outcome,
     QuotaSnapshot, TokenUsage,
@@ -6,9 +8,15 @@ use serde_json::Value;
 
 use crate::contract::{truncate_activity, AgentEvent, StreamParser};
 
+const UNSAFE_BASH_PREFIX_PROGS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "fish", "ksh", "python", "python3", "perl", "ruby", "node", "env",
+    "sudo", "su", "eval", "exec", "tmux", "xargs",
+];
+
 #[derive(Debug)]
 pub struct ClaudeStreamParser {
     _requested_model: String,
+    cwd: Option<PathBuf>,
     model_reported: Option<String>,
     external_session_id: Option<String>,
     permission_mode: Option<String>,
@@ -16,8 +24,13 @@ pub struct ClaudeStreamParser {
     accumulated_text: String,
     result_text: Option<String>,
     usage: TokenUsage,
+    emitted_usage: TokenUsage,
+    emitted_any_usage: bool,
+    current_msg_id: Option<String>,
+    current_msg_usage: TokenUsage,
     quota: Option<QuotaSnapshot>,
     permission_denials: Vec<String>,
+    denied_tool_rules: Vec<String>,
     list_price_equivalent_usd: Option<f64>,
     saw_result: bool,
     result_is_error: bool,
@@ -29,6 +42,7 @@ impl ClaudeStreamParser {
     pub fn new(requested_model: &str) -> Self {
         Self {
             _requested_model: requested_model.to_string(),
+            cwd: None,
             model_reported: None,
             external_session_id: None,
             permission_mode: None,
@@ -36,8 +50,13 @@ impl ClaudeStreamParser {
             accumulated_text: String::new(),
             result_text: None,
             usage: TokenUsage::default(),
+            emitted_usage: TokenUsage::default(),
+            emitted_any_usage: false,
+            current_msg_id: None,
+            current_msg_usage: TokenUsage::default(),
             quota: None,
             permission_denials: Vec::new(),
+            denied_tool_rules: Vec::new(),
             list_price_equivalent_usd: None,
             saw_result: false,
             result_is_error: false,
@@ -105,6 +124,13 @@ impl StreamParser for ClaudeStreamParser {
                     if !external_session_id.is_empty() {
                         self.external_session_id = Some(external_session_id.clone());
                     }
+                    if let Some(cwd) = value
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.cwd = Some(PathBuf::from(cwd));
+                    }
                     self.permission_mode = permission_mode.clone();
                     self.api_key_source = api_key_source.clone();
 
@@ -120,6 +146,39 @@ impl StreamParser for ClaudeStreamParser {
                 if let Some(status) = value.get("api_error_status").and_then(Value::as_u64) {
                     if let Ok(code) = u16::try_from(status) {
                         self.api_error_status = Some(code);
+                    }
+                }
+                if let Some(usage_obj) = value.pointer("/message/usage") {
+                    let msg_usage = parse_claude_usage(usage_obj);
+                    let msg_id = value
+                        .pointer("/message/id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+
+                    let delta = match msg_id {
+                        Some(id) if self.current_msg_id.as_deref() == Some(id) => {
+                            let d = usage_delta(&msg_usage, &self.current_msg_usage);
+                            self.current_msg_usage =
+                                usage_componentwise_max(self.current_msg_usage, msg_usage);
+                            d
+                        }
+                        Some(id) => {
+                            self.current_msg_id = Some(id.to_string());
+                            self.current_msg_usage = msg_usage;
+                            msg_usage
+                        }
+                        None => {
+                            self.current_msg_id = None;
+                            self.current_msg_usage = TokenUsage::default();
+                            msg_usage
+                        }
+                    };
+
+                    if !usage_is_zero(&delta) {
+                        self.emitted_usage += delta;
+                        self.emitted_any_usage = true;
+                        self.usage = self.emitted_usage;
+                        events.push(AgentEvent::Usage(delta));
                     }
                 }
                 if let Some(blocks) = value
@@ -198,7 +257,12 @@ impl StreamParser for ClaudeStreamParser {
                 if let Some(usage_obj) = value.get("usage") {
                     let usage = parse_claude_usage(usage_obj);
                     self.usage = usage;
-                    events.push(AgentEvent::Usage(usage));
+                    let delta = usage_delta(&usage, &self.emitted_usage);
+                    if !usage_is_zero(&delta) || !self.emitted_any_usage {
+                        self.emitted_usage += delta;
+                        self.emitted_any_usage = true;
+                        events.push(AgentEvent::Usage(delta));
+                    }
                 }
 
                 if let Some(turns) = value.get("num_turns").and_then(Value::as_u64) {
@@ -211,6 +275,11 @@ impl StreamParser for ClaudeStreamParser {
                     for item in denials {
                         if let Some(tool_name) = extract_denied_tool_name(item) {
                             self.permission_denials.push(tool_name);
+                        }
+                        if let Some(rule) = derive_denied_tool_rule(item, self.cwd.as_deref()) {
+                            if !self.denied_tool_rules.contains(&rule) {
+                                self.denied_tool_rules.push(rule);
+                            }
                         }
                     }
                 }
@@ -293,11 +362,43 @@ impl StreamParser for ClaudeStreamParser {
             usage: self.usage,
             quota: self.quota,
             permission_denials: self.permission_denials,
+            denied_tool_rules: self.denied_tool_rules,
             list_price_equivalent_usd: self.list_price_equivalent_usd,
             duration_ms,
             stderr_tail: truncate_stderr_tail(stderr_tail),
             error_detail,
         }
+    }
+}
+
+fn usage_delta(target: &TokenUsage, prev: &TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input: target.input.saturating_sub(prev.input),
+        output: target.output.saturating_sub(prev.output),
+        cache_read: target.cache_read.saturating_sub(prev.cache_read),
+        cache_creation: target.cache_creation.saturating_sub(prev.cache_creation),
+        thinking: target.thinking.saturating_sub(prev.thinking),
+        total: target.total.saturating_sub(prev.total),
+    }
+}
+
+fn usage_is_zero(usage: &TokenUsage) -> bool {
+    usage.input == 0
+        && usage.output == 0
+        && usage.cache_read == 0
+        && usage.cache_creation == 0
+        && usage.thinking == 0
+        && usage.total == 0
+}
+
+fn usage_componentwise_max(a: TokenUsage, b: TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input: a.input.max(b.input),
+        output: a.output.max(b.output),
+        cache_read: a.cache_read.max(b.cache_read),
+        cache_creation: a.cache_creation.max(b.cache_creation),
+        thinking: a.thinking.max(b.thinking),
+        total: a.total.max(b.total),
     }
 }
 
@@ -359,4 +460,161 @@ fn extract_denied_tool_name(item: &Value) -> Option<String> {
         return Some("unknown".to_string());
     }
     None
+}
+
+fn derive_denied_tool_rule(item: &Value, cwd: Option<&Path>) -> Option<String> {
+    let tool_name = item
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let tool_input = item.get("tool_input");
+
+    if tool_name.eq_ignore_ascii_case("bash") {
+        let cmd = tool_input
+            .and_then(|v| v.get("command"))
+            .and_then(Value::as_str)?
+            .trim();
+        return derive_bash_rule(cmd);
+    }
+
+    if tool_name.eq_ignore_ascii_case("write") || tool_name.eq_ignore_ascii_case("edit") {
+        let raw_path = tool_input
+            .and_then(|v| v.get("file_path").or_else(|| v.get("path")))
+            .and_then(Value::as_str)?
+            .trim();
+        let rel = resolve_repo_relative_path(raw_path, cwd)?;
+        return Some(format!("{tool_name}({rel})"));
+    }
+
+    if tool_name.eq_ignore_ascii_case("unknown")
+        || tool_name.contains('*')
+        || tool_name.contains(',')
+        || tool_name.contains('(')
+        || tool_name.contains(')')
+        || tool_name.chars().any(|c| matches!(c, '\n' | '\r' | '\0'))
+        || tool_name.to_ascii_lowercase().contains("bypass")
+    {
+        return None;
+    }
+
+    Some(tool_name.to_string())
+}
+
+fn derive_bash_rule(cmd: &str) -> Option<String> {
+    if cmd.is_empty()
+        || cmd.chars().any(|c| {
+            matches!(
+                c,
+                '\n' | '\r' | '\0' | ';' | '|' | '&' | '`' | '$' | '>' | '<'
+            )
+        })
+        || cmd.to_ascii_lowercase().contains("bypass")
+    {
+        return None;
+    }
+
+    if !cmd.contains(',') && !cmd.contains('(') && !cmd.contains(')') && !cmd.contains('*') {
+        return Some(format!("Bash({cmd})"));
+    }
+
+    extract_safe_bash_prefix(cmd).map(|prefix| format!("Bash({prefix}:*)"))
+}
+
+fn extract_safe_bash_prefix(cmd: &str) -> Option<String> {
+    let mut parts = cmd.split_whitespace();
+    let prog = parts.next()?;
+    if !is_clean_bash_token(prog)
+        || UNSAFE_BASH_PREFIX_PROGS
+            .iter()
+            .any(|u| prog.eq_ignore_ascii_case(u))
+    {
+        return None;
+    }
+
+    if let Some(sub) = parts.next() {
+        if !sub.starts_with('-') && is_clean_bash_token(sub) {
+            return Some(format!("{prog} {sub}"));
+        }
+    }
+
+    Some(prog.to_string())
+}
+
+fn is_clean_bash_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn resolve_repo_relative_path(raw_path: &str, cwd: Option<&Path>) -> Option<String> {
+    if raw_path.is_empty()
+        || raw_path.starts_with('~')
+        || raw_path.contains('*')
+        || raw_path.contains(',')
+        || raw_path.contains('(')
+        || raw_path.contains(')')
+        || raw_path.chars().any(|c| matches!(c, '\n' | '\r' | '\0'))
+        || raw_path.to_ascii_lowercase().contains("bypass")
+    {
+        return None;
+    }
+
+    let path = Path::new(raw_path);
+    let parts = if path.is_absolute() {
+        let base = cwd?;
+        if !base.is_absolute() {
+            return None;
+        }
+        let norm_base = normalize_lexical(base);
+        let norm_path = normalize_lexical(path);
+        let rel = norm_path.strip_prefix(&norm_base).ok()?;
+        let mut collected = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => collected.push(seg.to_str()?.to_string()),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        collected
+    } else {
+        let mut collected = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    collected.pop()?;
+                }
+                Component::Normal(seg) => collected.push(seg.to_str()?.to_string()),
+                Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        collected
+    };
+
+    if parts.is_empty() || parts.iter().any(|seg| seg == ".git") {
+        return None;
+    }
+
+    Some(parts.join("/"))
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(comp),
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }

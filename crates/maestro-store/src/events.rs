@@ -1,9 +1,19 @@
 use std::str::FromStr;
 
 use maestro_core::{Event, EventEnvelope, JobId, Profile, ProjectId, Result, StepId};
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::migrate::store_err;
+
+pub(crate) fn find_job_created_seq(tx: &Transaction<'_>, job: &JobId) -> Result<Option<i64>> {
+    tx.query_row(
+        "SELECT seq FROM events WHERE job_id = ?1 AND kind = 'job_created' ORDER BY seq ASC LIMIT 1",
+        params![job.as_str()],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(store_err)
+}
 
 pub(crate) fn insert_event(tx: &Transaction<'_>, envelope: &EventEnvelope) -> Result<i64> {
     let payload = serde_json::to_string(&envelope.event).map_err(store_err)?;

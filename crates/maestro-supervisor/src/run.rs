@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use maestro_adapters::{Adapter, AgentEvent, Invocation};
 use maestro_core::{
-    now_ms, AgentKind, ErrorCode, Event, EventEnvelope, EventSink, ExecutionResult, ExitStatusInfo,
-    JobId, MaestroError, Outcome, ProfileGuard, ProjectId, SessionRegistry, StepId, TokenUsage,
+    countable_tokens, now_ms, AgentKind, ErrorCode, Event, EventEnvelope, EventSink,
+    ExecutionResult, ExitStatusInfo, JobId, MaestroError, Outcome, ProfileGuard, ProjectId,
+    SessionRegistry, StepId, TokenUsage,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -13,7 +14,7 @@ use crate::executor::Executor;
 use crate::guard::pre_spawn_check;
 use crate::mcp::{write_step_mcp_config, McpCatalog};
 use crate::permits::{AgyPermit, AgyPermits, ClaudePermit, ClaudePermits};
-use crate::policy::{billable_tokens, LlmPolicy, StepReport};
+use crate::policy::{LlmPolicy, StepReport};
 use crate::slots::{ProcessSlots, SlotGuard};
 
 const MAX_ACTIVITY_LOG_LINES: usize = 200;
@@ -282,6 +283,7 @@ impl Supervisor {
                     usage: TokenUsage::default(),
                     quota: None,
                     permission_denials: Vec::new(),
+                    denied_tool_rules: Vec::new(),
                     list_price_equivalent_usd: None,
                     duration_ms,
                     stderr_tail,
@@ -366,7 +368,7 @@ impl Supervisor {
                                             &mut append_error,
                                         );
                                         billable_used =
-                                            billable_used.saturating_add(billable_tokens(&usage));
+                                            billable_used.saturating_add(countable_tokens(&usage));
                                         if policy
                                             .budget_tokens
                                             .is_some_and(|limit| billable_used > limit)
@@ -465,7 +467,10 @@ impl Supervisor {
             apply_store_error(&mut result, err);
         }
 
-        if result.is_success() && !budget_exceeded {
+        let recordable_outcome = result.is_success()
+            || (result.error_code() == Some(ErrorCode::PolicyDenied)
+                && !result.permission_denials.is_empty());
+        if recordable_outcome && !budget_exceeded {
             let record_err = result.external_session_id.as_deref().and_then(|ext_id| {
                 let model = result.model_reported.as_deref().unwrap_or(&req.model_slug);
                 self.sessions
@@ -571,6 +576,7 @@ impl Supervisor {
             usage: TokenUsage::default(),
             quota: None,
             permission_denials: Vec::new(),
+            denied_tool_rules: Vec::new(),
             list_price_equivalent_usd: None,
             duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
             stderr_tail: String::new(),

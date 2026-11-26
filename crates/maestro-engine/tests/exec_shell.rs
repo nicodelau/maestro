@@ -152,3 +152,45 @@ fn shell_ignores_relative_and_in_repo_path_entries() {
     let err = resolve_binary_in_path("mytool", &only_bad_path, &repo).unwrap_err();
     assert_eq!(err.code, ErrorCode::PolicyDenied);
 }
+
+#[test]
+fn shell_rejects_dotdot_inside_args() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    for allowed in [
+        "src/../src/main.rs",
+        "-osrc/out.txt",
+        "--opt=src/out.txt",
+        "HEAD~1",
+    ] {
+        assert!(
+            check_arg_path_in_repo(allowed, &repo, Some(&home)).is_ok(),
+            "expected '{allowed}' to be allowed inside repo"
+        );
+    }
+
+    for outside in [
+        "src/../../x",
+        "a/b/../../../escape.txt",
+        "-o../x",
+        "-osrc/../../x",
+        "-o/etc/passwd",
+        "-o~/secret",
+        "-o..",
+        "--opt=src/../../x",
+        "--opt=../x",
+        "--opt=~/secret",
+        "OUT=../../x",
+    ] {
+        let err = check_arg_path_in_repo(outside, &repo, Some(&home)).unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::PolicyDenied,
+            "expected PolicyDenied for '{outside}'"
+        );
+    }
+}
