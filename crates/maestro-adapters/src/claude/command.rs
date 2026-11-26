@@ -4,6 +4,7 @@ use crate::contract::{CommandSpec, Invocation};
 use crate::forbidden::assert_no_forbidden;
 
 const ALLOWED_PERMISSION_MODES: &[&str] = &["default", "plan"];
+const ALLOWED_BARE_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
 
 fn validate_allowed_tool(tool: &str) -> Result<()> {
     let trimmed = tool.trim();
@@ -25,14 +26,10 @@ fn validate_allowed_tool(tool: &str) -> Result<()> {
     }
 
     if !trimmed.contains('(') && !trimmed.contains(')') {
-        if trimmed.contains('*')
-            || trimmed.eq_ignore_ascii_case("bash")
-            || trimmed.eq_ignore_ascii_case("write")
-            || trimmed.eq_ignore_ascii_case("edit")
-        {
-            return Err(deny());
+        if ALLOWED_BARE_TOOLS.contains(&trimmed) {
+            return Ok(());
         }
-        return Ok(());
+        return Err(deny());
     }
 
     let Some((name_raw, rest)) = trimmed.split_once('(') else {
@@ -63,7 +60,10 @@ fn validate_allowed_tool(tool: &str) -> Result<()> {
         return Err(deny());
     }
 
-    if (name.eq_ignore_ascii_case("write") || name.eq_ignore_ascii_case("edit"))
+    if (name.eq_ignore_ascii_case("write")
+        || name.eq_ignore_ascii_case("edit")
+        || name.eq_ignore_ascii_case("multiedit")
+        || name.eq_ignore_ascii_case("notebookedit"))
         && (spec.contains('*')
             || spec.starts_with('/')
             || spec.starts_with('~')

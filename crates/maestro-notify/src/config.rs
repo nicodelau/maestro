@@ -219,10 +219,14 @@ fn read_existing(path: &Path, profile: Profile) -> Result<NotifyConfig> {
         )
     })?;
     let raw: RawNotifyConfig = toml::from_str(&raw_str).map_err(|err| {
-        MaestroError::new(
-            ErrorCode::ConfigInvalid,
-            format!("invalid TOML in {}: {err}", path.display()),
-        )
+        let message = match err.span() {
+            Some(span) => {
+                let line = line_number_for_offset(&raw_str, span.start);
+                format!("invalid TOML in {NOTIFY_FILE_NAME} (line {line})")
+            }
+            None => format!("invalid TOML in {NOTIFY_FILE_NAME}"),
+        };
+        MaestroError::new(ErrorCode::ConfigInvalid, message)
     })?;
 
     if !is_valid_topic(&raw.topic) {
@@ -268,4 +272,15 @@ fn check_private_file_mode(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn line_number_for_offset(src: &str, offset: usize) -> usize {
+    let clamped = offset.min(src.len());
+    let mut line = 1usize;
+    for &b in &src.as_bytes()[..clamped] {
+        if b == b'\n' {
+            line += 1;
+        }
+    }
+    line
 }

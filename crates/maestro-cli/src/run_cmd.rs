@@ -206,8 +206,25 @@ where
         );
     }
 
-    let (project_cfg, repo_root) =
-        resolve_project_with_home(opts.project, opts.cwd, opts.home, &effective_loaded, paths)?;
+    let (project_cfg, repo_root) = match resolve_project_with_home(
+        opts.project,
+        opts.cwd,
+        opts.home,
+        &effective_loaded,
+        paths,
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}");
+            return Ok(RunOutcome {
+                exit_code: 2,
+                job_id: None,
+                report: None,
+                stdout: String::new(),
+                stderr,
+            });
+        }
+    };
 
     let store = Arc::new(Store::open(
         &paths.sqlite_db(),
@@ -226,6 +243,10 @@ where
     let job_id = JobId::generate(now_ms());
     let workflow_name = plan.workflow().name.clone();
     store.create_job_with_runner(&project_cfg.id, &job_id, &workflow_name, std::process::id())?;
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        format!("job {job_id} started\n").as_bytes(),
+    );
 
     let artifacts_dir = repo_root.join(".maestro").join(job_id.as_str());
     let backends = make_backends(&job_id, &artifacts_dir);

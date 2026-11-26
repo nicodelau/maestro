@@ -241,14 +241,14 @@ pub fn resolve_binary_in_path(program: &str, path_env: &str, repo_root: &Path) -
 
 /// Checks that any path-like argument (containing `/`, `~`, `.`, or `..`) normalizes inside `repo_root`.
 pub fn check_arg_path_in_repo(arg: &str, repo_root: &Path, home: Option<&Path>) -> Result<()> {
-    if let Some((_, rhs)) = arg.split_once('=') {
-        if is_path_like(rhs) {
-            ensure_within_repo(rhs, repo_root, home)?;
-        }
-        return Ok(());
+    for part in arg.split('=') {
+        check_token_path_in_repo(part, repo_root, home)?;
     }
+    Ok(())
+}
 
-    if let Some(after_dash) = arg.strip_prefix('-') {
+fn check_token_path_in_repo(token: &str, repo_root: &Path, home: Option<&Path>) -> Result<()> {
+    if let Some(after_dash) = token.strip_prefix('-') {
         if !after_dash.starts_with('-') {
             let mut chars = after_dash.chars();
             if chars.next().is_some() {
@@ -260,8 +260,8 @@ pub fn check_arg_path_in_repo(arg: &str, repo_root: &Path, home: Option<&Path>) 
         }
     }
 
-    if is_path_like(arg) {
-        ensure_within_repo(arg, repo_root, home)?;
+    if is_path_like(token) {
+        ensure_within_repo(token, repo_root, home)?;
     }
 
     Ok(())

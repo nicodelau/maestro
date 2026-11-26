@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use maestro_adapters::{Adapter, AgyAdapter, AGY_QUOTA_EXHAUSTED_DETAIL};
+use maestro_adapters::{
+    Adapter, AgyAdapter, ClaudeAdapter, Invocation, AGY_QUOTA_EXHAUSTED_DETAIL,
+};
 use maestro_core::{
     AgentKind, Allowlist, Control, ControlOrigin, ControlQueue, ErrorCode, Event, ExitStatusInfo,
     JobId, JobStatus, Notifier, NotifyEvent, NotifyKind, Outcome, Profile, ProfileGuard,
@@ -15,7 +17,9 @@ use maestro_engine::{
     parse_and_validate, preflight, run_job, JobDeps, JobEnv, RunInputs, ValidationContext,
 };
 use maestro_notify::{Detail, NotifyConfig, NtfyNotifier, RecordingTransport, UreqTransport};
-use maestro_router::{candidates, next_candidate, Dispatcher, Role, RouterConfig};
+use maestro_router::{
+    candidates, next_candidate, validate_allowed_tool, Dispatcher, Role, RouterConfig,
+};
 use maestro_store::Store;
 use maestro_supervisor::{
     AgyPermits, ClaudePermits, Executor, FakeExecutor, McpCatalog, ProcessSlots, ScriptedCall,
@@ -1158,4 +1162,270 @@ fallback_on: [QUOTA_EXHAUSTED]
     assert_eq!(report.agent, AgentKind::Claude);
     assert!(!report.fell_back);
     assert_eq!(exec.spawned().len(), 1);
+}
+
+#[tokio::test]
+async fn approval_rm_glob_is_blocked_not_prefix() {
+    // 1. Parser must NOT fall back to prefix wildcards like `Bash(rm:*)` or `Bash(gh pr:*)`.
+    let mut parser = ClaudeAdapter.new_parser("opus");
+    parser.feed_line(
+        r#"{"type":"system","subtype":"init","cwd":"/repo","model":"opus","session_id":"00000000-0000-4000-8000-000000000010","permissionMode":"default","apiKeySource":"none"}"#,
+    );
+    parser.feed_line(
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"00000000-0000-4000-8000-000000000010","result":"denied","usage":{"input_tokens":10,"output_tokens":5},"permission_denials":[{"tool_name":"Bash","tool_input":{"command":"rm -rf x/*"}},{"tool_name":"Bash","tool_input":{"command":"gh pr merge 1 (x)"}}]}"#,
+    );
+    let parsed = parser.finish(ExitStatusInfo::exited(0), "", 20);
+    assert_eq!(parsed.outcome, Outcome::Failure(ErrorCode::PolicyDenied));
+    assert_eq!(parsed.permission_denials, vec!["Bash", "Bash"]);
+    assert!(
+        parsed.denied_tool_rules.is_empty(),
+        "expected no prefix rule, got {:?}",
+        parsed.denied_tool_rules
+    );
+
+    // 2. Approving an un-representable Bash glob denial blocks directly without re-running Claude.
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let yaml = r#"
+name: perm-rm-glob
+profile: personal
+steps:
+  - id: plan
+    role: spec
+    out: plan.md
+"#;
+    let plan = parse_engine_plan(yaml, &repo);
+
+    let init_line = r#"{"type":"system","subtype":"init","cwd":"/repo","session_id":"00000000-0000-4000-8000-000000000011","model":"opus","permissionMode":"default","apiKeySource":"none"}"#;
+    let result_line = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"00000000-0000-4000-8000-000000000011","result":"denied","usage":{"input_tokens":15,"output_tokens":5},"permission_denials":[{"tool_name":"Bash","tool_input":{"command":"rm -rf x/*"}}]}"#;
+    let store = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
+    let exec = Arc::new(FakeExecutor::from_lines(
+        vec![init_line.to_owned(), result_line.to_owned()],
+        0,
+    ));
+    let sup = make_supervisor(exec.clone(), store.clone(), dir.path());
+    let (_, notifier) = make_notifier();
+    let dispatcher = Arc::new(Dispatcher::new(
+        router_yaml_personal(),
+        sup,
+        notifier.clone(),
+        store.clone(),
+        Profile::Personal,
+    ));
+
+    let job = JobId::new("j-perm-rm-1").unwrap();
+    let project = ProjectId::new("proj-perm-rm").unwrap();
+    let store_bg = store.clone();
+    let job_bg = job.clone();
+    let bg = tokio::spawn(async move {
+        for _ in 0..200 {
+            let pending = store_bg.pending_approvals(None).unwrap();
+            if let Some(row) = pending.into_iter().find(|r| r.job == job_bg) {
+                store_bg
+                    .enqueue(
+                        &job_bg,
+                        Control::Approve {
+                            approval_id: row.id,
+                        },
+                        ControlOrigin::Cli,
+                    )
+                    .unwrap();
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    });
+
+    let deps = JobDeps {
+        sink: store.clone(),
+        shell: Arc::new(FakeExecutor::from_lines(vec![], 0)),
+        roles: dispatcher,
+        controls: store.clone(),
+        idempotency: store.clone(),
+        notifier,
+    };
+
+    let report = run_job(
+        plan,
+        engine_env(&repo, project.as_str(), job.as_str()),
+        deps,
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert!(bg.await.unwrap(), "approval was never requested");
+    assert_eq!(report.status, JobStatus::Blocked);
+    assert_eq!(report.code, Some(ErrorCode::PolicyDenied));
+    assert_eq!(
+        exec.spawn_count(),
+        1,
+        "must not re-run Claude when denied_tool_rules is empty"
+    );
+    assert_eq!(store.job(&job).unwrap().unwrap().status, JobStatus::Blocked);
+}
+
+#[tokio::test]
+async fn approval_multiedit_and_webfetch_bare_are_blocked() {
+    let dir = TempDir::new().unwrap();
+    let store_check = Store::open_in_memory(Profile::Personal).unwrap();
+    let mcp = dir.path().join("mcp.json");
+
+    // 1. Bare non-read tools are rejected by both router and adapter validators; Read/Grep/Glob pass.
+    for tool in ["MultiEdit", "NotebookEdit", "WebFetch"] {
+        let err_router = validate_allowed_tool(tool).unwrap_err();
+        assert_eq!(err_router.code, ErrorCode::ConfigInvalid);
+
+        let allowed = vec![tool.to_owned()];
+        let inv = Invocation {
+            prompt: "continue",
+            model_slug: "opus",
+            max_turns: Some(3),
+            timeout: Duration::from_secs(60),
+            resume: None,
+            mcp_config: Some(&mcp),
+            allowed_tools: &allowed,
+            permission_mode: Some("default"),
+            cwd: dir.path(),
+        };
+        let err_adapter = ClaudeAdapter.build_command(&inv, &store_check).unwrap_err();
+        assert_eq!(err_adapter.code, ErrorCode::PolicyDenied);
+    }
+
+    for read_tool in ["Read", "Grep", "Glob"] {
+        assert!(validate_allowed_tool(read_tool).is_ok());
+        let allowed = vec![read_tool.to_owned()];
+        let inv = Invocation {
+            prompt: "inspect",
+            model_slug: "opus",
+            max_turns: Some(3),
+            timeout: Duration::from_secs(60),
+            resume: None,
+            mcp_config: Some(&mcp),
+            allowed_tools: &allowed,
+            permission_mode: Some("default"),
+            cwd: dir.path(),
+        };
+        assert!(ClaudeAdapter.build_command(&inv, &store_check).is_ok());
+    }
+
+    // 2. MultiEdit and WebFetch denials yield empty denied_tool_rules and block without re-running.
+    let cases = [
+        (
+            "MultiEdit",
+            r#"{"file_path":"src/lib.rs","edits":[]}"#,
+            "proj-me",
+            "j-perm-me-1",
+        ),
+        (
+            "WebFetch",
+            r#"{"url":"https://example.com"}"#,
+            "proj-wf",
+            "j-perm-wf-1",
+        ),
+    ];
+
+    for (tool_name, tool_input_json, project_str, job_str) in cases {
+        let init_line = r#"{"type":"system","subtype":"init","cwd":"/repo","session_id":"00000000-0000-4000-8000-000000000012","model":"opus","permissionMode":"default","apiKeySource":"none"}"#;
+        let result_line = format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"00000000-0000-4000-8000-000000000012","result":"denied","usage":{{"input_tokens":10,"output_tokens":5}},"permission_denials":[{{"tool_name":"{tool_name}","tool_input":{tool_input_json}}}]}}"#
+        );
+
+        let mut parser = ClaudeAdapter.new_parser("opus");
+        parser.feed_line(init_line);
+        parser.feed_line(&result_line);
+        let parsed = parser.finish(ExitStatusInfo::exited(0), "", 15);
+        assert_eq!(parsed.outcome, Outcome::Failure(ErrorCode::PolicyDenied));
+        assert_eq!(parsed.permission_denials, vec![tool_name]);
+        assert!(
+            parsed.denied_tool_rules.is_empty(),
+            "bare {tool_name} must not produce a rule, got {:?}",
+            parsed.denied_tool_rules
+        );
+
+        let case_dir = TempDir::new().unwrap();
+        let repo = case_dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let yaml = r#"
+name: perm-bare-deny
+profile: personal
+steps:
+  - id: plan
+    role: spec
+    out: plan.md
+"#;
+        let plan = parse_engine_plan(yaml, &repo);
+
+        let store = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
+        let exec = Arc::new(FakeExecutor::from_lines(
+            vec![init_line.to_owned(), result_line],
+            0,
+        ));
+        let sup = make_supervisor(exec.clone(), store.clone(), case_dir.path());
+        let (_, notifier) = make_notifier();
+        let dispatcher = Arc::new(Dispatcher::new(
+            router_yaml_personal(),
+            sup,
+            notifier.clone(),
+            store.clone(),
+            Profile::Personal,
+        ));
+
+        let job = JobId::new(job_str).unwrap();
+        let project = ProjectId::new(project_str).unwrap();
+        let store_bg = store.clone();
+        let job_bg = job.clone();
+        let bg = tokio::spawn(async move {
+            for _ in 0..200 {
+                let pending = store_bg.pending_approvals(None).unwrap();
+                if let Some(row) = pending.into_iter().find(|r| r.job == job_bg) {
+                    store_bg
+                        .enqueue(
+                            &job_bg,
+                            Control::Approve {
+                                approval_id: row.id,
+                            },
+                            ControlOrigin::Cli,
+                        )
+                        .unwrap();
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        });
+
+        let deps = JobDeps {
+            sink: store.clone(),
+            shell: Arc::new(FakeExecutor::from_lines(vec![], 0)),
+            roles: dispatcher,
+            controls: store.clone(),
+            idempotency: store.clone(),
+            notifier,
+        };
+
+        let report = run_job(
+            plan,
+            engine_env(&repo, project.as_str(), job.as_str()),
+            deps,
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert!(
+            bg.await.unwrap(),
+            "approval was never requested for {tool_name}"
+        );
+        assert_eq!(report.status, JobStatus::Blocked);
+        assert_eq!(report.code, Some(ErrorCode::PolicyDenied));
+        assert_eq!(
+            exec.spawn_count(),
+            1,
+            "must not re-run Claude for bare {tool_name}"
+        );
+        assert_eq!(store.job(&job).unwrap().unwrap().status, JobStatus::Blocked);
+    }
 }

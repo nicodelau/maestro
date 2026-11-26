@@ -14,9 +14,9 @@ con workflows YAML que gastan pocos tokens.
 - No hace merge, deploy ni cambios en Jira sin tu aprobación explícita.
 
 ## Uso
-    maestro --profile work                 # TUI
-    maestro run ticket-to-pr ticket=PROJ-52
-    maestro remote work                    # desde casa, contra la PC del laburo
+    maestro --profile work                                 # TUI
+    maestro --profile work run ticket-to-pr ticket=PROJ-52 # correr workflow
+    maestro --profile work jobs                            # listar jobs y aprobaciones
 
 ## Cómo usarlo hoy
 
@@ -40,9 +40,10 @@ maestro --profile personal notify test
 maestro --profile personal project new scratch --repo ~/Projects/maestro-scratch
 maestro --profile personal run hello-e2e --project scratch
 
-# Ver jobs recientes y aprobaciones pendientes, aprobar o cancelar
+# Ver jobs recientes y aprobaciones pendientes, aprobar, rechazar o cancelar
 maestro --profile personal jobs --project scratch
 maestro --profile personal approve <approval-id>
+maestro --profile personal reject <approval-id>
 maestro --profile personal cancel <job-id>
 
 # Abrir la TUI en vivo (o con --demo para datos ficticios)

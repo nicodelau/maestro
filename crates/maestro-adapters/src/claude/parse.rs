@@ -8,11 +8,6 @@ use serde_json::Value;
 
 use crate::contract::{truncate_activity, AgentEvent, StreamParser};
 
-const UNSAFE_BASH_PREFIX_PROGS: &[&str] = &[
-    "sh", "bash", "zsh", "dash", "fish", "ksh", "python", "python3", "perl", "ruby", "node", "env",
-    "sudo", "su", "eval", "exec", "tmux", "xargs",
-];
-
 #[derive(Debug)]
 pub struct ClaudeStreamParser {
     _requested_model: String,
@@ -462,6 +457,8 @@ fn extract_denied_tool_name(item: &Value) -> Option<String> {
     None
 }
 
+const ALLOWED_BARE_READ_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
+
 fn derive_denied_tool_rule(item: &Value, cwd: Option<&Path>) -> Option<String> {
     let tool_name = item
         .get("tool_name")
@@ -487,65 +484,28 @@ fn derive_denied_tool_rule(item: &Value, cwd: Option<&Path>) -> Option<String> {
         return Some(format!("{tool_name}({rel})"));
     }
 
-    if tool_name.eq_ignore_ascii_case("unknown")
-        || tool_name.contains('*')
-        || tool_name.contains(',')
-        || tool_name.contains('(')
-        || tool_name.contains(')')
-        || tool_name.chars().any(|c| matches!(c, '\n' | '\r' | '\0'))
-        || tool_name.to_ascii_lowercase().contains("bypass")
-    {
-        return None;
-    }
-
-    Some(tool_name.to_string())
+    ALLOWED_BARE_READ_TOOLS
+        .iter()
+        .find(|allowed| tool_name.eq_ignore_ascii_case(allowed))
+        .map(|allowed| (*allowed).to_string())
 }
 
 fn derive_bash_rule(cmd: &str) -> Option<String> {
     if cmd.is_empty()
-        || cmd.chars().any(|c| {
-            matches!(
-                c,
-                '\n' | '\r' | '\0' | ';' | '|' | '&' | '`' | '$' | '>' | '<'
-            )
-        })
+        || cmd.chars().any(is_forbidden_bash_rule_char)
         || cmd.to_ascii_lowercase().contains("bypass")
     {
         return None;
     }
 
-    if !cmd.contains(',') && !cmd.contains('(') && !cmd.contains(')') && !cmd.contains('*') {
-        return Some(format!("Bash({cmd})"));
-    }
-
-    extract_safe_bash_prefix(cmd).map(|prefix| format!("Bash({prefix}:*)"))
+    Some(format!("Bash({cmd})"))
 }
 
-fn extract_safe_bash_prefix(cmd: &str) -> Option<String> {
-    let mut parts = cmd.split_whitespace();
-    let prog = parts.next()?;
-    if !is_clean_bash_token(prog)
-        || UNSAFE_BASH_PREFIX_PROGS
-            .iter()
-            .any(|u| prog.eq_ignore_ascii_case(u))
-    {
-        return None;
-    }
-
-    if let Some(sub) = parts.next() {
-        if !sub.starts_with('-') && is_clean_bash_token(sub) {
-            return Some(format!("{prog} {sub}"));
-        }
-    }
-
-    Some(prog.to_string())
-}
-
-fn is_clean_bash_token(token: &str) -> bool {
-    !token.is_empty()
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+fn is_forbidden_bash_rule_char(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\0' | ';' | '|' | '&' | '`' | '$' | '>' | '<' | ',' | '(' | ')' | '*'
+    )
 }
 
 fn resolve_repo_relative_path(raw_path: &str, cwd: Option<&Path>) -> Option<String> {

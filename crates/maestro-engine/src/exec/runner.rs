@@ -967,6 +967,32 @@ async fn execute_role_step(
             match approval_res {
                 Ok(ApprovalOutcome::Approved) => {
                     ctx.job_status = JobStatus::Running;
+                    let extra_tools = if report.agent == AgentKind::Claude {
+                        if report.result.denied_tool_rules.is_empty() {
+                            let _ = ctx.deps.sink.append(EventEnvelope {
+                                seq: None,
+                                ts_ms: now_ms(),
+                                profile: ctx.env.profile,
+                                project: ctx.env.project.id.clone(),
+                                job: Some(ctx.env.job.clone()),
+                                step: Some(step.id.clone()),
+                                event: Event::Warning {
+                                    code: ErrorCode::PolicyDenied,
+                                    message: "no exact allowedTools rule; blocking".to_owned(),
+                                },
+                            });
+                            return fail_running_step(
+                                ctx,
+                                &step.id,
+                                ErrorCode::PolicyDenied,
+                                report.result.exit.code,
+                                true,
+                            );
+                        }
+                        report.result.denied_tool_rules.clone()
+                    } else {
+                        Vec::new()
+                    };
                     let resume_req = ctx
                         .recorded_sessions
                         .get(&(step.id.clone(), report.agent))
@@ -974,15 +1000,6 @@ async fn execute_role_step(
                             agent: report.agent,
                             external_id: sid.clone(),
                         });
-                    let extra_tools = if report.agent == AgentKind::Claude {
-                        if !report.result.denied_tool_rules.is_empty() {
-                            report.result.denied_tool_rules.clone()
-                        } else {
-                            denials.clone()
-                        }
-                    } else {
-                        Vec::new()
-                    };
                     let granted_label = if !extra_tools.is_empty() {
                         extra_tools.join(", ")
                     } else {
