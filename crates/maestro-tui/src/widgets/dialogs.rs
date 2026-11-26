@@ -79,6 +79,7 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
         ModalState::CreateProject {
             id,
             repo,
+            check,
             focus,
             error,
         } => {
@@ -86,16 +87,18 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
             let err_lines = error
                 .as_deref()
                 .map_or(1, |m| (m.chars().count() + 7).div_ceil(inner_w).max(1) + 1);
-            let height = u16::try_from(7 + err_lines).unwrap_or(13);
+            let height = u16::try_from(8 + err_lines).unwrap_or(14);
             let popup = centered_rect(area, 68, height);
 
             let id_focused = *focus == CreateProjectField::Id;
             let repo_focused = *focus == CreateProjectField::Repo;
+            let check_focused = *focus == CreateProjectField::Check;
 
-            let id_line = field_line("id:            ", id, id_focused, theme);
-            let repo_line = field_line("ruta del repo: ", repo, repo_focused, theme);
+            let id_line = field_line("id:             ", id, id_focused, theme);
+            let repo_line = field_line("ruta del repo:  ", repo, repo_focused, theme);
+            let check_line = field_line("check (opc.):   ", check, check_focused, theme);
 
-            let mut lines = vec![id_line, repo_line, Line::from("")];
+            let mut lines = vec![id_line, repo_line, check_line, Line::from("")];
             if let Some(msg) = error {
                 lines.push(Line::from(Span::styled(
                     format!("error: {msg}"),
@@ -103,7 +106,7 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
                 )));
             } else {
                 lines.push(Line::from(Span::styled(
-                    "ej: id = mi-app · ruta = ~/Projects/mi-app",
+                    "ej: id = mi-app · ruta = ~/Projects/mi-app · check = cargo test",
                     Style::default().fg(theme.muted),
                 )));
             }
@@ -205,7 +208,7 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
                 Line::from("  Ctrl-a n / p  pestaña siguiente / anterior"),
                 Line::from("  Ctrl-a Tab    volver a la última pestaña"),
                 Line::from("  Ctrl-a w      selector difuso de proyectos"),
-                Line::from("  Ctrl-a c      crear nuevo proyecto (id + repo)"),
+                Line::from("  Ctrl-a c      crear nuevo proyecto (id + repo + check)"),
                 Line::from("  Ctrl-a ,      renombrar pestaña actual"),
                 Line::from("  Ctrl-a x      cerrar pestaña actual"),
                 Line::from("  Ctrl-a z      alternar zoom del panel de log"),

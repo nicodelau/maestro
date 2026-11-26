@@ -280,20 +280,10 @@ async fn e2e_claude_fixture_to_store_to_tui_snapshot() {
     }
 
     let view = ProjectView::fold(&project_id, &events);
-    let project_cfg = ProjectConfig {
-        id: project_id.clone(),
-        name: "maestro".to_owned(),
-        profile: Profile::Personal,
-        repo: "~/Projects/maestro".to_owned(),
-        default_branch: "main".to_owned(),
-        workflows: vec!["side-project-feature".to_owned()],
-        router: None,
-        mcp: Vec::new(),
-        budget: None,
-        layout: "default".to_owned(),
-        memory: None,
-        notify: None,
-    };
+    let project_cfg = ProjectConfig::from_yaml(
+        "id: maestro\nname: maestro\nprofile: personal\nrepo: ~/Projects/maestro\nworkflows: [side-project-feature]\n",
+    )
+    .unwrap();
 
     let session = Session::default_for(Profile::Personal, std::slice::from_ref(&project_id));
     let views = vec![(project_cfg, view)];
@@ -365,20 +355,10 @@ fn tui_refresh_reads_incrementally_past_500_events_and_keeps_warnings() {
             .unwrap();
     }
 
-    let project_cfg = ProjectConfig {
-        id: project_id.clone(),
-        name: "maestro".to_owned(),
-        profile: Profile::Personal,
-        repo: "~/Projects/maestro".to_owned(),
-        default_branch: "main".to_owned(),
-        workflows: vec!["side-project-feature".to_owned()],
-        router: None,
-        mcp: Vec::new(),
-        budget: None,
-        layout: "default".to_owned(),
-        memory: None,
-        notify: None,
-    };
+    let project_cfg = ProjectConfig::from_yaml(
+        "id: maestro\nname: maestro\nprofile: personal\nrepo: ~/Projects/maestro\nworkflows: [side-project-feature]\n",
+    )
+    .unwrap();
     let session = Session::default_for(Profile::Personal, std::slice::from_ref(&project_id));
     let mut app = App::new(
         Profile::Personal,

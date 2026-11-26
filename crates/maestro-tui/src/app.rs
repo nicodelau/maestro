@@ -25,14 +25,34 @@ pub struct TabEntry {
 pub enum CreateProjectField {
     Id,
     Repo,
+    Check,
 }
 
 impl CreateProjectField {
-    pub fn toggle(self) -> Self {
+    pub fn next(self) -> Self {
         match self {
             Self::Id => Self::Repo,
-            Self::Repo => Self::Id,
+            Self::Repo => Self::Check,
+            Self::Check => Self::Id,
         }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Id => Self::Check,
+            Self::Repo => Self::Id,
+            Self::Check => Self::Repo,
+        }
+    }
+}
+
+/// Splits the optional check command input on whitespace into an argv vector.
+pub fn split_check_argv(raw: &str) -> Option<Vec<String>> {
+    let argv: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+    if argv.is_empty() {
+        None
+    } else {
+        Some(argv)
     }
 }
 
@@ -42,6 +62,7 @@ pub enum ModalState {
     CreateProject {
         id: String,
         repo: String,
+        check: String,
         focus: CreateProjectField,
         error: Option<String>,
     },
@@ -279,8 +300,13 @@ impl App {
                 if !text.is_empty() {
                     if let Some(tab) = self.active_tab() {
                         let project = tab.config.id.clone();
-                        self.pending_commands
-                            .push(UiCommand::SubmitRequest { project, text });
+                        if tab.view.has_live_ask() {
+                            self.status_notice =
+                                Some(format!("ya hay un pedido corriendo en {project}"));
+                        } else {
+                            self.pending_commands
+                                .push(UiCommand::SubmitRequest { project, text });
+                        }
                     }
                 }
             }
@@ -341,6 +367,7 @@ impl App {
                 self.modal = Some(ModalState::CreateProject {
                     id: String::new(),
                     repo: String::new(),
+                    check: String::new(),
                     focus: CreateProjectField::Id,
                     error: None,
                 });
@@ -477,17 +504,19 @@ impl App {
             (ModalState::ConfirmQuit, _) | (_, KeyCode::Esc) => {}
             (ModalState::Help, KeyCode::Char('?'))
                 if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) => {}
-            (
-                ModalState::CreateProject { focus, .. },
-                KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down,
-            ) => {
-                *focus = focus.toggle();
+            (ModalState::CreateProject { focus, .. }, KeyCode::Tab | KeyCode::Down) => {
+                *focus = focus.next();
+                self.modal = Some(modal);
+            }
+            (ModalState::CreateProject { focus, .. }, KeyCode::BackTab | KeyCode::Up) => {
+                *focus = focus.prev();
                 self.modal = Some(modal);
             }
             (
                 ModalState::CreateProject {
                     id,
                     repo,
+                    check,
                     focus,
                     error,
                 },
@@ -500,6 +529,9 @@ impl App {
                     CreateProjectField::Repo => {
                         repo.pop();
                     }
+                    CreateProjectField::Check => {
+                        check.pop();
+                    }
                 }
                 *error = None;
                 self.modal = Some(modal);
@@ -508,6 +540,7 @@ impl App {
                 ModalState::CreateProject {
                     id,
                     repo,
+                    check,
                     focus,
                     error,
                 },
@@ -518,18 +551,24 @@ impl App {
                 match focus {
                     CreateProjectField::Id => id.push(c),
                     CreateProjectField::Repo => repo.push(c),
+                    CreateProjectField::Check => check.push(c),
                 }
                 *error = None;
                 self.modal = Some(modal);
             }
             (
                 ModalState::CreateProject {
-                    id, repo, error, ..
+                    id,
+                    repo,
+                    check,
+                    error,
+                    ..
                 },
                 KeyCode::Enter,
             ) => {
                 let id_trimmed = id.trim().to_owned();
                 let repo_trimmed = repo.trim().to_owned();
+                let check_argv = split_check_argv(check);
                 if id_trimmed.is_empty() {
                     *error = Some("el id del proyecto no puede estar vacío".to_owned());
                 } else if ProjectId::new(&id_trimmed).is_err() {
@@ -543,6 +582,7 @@ impl App {
                     self.pending_commands.push(UiCommand::CreateProject {
                         id: id_trimmed,
                         repo: repo_trimmed,
+                        check: check_argv,
                     });
                 }
                 self.modal = Some(modal);

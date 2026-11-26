@@ -2,8 +2,7 @@ use std::sync::Arc;
 
 use maestro_core::{
     sha256_hex, AgentKind, ErrorCode, Event, EventEnvelope, JobId, JobStatus, Outcome, Profile,
-    ProjectBudget, ProjectConfig, ProjectId, QuotaSnapshot, SkipReason, StepId, StepStatus,
-    TokenUsage,
+    ProjectConfig, ProjectId, QuotaSnapshot, SkipReason, StepId, StepStatus, TokenUsage,
 };
 use maestro_tui::{App, ArtifactPreview, ProjectView, ResolvedTheme, Session};
 use ratatui::backend::TestBackend;
@@ -26,22 +25,13 @@ fn buffer_text(buf: &Buffer) -> String {
 }
 
 fn make_project(id: &str, budget: Option<u64>) -> ProjectConfig {
-    ProjectConfig {
-        id: ProjectId::new(id).unwrap(),
-        name: id.to_owned(),
-        profile: Profile::Personal,
-        repo: format!("~/Projects/{id}"),
-        default_branch: "main".to_owned(),
-        workflows: vec!["hello-e2e".to_owned()],
-        router: None,
-        mcp: vec![],
-        budget: budget.map(|tokens_per_day| ProjectBudget {
-            tokens_per_day: Some(tokens_per_day),
-        }),
-        layout: "default".to_owned(),
-        memory: None,
-        notify: None,
+    let mut yaml = format!(
+        "id: {id}\nname: {id}\nprofile: personal\nrepo: ~/Projects/{id}\nworkflows: [hello-e2e]\n"
+    );
+    if let Some(tokens_per_day) = budget {
+        yaml.push_str(&format!("budget:\n  tokens_per_day: {tokens_per_day}\n"));
     }
+    ProjectConfig::from_yaml(&yaml).unwrap()
 }
 
 fn make_env(

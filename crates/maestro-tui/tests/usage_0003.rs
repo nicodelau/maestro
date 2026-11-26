@@ -8,7 +8,7 @@ use maestro_core::{
 };
 use maestro_tui::{
     App, ArtifactPreview, CreateProjectField, Keymap, ModalState, ProjectView, ResolvedTheme,
-    Session,
+    Session, UiCommand,
 };
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -473,6 +473,7 @@ fn create_project_modal_switches_fields_and_has_no_phase1_placeholder() {
     assert!(rendered.contains("NUEVO PROYECTO"));
     assert!(rendered.contains("id:"));
     assert!(rendered.contains("ruta del repo:"));
+    assert!(rendered.contains("check (opc.):"));
     assert!(!rendered.contains("no disponible en Fase 1"));
 
     type_str(&mut app, &mut km, "nuevo");
@@ -485,7 +486,88 @@ fn create_project_modal_switches_fields_and_has_no_phase1_placeholder() {
         })
     ));
     type_str(&mut app, &mut km, "~/Projects/nuevo");
+    app.handle_key(&mut km, key(KeyCode::Tab));
+    assert!(matches!(
+        app.modal,
+        Some(ModalState::CreateProject {
+            focus: CreateProjectField::Check,
+            ..
+        })
+    ));
     app.handle_key(&mut km, key(KeyCode::Esc));
     assert!(app.modal.is_none());
     assert!(app.take_commands().is_empty());
+}
+
+#[test]
+fn modal_check_field_is_split_into_argv() {
+    let (mut app, _pid) = single_project_app("maestro");
+    let mut km = Keymap::default();
+
+    // 1. Populated `check` field is split on whitespace into argv.
+    app.handle_key(&mut km, ctrl('a'));
+    app.handle_key(&mut km, plain('c'));
+    type_str(&mut app, &mut km, "mi-app");
+    app.handle_key(&mut km, key(KeyCode::Tab));
+    type_str(&mut app, &mut km, "~/Projects/mi-app");
+    app.handle_key(&mut km, key(KeyCode::Tab));
+    assert!(matches!(
+        app.modal,
+        Some(ModalState::CreateProject {
+            focus: CreateProjectField::Check,
+            ..
+        })
+    ));
+    type_str(&mut app, &mut km, "  cargo   test  --workspace  ");
+    app.handle_key(&mut km, key(KeyCode::Enter));
+
+    assert_eq!(
+        app.take_commands(),
+        vec![UiCommand::CreateProject {
+            id: "mi-app".to_owned(),
+            repo: "~/Projects/mi-app".to_owned(),
+            check: Some(vec![
+                "cargo".to_owned(),
+                "test".to_owned(),
+                "--workspace".to_owned(),
+            ]),
+        }]
+    );
+
+    // 2. Tab wraps Check -> Id and BackTab cycles backwards; whitespace-only check yields None.
+    app.handle_key(&mut km, key(KeyCode::Tab));
+    assert!(matches!(
+        app.modal,
+        Some(ModalState::CreateProject {
+            focus: CreateProjectField::Id,
+            ..
+        })
+    ));
+    app.handle_key(&mut km, key(KeyCode::BackTab));
+    assert!(matches!(
+        app.modal,
+        Some(ModalState::CreateProject {
+            focus: CreateProjectField::Check,
+            ..
+        })
+    ));
+
+    app.handle_key(&mut km, key(KeyCode::Esc));
+    app.handle_key(&mut km, ctrl('a'));
+    app.handle_key(&mut km, plain('c'));
+    type_str(&mut app, &mut km, "sin-check");
+    app.handle_key(&mut km, key(KeyCode::Tab));
+    type_str(&mut app, &mut km, "~/Projects/sin-check");
+    app.handle_key(&mut km, key(KeyCode::Tab));
+    type_str(&mut app, &mut km, "   ");
+    app.handle_key(&mut km, key(KeyCode::Enter));
+
+    assert_eq!(
+        app.take_commands(),
+        vec![UiCommand::CreateProject {
+            id: "sin-check".to_owned(),
+            repo: "~/Projects/sin-check".to_owned(),
+            check: None,
+        }]
+    );
 }

@@ -26,20 +26,10 @@ fn sample_app(running_first: bool) -> App {
 
     let mut views = Vec::new();
     for (idx, id) in ids.iter().enumerate() {
-        let cfg = ProjectConfig {
-            id: id.clone(),
-            name: id.to_string(),
-            profile: Profile::Personal,
-            repo: format!("~/Projects/{id}"),
-            default_branch: "main".to_owned(),
-            workflows: vec!["ticket-to-pr".to_owned()],
-            router: None,
-            mcp: vec![],
-            budget: None,
-            layout: "default".to_owned(),
-            memory: None,
-            notify: None,
-        };
+        let yaml = format!(
+            "id: {id}\nname: {id}\nprofile: personal\nrepo: ~/Projects/{id}\nworkflows: [ticket-to-pr]\n"
+        );
+        let cfg = ProjectConfig::from_yaml(&yaml).unwrap();
         let events = if idx == 0 && running_first {
             vec![
                 EventEnvelope {

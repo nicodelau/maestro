@@ -33,18 +33,28 @@ pub fn render_request(
             Span::raw(visible),
             Span::styled("█", Style::default().fg(theme.accent)),
         ])
+    } else if let Some(notice) = status_notice {
+        let color = if notice.starts_with("error") || notice.starts_with("WARN") {
+            theme.err
+        } else if notice.starts_with("ya hay un pedido") {
+            theme.warn
+        } else {
+            theme.ok
+        };
+        let suffix = if tab.is_some() {
+            "  [i] nuevo pedido"
+        } else {
+            "  [Ctrl-a c] nuevo proyecto"
+        };
+        Line::from(vec![
+            Span::styled(notice, Style::default().fg(color)),
+            Span::styled(suffix, Style::default().fg(theme.muted)),
+        ])
     } else if tab.is_none() {
         Line::from(Span::styled(
             "sin proyecto activo (Ctrl-a c para crear)",
             Style::default().fg(theme.muted),
         ))
-    } else if let Some(notice) = status_notice {
-        let is_err = notice.starts_with("error") || notice.starts_with("WARN");
-        let style = Style::default().fg(if is_err { theme.err } else { theme.ok });
-        Line::from(vec![
-            Span::styled(notice, style),
-            Span::styled("  [i] nuevo pedido", Style::default().fg(theme.muted)),
-        ])
     } else {
         Line::from(Span::styled(
             "[i] escribir pedido para este proyecto",

@@ -9,6 +9,7 @@ async-trait.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
+libc.workspace = true
 maestro-adapters = { path = "../maestro-adapters" }
 maestro-core.workspace = true
 maestro-engine = { path = "../maestro-engine" }

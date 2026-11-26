@@ -29,7 +29,18 @@ use tempfile::tempdir;
 use crate::config_loader::load_profile;
 use crate::paths::ConfigPaths;
 use crate::project_cmd::create_project;
-use crate::tui_runner::{build_app, dispatch_ui_commands, refresh_views_from_store};
+use crate::tui_runner::{
+    build_app, dispatch_ui_commands_with, refresh_views_from_store, BackgroundRunSpec,
+    BackgroundSpawner, DispatchContext,
+};
+
+struct NoopSpawner;
+
+impl BackgroundSpawner for NoopSpawner {
+    fn spawn(&self, _spec: &BackgroundRunSpec) -> maestro_core::Result<()> {
+        panic!("live_tui tests must not spawn background processes");
+    }
+}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -59,7 +70,15 @@ fn tui_tail_applies_new_events_incrementally() {
     let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
     loaded.guard = loaded.guard.with_home(&home);
     let project = ProjectId::new("alpha").unwrap();
-    create_project(&loaded, &paths, project.clone(), "~/Projects/alpha", None).unwrap();
+    create_project(
+        &loaded,
+        &paths,
+        project.clone(),
+        "~/Projects/alpha",
+        None,
+        None,
+    )
+    .unwrap();
 
     let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
     let job = JobId::new("j20261126-110000-aa01").unwrap();
@@ -339,7 +358,15 @@ fn tui_commands_become_controls() {
     let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
     loaded.guard = loaded.guard.with_home(&home);
     let project = ProjectId::new("alpha").unwrap();
-    create_project(&loaded, &paths, project.clone(), "~/Projects/alpha", None).unwrap();
+    create_project(
+        &loaded,
+        &paths,
+        project.clone(),
+        "~/Projects/alpha",
+        None,
+        None,
+    )
+    .unwrap();
 
     let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
     let job = JobId::new("j20261126-120000-cc01").unwrap();
@@ -400,6 +427,13 @@ fn tui_commands_become_controls() {
     let events_before = store.events_for_project(&project, 0, 500).unwrap().len();
     let mut app = build_app(&loaded, &paths, None, false).unwrap();
     let mut keymap = Keymap::default();
+    let spawner = NoopSpawner;
+    let ctx = DispatchContext {
+        store: &store,
+        loaded: &loaded,
+        paths: &paths,
+        spawner: &spawner,
+    };
 
     // 1. `a` then `y` emits Approve for focused approval -> enqueued with origin=tui.
     app.handle_key(
@@ -411,7 +445,7 @@ fn tui_commands_become_controls() {
         &mut keymap,
         KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
     );
-    assert!(dispatch_ui_commands(&mut app, &store).is_empty());
+    assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
 
     // 2. `Down` -> `r` -> `y` emits Reject for second approval -> enqueued with origin=tui.
     app.handle_key(
@@ -427,7 +461,7 @@ fn tui_commands_become_controls() {
         &mut keymap,
         KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
     );
-    assert!(dispatch_ui_commands(&mut app, &store).is_empty());
+    assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
 
     // 3. `c` -> `y` emits CancelJob for active live job -> enqueued with origin=tui.
     app.handle_key(
@@ -442,7 +476,7 @@ fn tui_commands_become_controls() {
         &mut keymap,
         KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
     );
-    assert!(dispatch_ui_commands(&mut app, &store).is_empty());
+    assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
 
     let controls = store.pending(&job).unwrap();
     assert_eq!(controls.len(), 3);

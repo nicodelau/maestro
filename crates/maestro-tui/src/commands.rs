@@ -5,11 +5,24 @@ use maestro_core::{sha256_hex, JobId, ProjectId};
 /// Commands emitted by the TUI for the runner/store control queue and workspace actions.
 #[derive(Clone, PartialEq, Eq)]
 pub enum UiCommand {
-    Approve { approval_id: String },
-    Reject { approval_id: String },
-    CancelJob { job: JobId },
-    CreateProject { id: String, repo: String },
-    SubmitRequest { project: ProjectId, text: String },
+    Approve {
+        approval_id: String,
+    },
+    Reject {
+        approval_id: String,
+    },
+    CancelJob {
+        job: JobId,
+    },
+    CreateProject {
+        id: String,
+        repo: String,
+        check: Option<Vec<String>>,
+    },
+    SubmitRequest {
+        project: ProjectId,
+        text: String,
+    },
 }
 
 impl fmt::Debug for UiCommand {
@@ -24,10 +37,11 @@ impl fmt::Debug for UiCommand {
                 .field("approval_id", approval_id)
                 .finish(),
             Self::CancelJob { job } => f.debug_struct("CancelJob").field("job", job).finish(),
-            Self::CreateProject { id, repo } => f
+            Self::CreateProject { id, repo, check } => f
                 .debug_struct("CreateProject")
                 .field("id", id)
                 .field("repo", repo)
+                .field("check", check)
                 .finish(),
             Self::SubmitRequest { project, text } => {
                 let hash = sha256_hex(text);
