@@ -1,0 +1,18 @@
+name: fanout-warn
+profile: personal
+steps:
+  - id: prep
+    run: git status --short
+    out: tasks.json
+  - id: fan
+    fanout:
+      from: tasks.json
+      max: 2
+      require_disjoint_files: true
+      worktree: auto
+    step:
+      role: implement
+      out: fanout-out.md
+    on_conflict:
+      role: review
+      context: [diff]

@@ -1,0 +1,29 @@
+name: hello-e2e
+profile: personal
+inputs:
+  task: { type: string, default: "Create a file hello.txt in the repo root containing exactly: hola maestro" }
+defaults:
+  budget: { minutes: 5 }
+acceptance:
+  - "¿El job termina en done?"
+  - "¿hello.txt existe en la raíz del repo scratch?"
+steps:
+  - id: status
+    run: git status --short --branch
+    out: status.txt
+  - id: summarize
+    role: summarize
+    context: [status.txt]
+    mcp: []
+    budget: { tokens: 80000, turns: 1, minutes: 3 }
+    out: summary.md
+  - id: approve-implement
+    approval: { show: summary.md, action: "agy escribe hello.txt", notify: ntfy }
+  - id: implement
+    role: implement
+    context: [summary.md, task]
+    budget: { tokens: 80000, minutes: 5 }
+    out: handoff.md
+  - id: verify
+    run: test -f hello.txt
+    on_fail: { retry_with: implement, max: 1 }

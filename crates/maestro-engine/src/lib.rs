@@ -1,4 +1,5 @@
 pub mod context_ref;
+pub mod exec;
 pub mod model;
 pub mod plan;
 pub mod schema;
@@ -7,6 +8,9 @@ pub mod validate;
 pub mod when;
 
 pub use context_ref::{parse_builtin_context_ref, resolve_context_ref, ContextRef};
+pub use exec::{
+    preflight, run_job, JobDeps, JobEnv, JobReport, PreflightIssue, RunInputs, RunPlan,
+};
 pub use model::{
     ApprovalShow, ApprovalSpec, BudgetSpec, FanoutSpec, FanoutStepSpec, InputSpec, NotifyMode,
     OnConflictSpec, OnFailSpec, Role, Step, StepKind, Workflow, WorkflowDefaults,
