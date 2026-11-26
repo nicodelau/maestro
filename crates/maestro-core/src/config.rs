@@ -281,6 +281,8 @@ pub struct ProjectConfig {
     pub memory: Option<ProjectMemory>,
     #[serde(default)]
     pub notify: Option<ProjectNotify>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
 }
 
 impl ProjectConfig {

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use maestro_core::{JobId, Profile, ProjectId};
+use maestro_core::{ErrorCode, JobId, MaestroError, Profile, ProjectId, Result};
 
 fn parse_profile(raw: &str) -> std::result::Result<Profile, String> {
     raw.parse::<Profile>().map_err(|err| err.to_string())
@@ -15,6 +15,26 @@ fn parse_job_id(raw: &str) -> std::result::Result<JobId, String> {
     raw.parse::<JobId>().map_err(|err| err.to_string())
 }
 
+/// Resolves the active profile from `--profile` or `MAESTRO_PROFILE`, failing with a clear
+/// Spanish error when neither is set or when `MAESTRO_PROFILE` is invalid.
+pub fn resolve_profile_from(flag: Option<Profile>, env_profile: Option<&str>) -> Result<Profile> {
+    if let Some(p) = flag {
+        return Ok(p);
+    }
+    if let Some(raw) = env_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        return raw.parse::<Profile>().map_err(|_| {
+            MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!("MAESTRO_PROFILE inválido '{raw}': debe ser 'work' o 'personal'"),
+            )
+        });
+    }
+    Err(MaestroError::new(
+        ErrorCode::ConfigInvalid,
+        "falta --profile work|personal (o MAESTRO_PROFILE)",
+    ))
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "maestro",
@@ -22,9 +42,9 @@ fn parse_job_id(raw: &str) -> std::result::Result<JobId, String> {
     about = "Headless agent orchestrator with strict work/personal profile isolation"
 )]
 pub struct Cli {
-    /// Active profile (`work` or `personal`). Mandatory and immutable per session.
-    #[arg(long, value_parser = parse_profile)]
-    pub profile: Profile,
+    /// Active profile (`work` or `personal`). Falls back to `MAESTRO_PROFILE`.
+    #[arg(long, global = true, value_parser = parse_profile)]
+    pub profile: Option<Profile>,
 
     /// Path to the Maestro repository root (overrides `MAESTRO_HOME`).
     #[arg(long, value_name = "PATH")]
@@ -40,6 +60,14 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+impl Cli {
+    /// Resolves the active profile from `--profile` or the `MAESTRO_PROFILE` environment variable.
+    pub fn resolve_profile(&self) -> Result<Profile> {
+        let env_val = std::env::var("MAESTRO_PROFILE").ok();
+        resolve_profile_from(self.profile, env_val.as_deref())
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -68,6 +96,10 @@ pub enum Command {
         /// Target project id (defaults to the project matching the git root of cwd).
         #[arg(long, value_parser = parse_project_id)]
         project: Option<ProjectId>,
+
+        /// Read workflow input `request` from a file without logging it in argv or events.
+        #[arg(long, value_name = "PATH")]
+        request_file: Option<PathBuf>,
 
         /// Workflow inputs as `key=value` pairs (never pass secrets as inputs).
         #[arg(value_name = "KEY=VALUE")]
@@ -125,6 +157,20 @@ pub enum ProjectCommand {
         /// Repository path (must match profile allowlist.repos).
         #[arg(long)]
         repo: String,
+
+        /// Optional display name (defaults to `<id>`).
+        #[arg(long)]
+        name: Option<String>,
+    },
+
+    /// Positional alias for `project new <id> --repo <path>`.
+    Add {
+        /// Project identifier (`^[a-z0-9][a-z0-9-]{0,62}$`).
+        #[arg(value_parser = parse_project_id)]
+        id: ProjectId,
+
+        /// Repository path (must match profile allowlist.repos).
+        path: String,
 
         /// Optional display name (defaults to `<id>`).
         #[arg(long)]

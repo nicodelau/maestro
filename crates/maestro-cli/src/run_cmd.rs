@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use maestro_core::{
-    now_ms, Control, ControlQueue, ErrorCode, Event, EventEnvelope, EventSink, JobId, JobStatus,
-    MaestroError, ProjectConfig, ProjectId, Result,
+    now_ms, sha256_hex, Control, ControlQueue, ErrorCode, Event, EventEnvelope, EventSink, JobId,
+    JobStatus, MaestroError, ProjectConfig, ProjectId, Result,
 };
 use maestro_engine::{preflight, run_job, JobEnv, JobReport, RunInputs};
 use maestro_store::Store;
@@ -65,10 +65,12 @@ impl RunOutcome {
     }
 }
 
-/// Runs `maestro --profile <p> run <workflow> [--project <id>] [k=v ...]` in the foreground (D3).
+/// Runs `maestro --profile <p> run <workflow> [--project <id>] [--request-file <path>] [k=v ...]`
+/// in the foreground (D3).
 pub async fn run_foreground(
     workflow: &str,
     project: Option<&ProjectId>,
+    request_file: Option<&Path>,
     inputs: &[String],
     loaded: &LoadedProfile,
     paths: &ConfigPaths,
@@ -91,8 +93,9 @@ pub async fn run_foreground(
         exit_on_second_signal: true,
     };
 
-    let mut outcome = execute_run_with(
+    let mut outcome = execute_run_with_request_file(
         opts,
+        request_file,
         loaded,
         paths,
         CancellationToken::new(),
@@ -117,9 +120,25 @@ pub async fn execute_run_with<F>(
 where
     F: FnOnce(&JobId, &Path) -> JobBackends,
 {
+    execute_run_with_request_file(opts, None, loaded, paths, cancel, make_backends).await
+}
+
+/// Executes a workflow with an optional `--request-file <path>` that populates input `request`
+/// without ever logging or passing its contents in argv or events (only a short sha256 is logged).
+pub async fn execute_run_with_request_file<F>(
+    opts: RunOptions<'_>,
+    request_file: Option<&Path>,
+    loaded: &LoadedProfile,
+    paths: &ConfigPaths,
+    cancel: CancellationToken,
+    make_backends: F,
+) -> Result<RunOutcome>
+where
+    F: FnOnce(&JobId, &Path) -> JobBackends,
+{
     let mut stderr = String::new();
 
-    let parsed_inputs = match RunInputs::parse_kv(opts.inputs) {
+    let mut parsed_inputs = match RunInputs::parse_kv(opts.inputs) {
         Ok(parsed) => parsed,
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
@@ -132,6 +151,59 @@ where
             });
         }
     };
+
+    let mut request_short_sha: Option<String> = None;
+    if let Some(req_path) = request_file {
+        if parsed_inputs.get("request").is_some() {
+            let _ = writeln!(
+                stderr,
+                "error: duplicate input key 'request' (provided both via --request-file and inputs)"
+            );
+            return Ok(RunOutcome {
+                exit_code: 2,
+                job_id: None,
+                report: None,
+                stdout: String::new(),
+                stderr,
+            });
+        }
+        let raw_request = match fs::read_to_string(req_path) {
+            Ok(content) => content,
+            Err(err) => {
+                let _ = writeln!(
+                    stderr,
+                    "error: no se pudo leer --request-file '{}': {err}",
+                    req_path.display()
+                );
+                return Ok(RunOutcome {
+                    exit_code: 2,
+                    job_id: None,
+                    report: None,
+                    stdout: String::new(),
+                    stderr,
+                });
+            }
+        };
+        let trimmed = raw_request.trim();
+        if trimmed.is_empty() {
+            let _ = writeln!(
+                stderr,
+                "error: --request-file '{}' está vacío",
+                req_path.display()
+            );
+            return Ok(RunOutcome {
+                exit_code: 2,
+                job_id: None,
+                report: None,
+                stdout: String::new(),
+                stderr,
+            });
+        }
+        let digest = sha256_hex(trimmed);
+        let short = digest.get(..12).unwrap_or(&digest).to_owned();
+        request_short_sha = Some(short);
+        parsed_inputs.insert("request", trimmed);
+    }
 
     let effective_loaded = with_effective_guard(loaded, paths, opts.home);
 
@@ -178,6 +250,22 @@ where
         let _ = writeln!(stderr, "warning: router: {warn}");
     }
 
+    let project_res =
+        resolve_project_with_home(opts.project, opts.cwd, opts.home, &effective_loaded, paths);
+    if let Ok((ref project_cfg, _)) = project_res {
+        if validated.workflow().inputs.contains_key("check") && parsed_inputs.get("check").is_none()
+        {
+            if let Some(check_cmd) = project_cfg
+                .check
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parsed_inputs.insert("check", check_cmd);
+            }
+        }
+    }
+
     let (plan, pf_warnings) = match preflight(&validated, parsed_inputs, &effective_loaded.guard) {
         Ok(pair) => pair,
         Err(issues) => {
@@ -206,13 +294,7 @@ where
         );
     }
 
-    let (project_cfg, repo_root) = match resolve_project_with_home(
-        opts.project,
-        opts.cwd,
-        opts.home,
-        &effective_loaded,
-        paths,
-    ) {
+    let (project_cfg, repo_root) = match project_res {
         Ok(pair) => pair,
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
@@ -243,6 +325,17 @@ where
     let job_id = JobId::generate(now_ms());
     let workflow_name = plan.workflow().name.clone();
     store.create_job_with_runner(&project_cfg.id, &job_id, &workflow_name, std::process::id())?;
+    if let Some(short_sha) = request_short_sha {
+        let _ = store.append(EventEnvelope {
+            seq: None,
+            ts_ms: now_ms(),
+            profile: effective_loaded.profile.name,
+            project: project_cfg.id.clone(),
+            job: Some(job_id.clone()),
+            step: None,
+            event: Event::log_line(None, format!("request sha256:{short_sha}")),
+        });
+    }
     let _ = std::io::Write::write_all(
         &mut std::io::stderr(),
         format!("job {job_id} started\n").as_bytes(),

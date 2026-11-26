@@ -27,17 +27,28 @@ cargo install --path crates/maestro-cli --locked
 ln -sf ~/.cargo/bin/maestro ~/.local/bin/maestro
 ```
 
-### Comandos reales (perfil obligatorio)
+### Comandos reales (perfil obligatorio: `--profile` o `MAESTRO_PROFILE`)
+
+Podés pasar `--profile work|personal` en cada comando o definir `MAESTRO_PROFILE=personal` (o `work`) en tu entorno. Si faltan ambos, `maestro` falla con `falta --profile work|personal (o MAESTRO_PROFILE)`.
 
 ```bash
+# Definir perfil por entorno (opcional; --profile siempre tiene prioridad)
+export MAESTRO_PROFILE=personal
+
 # Validar un workflow YAML antes de correrlo
-maestro --profile personal validate workflows/personal/hello-e2e.yaml
+maestro --profile personal validate workflows/personal/ask.yaml
 
 # Probar ntfy (crea ~/.config/maestro/personal/notify.toml en 0600 y muestra la URL de suscripción)
 maestro --profile personal notify test
 
-# Registrar un proyecto y correr hello-e2e en primer plano (perfil personal)
-maestro --profile personal project new scratch --repo ~/Projects/maestro-scratch
+# Registrar un proyecto (alias posicional `project add <id> <ruta>`, valida que exista y sea raíz git)
+maestro --profile personal project add scratch ~/Projects/maestro-scratch
+# (o la forma explícita: maestro --profile personal project new scratch --repo ~/Projects/maestro-scratch)
+
+# Pedirle algo a un proyecto con el workflow `ask` (el texto viaja por archivo, nunca por argv/events)
+maestro --profile personal run ask --project scratch --request-file /tmp/pedido.md
+
+# Correr hello-e2e en primer plano
 maestro --profile personal run hello-e2e --project scratch
 
 # Ver jobs recientes y aprobaciones pendientes, aprobar, rechazar o cancelar
@@ -51,6 +62,9 @@ maestro --profile personal --project scratch
 ```
 
 Atajos clave en la TUI:
+- `Ctrl-a c`: abre el diálogo **NUEVO PROYECTO** (`id` y ruta del repo git; `Tab` cambia de campo, `Enter` crea, `Esc` cancela).
+- `i` (o `Enter` si no hay aprobación seleccionada): enfoca la línea **PEDIDO** del proyecto activo; `Enter` lanza `ask` en segundo plano y `Esc` cancela.
+- `?`: abre/cierra la ayuda con todos los atajos de teclado.
 - `q` pide confirmación para salir (`¿Salir de maestro? [s/N]`).
 - `Ctrl-a q` sale directo y guarda `session.json`.
 - `↑`/`↓` mueven entre aprobaciones; `a` aprueba, `r` rechaza y `c` cancela el job (todos con confirmación `y`/`n`).

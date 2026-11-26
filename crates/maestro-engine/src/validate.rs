@@ -210,8 +210,8 @@ fn validate_semantics(
             }
         }
 
-        let parsed_when = validate_step_when(step, idx, &prior_step_ids, issues);
-        validate_step_run(step, idx, ctx, issues);
+        let parsed_when = validate_step_when(step, idx, workflow, &prior_step_ids, issues);
+        validate_step_run(step, idx, workflow, ctx, issues);
         validate_step_idempotency(step, idx, issues);
         validate_step_mcp(step, idx, ctx, issues);
         validate_step_fanout(step, idx, workflow, &prior_outputs, ctx, issues);
@@ -249,9 +249,25 @@ fn validate_semantics(
     planned_steps
 }
 
+pub(crate) fn extract_whole_input_ref(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix("${")?.strip_suffix('}')?;
+    if inner.is_empty()
+        || inner.contains('{')
+        || inner.contains('}')
+        || !inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(inner)
+}
+
 fn validate_step_when(
     step: &Step,
     idx: usize,
+    workflow: &Workflow,
     prior_step_ids: &HashSet<String>,
     issues: &mut Vec<ValidationIssue>,
 ) -> Option<WhenExpr> {
@@ -259,7 +275,19 @@ fn validate_step_when(
     match parse_when(when_raw) {
         Ok(expr) => {
             let WhenExpr::Cmp { path, .. } = &expr;
-            if let Some(target_step) = path.first() {
+            if path.len() == 2 && path[0] == "inputs" {
+                let input_name = &path[1];
+                if !workflow.inputs.contains_key(input_name) {
+                    issues.push(ValidationIssue {
+                        rule: Rule::UnknownStepRef,
+                        pointer: format!("/steps/{idx}/when"),
+                        message: format!(
+                            "when references unknown input '{input_name}' on step '{}'",
+                            step.id
+                        ),
+                    });
+                }
+            } else if let Some(target_step) = path.first() {
                 if !prior_step_ids.contains(target_step) {
                     issues.push(ValidationIssue {
                         rule: Rule::UnknownStepRef,
@@ -287,12 +315,18 @@ fn validate_step_when(
 fn validate_step_run(
     step: &Step,
     idx: usize,
+    workflow: &Workflow,
     ctx: &ValidationContext<'_>,
     issues: &mut Vec<ValidationIssue>,
 ) {
     let Some(cmd) = &step.run else {
         return;
     };
+    if let Some(input_name) = extract_whole_input_ref(cmd) {
+        if workflow.inputs.contains_key(input_name) {
+            return;
+        }
+    }
     let Some(first_token) = cmd.split_whitespace().next() else {
         issues.push(ValidationIssue {
             rule: Rule::BinaryNotAllowed,

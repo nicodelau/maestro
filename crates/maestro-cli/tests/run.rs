@@ -214,15 +214,17 @@ async fn run_parses_kv_inputs_rejects_duplicates() {
         "env=dev",
     ])
     .unwrap();
-    assert_eq!(parsed.profile, Profile::Personal);
+    assert_eq!(parsed.profile, Some(Profile::Personal));
     match parsed.command {
         Some(CliCommand::Run {
             workflow,
             project,
+            request_file,
             inputs,
         }) => {
             assert_eq!(workflow, "hello-e2e");
             assert_eq!(project.as_ref().map(ProjectId::as_str), Some("scratch"));
+            assert!(request_file.is_none());
             assert_eq!(inputs, vec!["task=create hello.txt with a=b", "env=dev"]);
         }
         other => panic!("expected Run subcommand, got {other:?}"),

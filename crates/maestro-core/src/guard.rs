@@ -51,6 +51,10 @@ impl ProfileGuard {
         &self.allowlist
     }
 
+    pub fn home_dir(&self) -> Option<&Path> {
+        self.home_dir.as_deref()
+    }
+
     pub fn check_project(&self, p: &ProjectConfig) -> Result<()> {
         if p.profile != self.profile {
             return Err(MaestroError::new(

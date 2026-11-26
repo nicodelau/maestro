@@ -48,6 +48,7 @@ fn make_project(profile: Profile, repo: &str, mcp: &[&str]) -> ProjectConfig {
         layout: "default".to_owned(),
         memory: None,
         notify: None,
+        check: None,
     }
 }
 

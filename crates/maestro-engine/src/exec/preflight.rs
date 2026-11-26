@@ -6,6 +6,7 @@ use crate::exec::inputs::{resolve_inputs, validate_var_refs, RunInputs};
 use crate::exec::shell::{parse_run_command, ParsedCommandSegment};
 use crate::model::Workflow;
 use crate::plan::{Plan, ValidatedWorkflow};
+use crate::validate::extract_whole_input_ref;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreflightIssue {
@@ -92,27 +93,58 @@ pub fn preflight(
         }
 
         if let Some(raw_run) = &step.run {
-            match parse_run_command(raw_run, guard) {
-                Ok(segments) => {
-                    for seg in &segments {
-                        for arg in &seg.args {
-                            if let Err(msg) = validate_var_refs(arg, &allowed_vars) {
+            let effective_run: Option<&str> =
+                if let Some(input_name) = extract_whole_input_ref(raw_run) {
+                    if workflow.inputs.contains_key(input_name) {
+                        let val = resolved_inputs
+                            .get(input_name)
+                            .map(String::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if val.is_empty() {
+                            if step.when.is_none() {
                                 errors.push(PreflightIssue {
                                     code: ErrorCode::WorkflowInvalid,
                                     pointer: format!("/steps/{idx}/run"),
-                                    message: msg,
+                                    message: format!(
+                                        "run command resolved from input '{input_name}' is empty"
+                                    ),
                                 });
                             }
+                            None
+                        } else {
+                            Some(val)
                         }
+                    } else {
+                        Some(raw_run.as_str())
                     }
-                    parsed_runs.insert(step.id.clone(), segments);
-                }
-                Err((code, message)) => {
-                    errors.push(PreflightIssue {
-                        code,
-                        pointer: format!("/steps/{idx}/run"),
-                        message,
-                    });
+                } else {
+                    Some(raw_run.as_str())
+                };
+
+            if let Some(cmd_to_parse) = effective_run {
+                match parse_run_command(cmd_to_parse, guard) {
+                    Ok(segments) => {
+                        for seg in &segments {
+                            for arg in &seg.args {
+                                if let Err(msg) = validate_var_refs(arg, &allowed_vars) {
+                                    errors.push(PreflightIssue {
+                                        code: ErrorCode::WorkflowInvalid,
+                                        pointer: format!("/steps/{idx}/run"),
+                                        message: msg,
+                                    });
+                                }
+                            }
+                        }
+                        parsed_runs.insert(step.id.clone(), segments);
+                    }
+                    Err((code, message)) => {
+                        errors.push(PreflightIssue {
+                            code,
+                            pointer: format!("/steps/{idx}/run"),
+                            message,
+                        });
+                    }
                 }
             }
         }

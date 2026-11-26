@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use maestro_core::{
-    now_ms, Control, ControlQueue, Event, EventEnvelope, EventSink, JobId, JobStatus, Notifier,
-    NotifyEvent, NotifyKind, Profile, ProjectId, Result, StepId,
+    now_ms, AgentKind, Control, ControlQueue, Event, EventEnvelope, EventSink, JobId, JobStatus,
+    Notifier, NotifyEvent, NotifyKind, Profile, ProjectId, Result, StepId,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -18,6 +18,52 @@ pub enum ApprovalOutcome {
 
 pub fn truncate_summary(raw: &str) -> String {
     raw.chars().take(SUMMARY_MAX_CHARS).collect()
+}
+
+pub fn is_agy_command_denial(denial: &str) -> bool {
+    let trimmed = denial.trim();
+    trimmed == "command" || trimmed.starts_with("command (") || trimmed.starts_with("command(")
+}
+
+/// Builds the human-readable approval summary (<= 200 chars) for a permission denial.
+///
+/// - Claude: lists exact derived rules (`Bash(cargo test --workspace)`, `Write(src/x.rs)`), falling
+///   back to denied tool names when no exact rule was derived.
+/// - agy: lists exact denied `run_command` command lines as `comando: <cmd>` (plus any non-command
+///   denials if present), falling back to raw denial labels otherwise.
+pub fn format_permission_approval_summary(
+    agent: AgentKind,
+    denials: &[String],
+    denied_tool_rules: &[String],
+) -> String {
+    let raw = match agent {
+        AgentKind::Claude => {
+            if !denied_tool_rules.is_empty() {
+                format!("permiso: {}", denied_tool_rules.join(", "))
+            } else {
+                format!("permiso: {}", denials.join(", "))
+            }
+        }
+        AgentKind::Agy => {
+            if !denied_tool_rules.is_empty() {
+                let cmd_part = format!("comando: {}", denied_tool_rules.join("; "));
+                let other: Vec<&str> = denials
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|d| !is_agy_command_denial(d))
+                    .collect();
+                if other.is_empty() {
+                    cmd_part
+                } else {
+                    format!("{cmd_part}; permiso: {}", other.join(", "))
+                }
+            } else {
+                format!("permiso: {}", denials.join(", "))
+            }
+        }
+        AgentKind::Grok => format!("permiso: {}", denials.join(", ")),
+    };
+    truncate_summary(&raw)
 }
 
 pub struct WaitApprovalParams<'a> {

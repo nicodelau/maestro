@@ -43,6 +43,10 @@ impl RunInputs {
         self.0.get(key).map(String::as_str)
     }
 
+    pub fn insert(&mut self, key: impl Into<String>, val: impl Into<String>) -> Option<String> {
+        self.0.insert(key.into(), val.into())
+    }
+
     pub fn as_map(&self) -> &BTreeMap<String, String> {
         &self.0
     }
