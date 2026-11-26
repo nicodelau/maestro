@@ -114,16 +114,16 @@ impl StreamParser for AgyStreamParser {
             "result" => {
                 self.saw_result = true;
                 if let Some(res) = value.get("result") {
-                    self.capture_conversation_id(res.get("conversation_id").and_then(Value::as_str));
+                    self.capture_conversation_id(
+                        res.get("conversation_id").and_then(Value::as_str),
+                    );
 
                     self.result_status = res
                         .get("status")
                         .and_then(Value::as_str)
                         .map(str::to_string);
-                    self.result_error = res
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
+                    self.result_error =
+                        res.get("error").and_then(Value::as_str).map(str::to_string);
                     self.result_text = res
                         .get("response")
                         .and_then(Value::as_str)

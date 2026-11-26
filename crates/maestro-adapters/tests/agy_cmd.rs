@@ -63,14 +63,28 @@ fn agy_cmd_has_print_stream_json_model_and_print_timeout() {
     let sessions = MemorySessions::default();
     let inv = base_invocation("Reply with exactly: OK");
 
-    let spec = adapter.build_command(&inv, &sessions).expect("build agy cmd");
+    let spec = adapter
+        .build_command(&inv, &sessions)
+        .expect("build agy cmd");
     assert_eq!(spec.program, "agy");
     assert_eq!(spec.stdin, None);
     assert_eq!(spec.prompt_arg_index, Some(1));
-    assert!(spec.args.windows(2).any(|w| w == ["-p", "Reply with exactly: OK"]));
-    assert!(spec.args.windows(2).any(|w| w == ["--output-format", "stream-json"]));
-    assert!(spec.args.windows(2).any(|w| w == ["--model", "gemini-4-hydrogen-medium"]));
-    assert!(spec.args.windows(2).any(|w| w == ["--print-timeout", "300"]));
+    assert!(spec
+        .args
+        .windows(2)
+        .any(|w| w == ["-p", "Reply with exactly: OK"]));
+    assert!(spec
+        .args
+        .windows(2)
+        .any(|w| w == ["--output-format", "stream-json"]));
+    assert!(spec
+        .args
+        .windows(2)
+        .any(|w| w == ["--model", "gemini-4-hydrogen-medium"]));
+    assert!(spec
+        .args
+        .windows(2)
+        .any(|w| w == ["--print-timeout", "300"]));
 }
 
 #[test]
@@ -78,7 +92,9 @@ fn agy_cmd_never_emits_continue_c_skip_permissions_effort_or_mode() {
     let adapter = AgyAdapter;
     let sessions = MemorySessions::default();
     let inv = base_invocation("Reply with exactly: OK");
-    let spec = adapter.build_command(&inv, &sessions).expect("build agy cmd");
+    let spec = adapter
+        .build_command(&inv, &sessions)
+        .expect("build agy cmd");
 
     let forbidden = [
         "-c",

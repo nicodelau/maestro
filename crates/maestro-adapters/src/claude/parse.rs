@@ -122,10 +122,7 @@ impl StreamParser for ClaudeStreamParser {
                         self.api_error_status = Some(code);
                     }
                 }
-                if let Some(blocks) = value
-                    .pointer("/message/content")
-                    .and_then(Value::as_array)
-                {
+                if let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) {
                     for block in blocks {
                         if block.get("type").and_then(Value::as_str) == Some("text") {
                             if let Some(text) = block.get("text").and_then(Value::as_str) {
@@ -228,10 +225,7 @@ impl StreamParser for ClaudeStreamParser {
         } else if self.api_error_status == Some(404) {
             Outcome::Failure(ErrorCode::AdapterUnsupported)
         } else if self.api_error_status == Some(429)
-            || self
-                .quota
-                .as_ref()
-                .is_some_and(|q| q.status != "allowed")
+            || self.quota.as_ref().is_some_and(|q| q.status != "allowed")
         {
             Outcome::Failure(ErrorCode::QuotaExhausted)
         } else if matches!(self.api_error_status, Some(401 | 403)) {
@@ -252,7 +246,8 @@ impl StreamParser for ClaudeStreamParser {
             None
         } else if self.invalid_json {
             Some("invalid JSON line in claude stream".to_string())
-        } else if !self.saw_result && matches!(outcome, Outcome::Failure(ErrorCode::OutputInvalid)) {
+        } else if !self.saw_result && matches!(outcome, Outcome::Failure(ErrorCode::OutputInvalid))
+        {
             Some("missing result event in claude stream".to_string())
         } else {
             self.result_text.clone().or_else(|| {

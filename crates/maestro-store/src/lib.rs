@@ -142,6 +142,15 @@ impl SessionRegistry for Store {
         model: &str,
     ) -> Result<()> {
         let conn = self.lock_conn()?;
-        sessions::record_session(&conn, agent, external_id, project, job, step, model, now_ms())
+        sessions::record_session(
+            &conn,
+            agent,
+            external_id,
+            project,
+            job,
+            step,
+            model,
+            now_ms(),
+        )
     }
 }

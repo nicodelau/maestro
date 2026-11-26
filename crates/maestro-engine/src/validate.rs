@@ -476,7 +476,11 @@ fn is_yes_no_question(s: &str) -> bool {
 }
 
 fn is_origin_allowed(origin: &Path, ctx: &ValidationContext<'_>) -> bool {
-    if ctx.guard.check_workflow(ctx.guard.profile(), origin).is_ok() {
+    if ctx
+        .guard
+        .check_workflow(ctx.guard.profile(), origin)
+        .is_ok()
+    {
         return true;
     }
     if ctx.allowed_dirs.is_empty() {
@@ -501,7 +505,8 @@ fn is_path_within(path: &Path, dir: &Path, base_dir: Option<&Path>) -> bool {
         return false;
     }
 
-    if let (Ok(canon_path), Ok(canon_dir)) = (fs::canonicalize(&norm_path), fs::canonicalize(&norm_dir))
+    if let (Ok(canon_path), Ok(canon_dir)) =
+        (fs::canonicalize(&norm_path), fs::canonicalize(&norm_dir))
     {
         return canon_path.starts_with(&canon_dir) && canon_path != canon_dir;
     }

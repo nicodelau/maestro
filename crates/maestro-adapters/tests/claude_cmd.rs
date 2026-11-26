@@ -3,9 +3,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use maestro_adapters::{
-    assert_no_forbidden, Adapter, ClaudeAdapter, CommandSpec, Invocation,
-};
+use maestro_adapters::{assert_no_forbidden, Adapter, ClaudeAdapter, CommandSpec, Invocation};
 use maestro_core::{AgentKind, ErrorCode, JobId, ProjectId, Result, SessionRegistry, StepId};
 
 #[derive(Default)]
@@ -66,14 +64,19 @@ fn claude_cmd_always_has_strict_mcp_config_and_mcp_config() {
     let mcp = Path::new("/tmp/state/mcp/job-step.json");
     let inv = base_invocation(Some(mcp));
 
-    let spec = adapter.build_command(&inv, &sessions).expect("build command");
+    let spec = adapter
+        .build_command(&inv, &sessions)
+        .expect("build command");
     assert!(spec.args.contains(&"--strict-mcp-config".to_string()));
     let pos = spec
         .args
         .iter()
         .position(|a| a == "--mcp-config")
         .expect("--mcp-config flag present");
-    assert_eq!(spec.args.get(pos + 1).map(String::as_str), Some(mcp.to_str().unwrap()));
+    assert_eq!(
+        spec.args.get(pos + 1).map(String::as_str),
+        Some(mcp.to_str().unwrap())
+    );
 }
 
 #[test]
@@ -95,10 +98,15 @@ fn claude_cmd_is_print_stream_json_verbose_with_prompt_on_stdin() {
     let mcp = Path::new("/tmp/state/mcp/job-step.json");
     let inv = base_invocation(Some(mcp));
 
-    let spec = adapter.build_command(&inv, &sessions).expect("build command");
+    let spec = adapter
+        .build_command(&inv, &sessions)
+        .expect("build command");
     assert_eq!(spec.program, "claude");
     assert!(spec.args.contains(&"-p".to_string()));
-    assert!(spec.args.windows(2).any(|w| w == ["--output-format", "stream-json"]));
+    assert!(spec
+        .args
+        .windows(2)
+        .any(|w| w == ["--output-format", "stream-json"]));
     assert!(spec.args.contains(&"--verbose".to_string()));
     assert_eq!(spec.stdin.as_deref(), Some("Reply with exactly: OK"));
     assert_eq!(spec.prompt_arg_index, None);
@@ -122,7 +130,10 @@ fn claude_cmd_resume_only_with_recorded_session() {
     let spec = adapter
         .build_command(&inv, &sessions)
         .expect("recorded session should succeed");
-    assert!(spec.args.windows(2).any(|w| w == ["--resume", "sess-known"]));
+    assert!(spec
+        .args
+        .windows(2)
+        .any(|w| w == ["--resume", "sess-known"]));
 }
 
 #[test]
@@ -145,7 +156,9 @@ fn forbidden_tokens_never_appear_in_any_built_command() {
     let sessions = MemorySessions::default();
     let mcp = Path::new("/tmp/state/mcp/job-step.json");
     let inv = base_invocation(Some(mcp));
-    let spec = adapter.build_command(&inv, &sessions).expect("build command");
+    let spec = adapter
+        .build_command(&inv, &sessions)
+        .expect("build command");
 
     let forbidden = [
         "-c",

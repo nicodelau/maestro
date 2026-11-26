@@ -41,16 +41,17 @@ pub(crate) fn init_or_verify(conn: &mut Connection, profile: Profile) -> Result<
         .map_err(store_err)?;
     } else {
         let stored_profile: Option<String> = tx
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'profile'",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT value FROM meta WHERE key = 'profile'", [], |row| {
+                row.get(0)
+            })
             .optional()
             .map_err(store_err)?;
 
         let stored_profile = stored_profile.ok_or_else(|| {
-            MaestroError::new(ErrorCode::StoreError, "missing 'profile' entry in meta table")
+            MaestroError::new(
+                ErrorCode::StoreError,
+                "missing 'profile' entry in meta table",
+            )
         })?;
 
         if stored_profile != profile.as_str() {

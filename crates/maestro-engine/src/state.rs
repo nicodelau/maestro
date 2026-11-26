@@ -21,7 +21,10 @@ pub fn is_valid_transition(from: StepStatus, to: StepStatus) -> bool {
                 StepStatus::Verifying,
                 StepStatus::Done | StepStatus::Blocked | StepStatus::Running
             )
-            | (StepStatus::Blocked, StepStatus::Queued | StepStatus::Cancelled)
+            | (
+                StepStatus::Blocked,
+                StepStatus::Queued | StepStatus::Cancelled
+            )
     )
 }
 

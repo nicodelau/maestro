@@ -163,7 +163,10 @@ fn agy_model_mismatch_or_truncated_fail_closed() {
         "gemini-4-neon-xhigh",
         ExitStatusInfo::exited(1),
     );
-    assert_eq!(truncated.outcome, Outcome::Failure(ErrorCode::OutputInvalid));
+    assert_eq!(
+        truncated.outcome,
+        Outcome::Failure(ErrorCode::OutputInvalid)
+    );
 }
 
 #[test]

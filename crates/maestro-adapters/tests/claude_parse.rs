@@ -8,7 +8,11 @@ fn fixtures_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
 }
 
-fn parse_fixture(rel_stdout: &str, rel_stderr: Option<&str>, exit: ExitStatusInfo) -> ExecutionResult {
+fn parse_fixture(
+    rel_stdout: &str,
+    rel_stderr: Option<&str>,
+    exit: ExitStatusInfo,
+) -> ExecutionResult {
     let root = fixtures_root();
     let stdout = fs::read_to_string(root.join(rel_stdout)).expect("read stdout fixture");
     let stderr = rel_stderr
@@ -43,7 +47,11 @@ fn claude_ok_is_success_with_model_session_usage() {
 
 #[test]
 fn claude_ok_strict_mcp_is_success() {
-    let res = parse_fixture("claude/ok-strict-mcp.jsonl", None, ExitStatusInfo::exited(0));
+    let res = parse_fixture(
+        "claude/ok-strict-mcp.jsonl",
+        None,
+        ExitStatusInfo::exited(0),
+    );
     assert_eq!(res.outcome, Outcome::Success);
     assert_eq!(res.model_reported.as_deref(), Some("claude-opus-5-5"));
     assert_eq!(res.response_text.as_deref(), Some("OK"));

@@ -22,7 +22,12 @@ fn step(name: &str) -> StepId {
     StepId::new(name).unwrap()
 }
 
-fn env(profile: Profile, project: &ProjectId, job_id: Option<&JobId>, event: Event) -> EventEnvelope {
+fn env(
+    profile: Profile,
+    project: &ProjectId,
+    job_id: Option<&JobId>,
+    event: Event,
+) -> EventEnvelope {
     EventEnvelope {
         seq: None,
         ts_ms: now_ms(),
@@ -44,10 +49,16 @@ fn open_creates_schema_v1_and_meta_profile() {
 
     let conn = Connection::open(&db_path).unwrap();
     let version: String = conn
-        .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     let profile: String = conn
-        .query_row("SELECT value FROM meta WHERE key = 'profile'", [], |r| r.get(0))
+        .query_row("SELECT value FROM meta WHERE key = 'profile'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
 
     assert_eq!(version, "1");
@@ -125,10 +136,7 @@ fn update_on_events_is_rejected() {
     drop(store);
 
     let conn = Connection::open(&db_path).unwrap();
-    let res = conn.execute(
-        "UPDATE events SET kind = 'tampered' WHERE seq = ?1",
-        [seq],
-    );
+    let res = conn.execute("UPDATE events SET kind = 'tampered' WHERE seq = ?1", [seq]);
     assert!(res.is_err());
     let msg = res.unwrap_err().to_string();
     assert!(msg.contains("append-only"), "unexpected error: {msg}");
@@ -294,14 +302,7 @@ fn recorded_session_true_only_for_recorded_and_same_agent() {
     assert!(!store.is_recorded(AgentKind::Agy, "ext-123").unwrap());
 
     store
-        .record(
-            AgentKind::Claude,
-            "ext-123",
-            &p,
-            &j,
-            &st,
-            "claude-opus-4-6",
-        )
+        .record(AgentKind::Claude, "ext-123", &p, &j, &st, "claude-opus-4-6")
         .unwrap();
 
     assert!(store.is_recorded(AgentKind::Claude, "ext-123").unwrap());
@@ -338,7 +339,9 @@ fn appends_from_threads_are_serialized_without_gaps() {
         h.join().unwrap();
     }
 
-    let events = store.events_for_project(&p, 0, threads * per_thread + 10).unwrap();
+    let events = store
+        .events_for_project(&p, 0, threads * per_thread + 10)
+        .unwrap();
     assert_eq!(events.len(), threads * per_thread);
     for (idx, item) in events.iter().enumerate() {
         let expected_seq = i64::try_from(idx + 1).unwrap();
