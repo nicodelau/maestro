@@ -1,0 +1,17 @@
+# Rust
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+# Maestro: estado y config local por perfil (nunca en el repo)
+.maestro/
+*.sqlite
+*.sqlite3
+*.db
+.env
+.env.*
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
