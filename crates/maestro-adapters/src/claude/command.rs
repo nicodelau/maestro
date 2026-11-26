@@ -3,7 +3,30 @@ use maestro_core::{AgentKind, ErrorCode, MaestroError, Result, SessionRegistry};
 use crate::contract::{CommandSpec, Invocation};
 use crate::forbidden::assert_no_forbidden;
 
-const ALLOWED_PERMISSION_MODES: &[&str] = &["default", "acceptEdits", "plan"];
+const ALLOWED_PERMISSION_MODES: &[&str] = &["default", "plan"];
+
+fn validate_allowed_tool(tool: &str) -> Result<()> {
+    let trimmed = tool.trim();
+    let is_forbidden = trimmed.is_empty()
+        || trimmed == "*"
+        || trimmed.eq_ignore_ascii_case("bash")
+        || trimmed.to_ascii_lowercase().contains("bypass")
+        || trimmed
+            .strip_prefix("Bash(")
+            .and_then(|s| s.strip_suffix(')'))
+            .is_some_and(|inner| {
+                let inner = inner.trim();
+                inner.is_empty() || inner == "*" || inner == ":*"
+            });
+
+    if is_forbidden {
+        return Err(MaestroError::new(
+            ErrorCode::PolicyDenied,
+            format!("forbidden claude allowed tool '{tool}'"),
+        ));
+    }
+    Ok(())
+}
 
 pub fn build_claude_command(
     inv: &Invocation<'_>,
@@ -26,6 +49,12 @@ pub fn build_claude_command(
     ];
 
     if let Some(max_turns) = inv.max_turns {
+        if max_turns == 0 {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                "claude max_turns must be at least 1",
+            ));
+        }
         args.push("--max-turns".to_string());
         args.push(max_turns.to_string());
     }
@@ -47,20 +76,22 @@ pub fn build_claude_command(
     }
 
     if !inv.allowed_tools.is_empty() {
+        for tool in inv.allowed_tools {
+            validate_allowed_tool(tool)?;
+        }
         args.push("--allowedTools".to_string());
         args.push(inv.allowed_tools.join(","));
     }
 
-    if let Some(mode) = inv.permission_mode {
-        if !ALLOWED_PERMISSION_MODES.contains(&mode) {
-            return Err(MaestroError::new(
-                ErrorCode::PolicyDenied,
-                format!("unsupported or forbidden claude permission mode '{mode}'"),
-            ));
-        }
-        args.push("--permission-mode".to_string());
-        args.push(mode.to_string());
+    let mode = inv.permission_mode.unwrap_or("default");
+    if !ALLOWED_PERMISSION_MODES.contains(&mode) {
+        return Err(MaestroError::new(
+            ErrorCode::PolicyDenied,
+            format!("unsupported or forbidden claude permission mode '{mode}'"),
+        ));
     }
+    args.push("--permission-mode".to_string());
+    args.push(mode.to_string());
 
     let spec = CommandSpec {
         program: "claude".to_string(),

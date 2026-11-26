@@ -4,7 +4,7 @@ use maestro_core::{
 };
 use serde_json::Value;
 
-use crate::contract::{AgentEvent, StreamParser};
+use crate::contract::{truncate_activity, AgentEvent, StreamParser};
 
 #[derive(Debug)]
 pub struct ClaudeStreamParser {
@@ -122,13 +122,30 @@ impl StreamParser for ClaudeStreamParser {
                         self.api_error_status = Some(code);
                     }
                 }
-                if let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) {
+                if let Some(blocks) = value
+                    .pointer("/message/content")
+                    .or_else(|| value.get("content"))
+                    .and_then(Value::as_array)
+                {
                     for block in blocks {
-                        if block.get("type").and_then(Value::as_str) == Some("text") {
-                            if let Some(text) = block.get("text").and_then(Value::as_str) {
-                                self.accumulated_text.push_str(text);
-                                events.push(AgentEvent::TextDelta(text.to_string()));
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                    self.accumulated_text.push_str(text);
+                                    events.push(AgentEvent::TextDelta(text.to_string()));
+                                }
                             }
+                            Some("tool_use") => {
+                                if let Some(name) = block.get("name").and_then(Value::as_str) {
+                                    let trimmed = name.trim();
+                                    if !trimmed.is_empty() {
+                                        let msg = format!("tool {trimmed}");
+                                        let activity = truncate_activity(&msg);
+                                        events.push(AgentEvent::Activity(activity));
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -184,13 +201,17 @@ impl StreamParser for ClaudeStreamParser {
                     events.push(AgentEvent::Usage(usage));
                 }
 
+                if let Some(turns) = value.get("num_turns").and_then(Value::as_u64) {
+                    if let Ok(n) = u32::try_from(turns) {
+                        events.push(AgentEvent::Turns(n));
+                    }
+                }
+
                 if let Some(denials) = value.get("permission_denials").and_then(Value::as_array) {
                     for item in denials {
-                        let text = item
-                            .as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| item.to_string());
-                        self.permission_denials.push(text);
+                        if let Some(tool_name) = extract_denied_tool_name(item) {
+                            self.permission_denials.push(tool_name);
+                        }
                     }
                 }
 
@@ -220,6 +241,8 @@ impl StreamParser for ClaudeStreamParser {
             Outcome::Failure(ErrorCode::PaidApiRequired)
         } else if !self.saw_result || self.invalid_json {
             Outcome::Failure(ErrorCode::OutputInvalid)
+        } else if !self.permission_denials.is_empty() {
+            Outcome::Failure(ErrorCode::PolicyDenied)
         } else if exit.code == Some(0) && !self.result_is_error {
             Outcome::Success
         } else if self.api_error_status == Some(404) {
@@ -230,8 +253,6 @@ impl StreamParser for ClaudeStreamParser {
             Outcome::Failure(ErrorCode::QuotaExhausted)
         } else if matches!(self.api_error_status, Some(401 | 403)) {
             Outcome::Failure(ErrorCode::AuthRequired)
-        } else if !self.permission_denials.is_empty() {
-            Outcome::Failure(ErrorCode::PolicyDenied)
         } else {
             Outcome::Failure(ErrorCode::Unknown)
         };
@@ -249,6 +270,11 @@ impl StreamParser for ClaudeStreamParser {
         } else if !self.saw_result && matches!(outcome, Outcome::Failure(ErrorCode::OutputInvalid))
         {
             Some("missing result event in claude stream".to_string())
+        } else if outcome == Outcome::Failure(ErrorCode::PolicyDenied)
+            && !self.permission_denials.is_empty()
+        {
+            let denied = self.permission_denials.join(", ");
+            Some(format!("claude permission denied: {denied}"))
         } else {
             self.result_text.clone().or_else(|| {
                 self.api_error_status
@@ -314,4 +340,23 @@ fn parse_claude_usage(usage_obj: &Value) -> TokenUsage {
         thinking,
         total,
     }
+}
+
+fn extract_denied_tool_name(item: &Value) -> Option<String> {
+    if let Some(name) = item.get("tool_name").and_then(Value::as_str) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(text) = item.as_str() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if item.is_object() {
+        return Some("unknown".to_string());
+    }
+    None
 }
