@@ -742,3 +742,79 @@ fn jobs_and_pending_approvals_filter_by_project() {
     assert_eq!(p2_apprs.len(), 1);
     assert_eq!(p2_apprs[0].job, j2);
 }
+
+#[test]
+fn token_usage_and_agent_init_for_unknown_job_append_without_projection() {
+    let store = Store::open_in_memory(Profile::Personal).unwrap();
+    let p = proj("maestro");
+    let j = job("j-unknown-telemetry");
+    let s = step("run");
+
+    let seq_init = store
+        .append(env(
+            Profile::Personal,
+            &p,
+            Some(&j),
+            Some(&s),
+            Event::AgentInit {
+                agent: AgentKind::Claude,
+                model: "claude-haiku-4-5".to_owned(),
+                external_session_id: "sess-unknown".to_owned(),
+                permission_mode: Some("default".to_owned()),
+            },
+        ))
+        .unwrap();
+
+    let seq_usage = store
+        .append(env(
+            Profile::Personal,
+            &p,
+            Some(&j),
+            Some(&s),
+            Event::TokenUsage {
+                agent: AgentKind::Claude,
+                usage: TokenUsage {
+                    input: 40,
+                    output: 20,
+                    total: 60,
+                    ..TokenUsage::default()
+                },
+            },
+        ))
+        .unwrap();
+
+    assert!(seq_usage > seq_init);
+
+    let events = store.events_for_project(&p, 0, 10).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].seq, Some(seq_init));
+    assert_eq!(events[0].job.as_ref(), Some(&j));
+    assert_eq!(events[0].step.as_ref(), Some(&s));
+    assert_eq!(
+        events[0].event,
+        Event::AgentInit {
+            agent: AgentKind::Claude,
+            model: "claude-haiku-4-5".to_owned(),
+            external_session_id: "sess-unknown".to_owned(),
+            permission_mode: Some("default".to_owned()),
+        }
+    );
+    assert_eq!(events[1].seq, Some(seq_usage));
+    assert_eq!(events[1].job.as_ref(), Some(&j));
+    assert_eq!(events[1].step.as_ref(), Some(&s));
+    assert_eq!(
+        events[1].event,
+        Event::TokenUsage {
+            agent: AgentKind::Claude,
+            usage: TokenUsage {
+                input: 40,
+                output: 20,
+                total: 60,
+                ..TokenUsage::default()
+            },
+        }
+    );
+
+    assert!(store.step_rows(&j).unwrap().is_empty());
+    assert!(store.job(&j).unwrap().is_none());
+}
