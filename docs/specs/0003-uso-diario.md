@@ -1,6 +1,6 @@
 # Spec 0003 — Uso diario desde la TUI (addendum chico a 0002)
 
-- **Estado:** implementada directo (pedido de Nico t272u, 26/11: "no puedo crear proyectos… quiero escribir qué quiero hacer en cada proyecto"). Cambio de usabilidad, sin tocar la seguridad de 0002.
+- **Estado:** D8 aprobada por Nico (t274u); implementada directo (pedido de Nico t272u, 26/11: "no puedo crear proyectos… quiero escribir qué quiero hacer en cada proyecto"). Cambio de usabilidad, sin tocar la seguridad de 0002.
 - **Motivo (diagnóstico 26/11):** `Ctrl-a c` mostraba "Crear proyectos desde la TUI no disponible en Fase 1"; el perfil `work` no tenía proyectos; la TUI solo observa el event log y no hay forma de pedirle algo a un proyecto; `maestro` sin `--profile` falla; la aprobación de hello-e2e mostraba "permiso: command (Bash)" sin decir qué comando.
 
 ## 1. Alcance
@@ -52,7 +52,7 @@ Chat multi-turno, editar el plan dentro de la TUI, correr comandos pedidos por a
 
 ## 4. Enmiendas tras la revisión de Claude opus (26/11, antes de implementar del todo)
 
-- **D8 (excepción a D3 y a la tabla §6 / criterio 10 de 0002), pendiente de OK formal de Nico:** (a) los jobs lanzados desde la TUI corren en segundo plano; si el runner muere, la recuperación por heartbeat los deja `blocked` como en 0002. (b) Denegaciones de agy: si agy terminó `SUCCESS`, **todas** las denegaciones son `command` **y** el workflow tiene después un paso `checks` con `check` no vacío, el paso sigue con `Warning`; en cualquier otro caso (sin `check`, denegación mixta con `Write`/otros, agy no-`SUCCESS`) rige 0002: `waiting_approval` → reintento único → `blocked`.
+- **D8 (excepción a D3 y a la tabla §6 / criterio 10 de 0002), **aprobada por Nico (t274u, 26/11)**:** (a) los jobs lanzados desde la TUI corren en segundo plano; si el runner muere, la recuperación por heartbeat los deja `blocked` como en 0002. (b) Denegaciones de agy: si agy terminó `SUCCESS`, **todas** las denegaciones son `command` **y** el workflow tiene después un paso `checks` con `check` no vacío, el paso sigue con `Warning`; en cualquier otro caso (sin `check`, denegación mixta con `Write`/otros, agy no-`SUCCESS`) rige 0002: `waiting_approval` → reintento único → `blocked`.
 - **`check` es argv, no string:** campo opcional `check: ["cargo", "test"]` en el YAML del proyecto, validado contra la allowlist del perfil al cargar el proyecto (primer token permitido, mismas reglas que `run:`). El modal de §1.1 tiene un tercer campo opcional **check** (se parte por espacios, sin comillas ni shell). El paso `checks` de `ask.yaml` ejecuta ese argv tal cual (sin re-partir, sin sustitución en el primer token).
 - **Spawn:** `setsid()` en `pre_exec` (nueva sesión, sin tty), stdin nulo, y un hilo que hace `wait()` del hijo (sin zombies).
 - **`--request-file`:** solo se acepta un archivo dentro de `<state_root>/requests/`, del usuario, modo `0600`, ≤ 128 KiB; la TUI lo crea con `O_EXCL` (`create_new`) y nombre `<ts>-<proyecto>-<rand>.md`; se borra cuando el job termina (`done`/`blocked`/`cancelled`).
