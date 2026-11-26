@@ -1,0 +1,418 @@
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ErrorCode, MaestroError, Result};
+use crate::ids::ProjectId;
+use crate::profile::Profile;
+
+pub const MAX_AGY_PROCS_HARD_CAP: u8 = 3;
+
+fn default_agy_max_procs() -> u8 {
+    MAX_AGY_PROCS_HARD_CAP
+}
+
+fn default_max_agy_per_project() -> u8 {
+    2
+}
+
+fn default_print_timeout_grace_secs() -> u32 {
+    10
+}
+
+fn default_claude_max_procs() -> u8 {
+    1
+}
+
+fn default_branch() -> String {
+    "main".to_owned()
+}
+
+fn default_layout() -> String {
+    "default".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgyLimits {
+    #[serde(default = "default_agy_max_procs")]
+    pub max_procs: u8,
+    #[serde(default = "default_max_agy_per_project")]
+    pub max_agy_per_project: u8,
+    #[serde(default = "default_print_timeout_grace_secs")]
+    pub print_timeout_grace_secs: u32,
+}
+
+impl Default for AgyLimits {
+    fn default() -> Self {
+        Self {
+            max_procs: default_agy_max_procs(),
+            max_agy_per_project: default_max_agy_per_project(),
+            print_timeout_grace_secs: default_print_timeout_grace_secs(),
+        }
+    }
+}
+
+impl AgyLimits {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=MAX_AGY_PROCS_HARD_CAP).contains(&self.max_procs) {
+            return Err(MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "agy.max_procs must be between 1 and {MAX_AGY_PROCS_HARD_CAP}, got {}",
+                    self.max_procs
+                ),
+            ));
+        }
+        if !(1..=self.max_procs).contains(&self.max_agy_per_project) {
+            return Err(MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "agy.max_agy_per_project ({}) must be between 1 and agy.max_procs ({})",
+                    self.max_agy_per_project, self.max_procs
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeLimits {
+    #[serde(default = "default_claude_max_procs")]
+    pub max_procs: u8,
+}
+
+impl Default for ClaudeLimits {
+    fn default() -> Self {
+        Self {
+            max_procs: default_claude_max_procs(),
+        }
+    }
+}
+
+impl ClaudeLimits {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_procs == 0 {
+            return Err(MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                "claude.max_procs must be at least 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileConfig {
+    pub name: Profile,
+    pub accent: String,
+    #[serde(default)]
+    pub agy: AgyLimits,
+    #[serde(default)]
+    pub claude: ClaudeLimits,
+    pub ntfy_topic_prefix: String,
+}
+
+impl ProfileConfig {
+    pub fn from_toml(raw: &str) -> Result<Self> {
+        let cfg: Self = toml::from_str(raw).map_err(|err| {
+            MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!("failed to parse profile.toml: {err}"),
+            )
+        })?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.accent.trim().is_empty() {
+            return Err(MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                "profile accent must not be empty",
+            ));
+        }
+        if self.ntfy_topic_prefix.trim().is_empty() {
+            return Err(MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                "profile ntfy_topic_prefix must not be empty",
+            ));
+        }
+        self.agy.validate()?;
+        self.claude.validate()?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Allowlist {
+    pub profile: Profile,
+    #[serde(default)]
+    pub binaries: Vec<String>,
+    #[serde(default)]
+    pub mcp: Vec<String>,
+    #[serde(default)]
+    pub repos: Vec<String>,
+    #[serde(default)]
+    pub workflow_dirs: Vec<String>,
+}
+
+impl Allowlist {
+    pub fn from_toml(raw: &str) -> Result<Self> {
+        toml::from_str(raw).map_err(|err| {
+            MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!("failed to parse allowlist.toml: {err}"),
+            )
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThemeIcons {
+    pub running: String,
+    pub approval: String,
+    pub failed: String,
+    pub done: String,
+    pub idle: String,
+}
+
+impl Default for ThemeIcons {
+    fn default() -> Self {
+        Self {
+            running: "◉".to_owned(),
+            approval: "⚑".to_owned(),
+            failed: "✖".to_owned(),
+            done: "✔".to_owned(),
+            idle: "○".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Theme {
+    pub accent: String,
+    pub frame: String,
+    pub muted: String,
+    pub ok: String,
+    pub warn: String,
+    pub err: String,
+    #[serde(default)]
+    pub icons: ThemeIcons,
+}
+
+impl Theme {
+    pub fn from_toml(raw: &str) -> Result<Self> {
+        let theme: Self = toml::from_str(raw).map_err(|err| {
+            MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!("failed to parse theme.toml: {err}"),
+            )
+        })?;
+        theme.validate()?;
+        Ok(theme)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (field, value) in [
+            ("accent", &self.accent),
+            ("frame", &self.frame),
+            ("muted", &self.muted),
+            ("ok", &self.ok),
+            ("warn", &self.warn),
+            ("err", &self.err),
+        ] {
+            if value.trim().is_empty() {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!("theme.{field} must not be empty"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectBudget {
+    #[serde(default)]
+    pub tokens_per_day: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectMemory {
+    #[serde(default)]
+    pub notion_topic: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectNotify {
+    #[serde(default)]
+    pub ntfy_topic: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    pub id: ProjectId,
+    pub name: String,
+    pub profile: Profile,
+    pub repo: String,
+    #[serde(default = "default_branch")]
+    pub default_branch: String,
+    #[serde(default)]
+    pub workflows: Vec<String>,
+    #[serde(default)]
+    pub router: Option<serde_yaml::Value>,
+    #[serde(default)]
+    pub mcp: Vec<String>,
+    #[serde(default)]
+    pub budget: Option<ProjectBudget>,
+    #[serde(default = "default_layout")]
+    pub layout: String,
+    #[serde(default)]
+    pub memory: Option<ProjectMemory>,
+    #[serde(default)]
+    pub notify: Option<ProjectNotify>,
+}
+
+impl ProjectConfig {
+    pub fn from_yaml(raw: &str) -> Result<Self> {
+        let cfg: Self = serde_yaml::from_str(raw).map_err(|err| {
+            MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!("failed to parse project yaml: {err}"),
+            )
+        })?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn router_max_agy_per_project(&self) -> Result<Option<u8>> {
+        let Some(router_val) = &self.router else {
+            return Ok(None);
+        };
+        let router_map = match router_val {
+            serde_yaml::Value::Null => return Ok(None),
+            serde_yaml::Value::Mapping(map) => map,
+            _ => {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    "project.router must be a YAML mapping",
+                ));
+            }
+        };
+
+        let limits_val = router_map
+            .iter()
+            .find_map(|(k, v)| (k.as_str() == Some("limits")).then_some(v));
+        let Some(limits_val) = limits_val else {
+            return Ok(None);
+        };
+
+        let limits_map = match limits_val {
+            serde_yaml::Value::Null => return Ok(None),
+            serde_yaml::Value::Mapping(map) => map,
+            _ => {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    "project.router.limits must be a YAML mapping",
+                ));
+            }
+        };
+
+        let max_val = limits_map
+            .iter()
+            .find_map(|(k, v)| (k.as_str() == Some("max_agy_per_project")).then_some(v));
+        let Some(max_val) = max_val else {
+            return Ok(None);
+        };
+
+        let Some(raw_num) = max_val.as_u64() else {
+            return Err(MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                "project.router.limits.max_agy_per_project must be a positive integer",
+            ));
+        };
+        let parsed = u8::try_from(raw_num).map_err(|_| {
+            MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!("project.router.limits.max_agy_per_project ({raw_num}) exceeds u8 maximum"),
+            )
+        })?;
+        Ok(Some(parsed))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                "project.name must not be empty",
+            ));
+        }
+        if self.repo.trim().is_empty() {
+            return Err(MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                "project.repo must not be empty",
+            ));
+        }
+        if self.default_branch.trim().is_empty() {
+            return Err(MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                "project.default_branch must not be empty",
+            ));
+        }
+        if self.budget.as_ref().and_then(|b| b.tokens_per_day) == Some(0) {
+            return Err(MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                "project.budget.tokens_per_day must be at least 1",
+            ));
+        }
+        if let Some(max_per_project) = self.router_max_agy_per_project()? {
+            if !(1..=MAX_AGY_PROCS_HARD_CAP).contains(&max_per_project) {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!(
+                        "project.router.limits.max_agy_per_project ({max_per_project}) \
+                         must be between 1 and {MAX_AGY_PROCS_HARD_CAP}"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_against_profile(&self, profile_cfg: &ProfileConfig) -> Result<()> {
+        if self.profile != profile_cfg.name {
+            return Err(MaestroError::new(
+                ErrorCode::ProfileMismatch,
+                format!(
+                    "project '{}' belongs to profile '{}' but active profile is '{}'",
+                    self.id, self.profile, profile_cfg.name
+                ),
+            ));
+        }
+        profile_cfg.validate()?;
+        self.validate()?;
+        if let Some(max_per_project) = self.router_max_agy_per_project()? {
+            if max_per_project > profile_cfg.agy.max_procs {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!(
+                        "project '{}' max_agy_per_project ({max_per_project}) \
+                         exceeds profile agy.max_procs ({})",
+                        self.id, profile_cfg.agy.max_procs
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
