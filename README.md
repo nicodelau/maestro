@@ -18,6 +18,44 @@ con workflows YAML que gastan pocos tokens.
     maestro run ticket-to-pr ticket=PROJ-52
     maestro remote work                    # desde casa, contra la PC del laburo
 
+## Cómo usarlo hoy
+
+### Instalación local
+
+```bash
+cargo install --path crates/maestro-cli --locked
+ln -sf ~/.cargo/bin/maestro ~/.local/bin/maestro
+```
+
+### Comandos reales (perfil obligatorio)
+
+```bash
+# Validar un workflow YAML antes de correrlo
+maestro --profile personal validate workflows/personal/hello-e2e.yaml
+
+# Probar ntfy (crea ~/.config/maestro/personal/notify.toml en 0600 y muestra la URL de suscripción)
+maestro --profile personal notify test
+
+# Registrar un proyecto y correr hello-e2e en primer plano (perfil personal)
+maestro --profile personal project new scratch --repo ~/Projects/maestro-scratch
+maestro --profile personal run hello-e2e --project scratch
+
+# Ver jobs recientes y aprobaciones pendientes, aprobar o cancelar
+maestro --profile personal jobs --project scratch
+maestro --profile personal approve <approval-id>
+maestro --profile personal cancel <job-id>
+
+# Abrir la TUI en vivo (o con --demo para datos ficticios)
+maestro --profile personal --project scratch
+```
+
+Atajos clave en la TUI:
+- `q` pide confirmación para salir (`¿Salir de maestro? [s/N]`).
+- `Ctrl-a q` sale directo y guarda `session.json`.
+- `↑`/`↓` mueven entre aprobaciones; `a` aprueba, `r` rechaza y `c` cancela el job (todos con confirmación `y`/`n`).
+
+Ver el paso a paso completo de prueba manual en [docs/e2e-manual.md](docs/e2e-manual.md).
+
 ## Requisitos
 Linux, Claude Code y agy autenticados con suscripción (Grok Build opcional), `gh`, ntfy opcional.
 
