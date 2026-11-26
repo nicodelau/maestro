@@ -71,11 +71,12 @@ cargo run -p maestro-cli -- --profile personal project new demo --repo ~/Project
 - `Ctrl-a x`: cerrar tab (pide confirmación si hay jobs vivos)
 - `Ctrl-a z`: alternar zoom del panel de log
 - `Ctrl-a a`: enviar `Ctrl-a` literal
-- `q` o `Ctrl-a q`: salir y guardar `session.json`
+- `Ctrl-a q`: salir directamente y guardar `session.json`
+- `q`: pedir confirmación (`¿Salir de maestro? [s/N]`; `s`/`y` confirma, otra tecla cancela)
 
 ### Configuración y estado por perfil (XDG)
 
-Los valores por defecto de `profiles/{work,personal}/` se embeben en el binario y se combinan por deep-merge con overlays opcionales en:
+Los valores por defecto de `profiles/{work,personal}/` se embeben en el binario (y los assets del repo se resuelven desde el *maestro home*: `--repo <PATH>` → `MAESTRO_HOME` → directorio actual/ancestros con `profiles/` y `schemas/workflow.schema.json` → ruta del repo al compilar) y se combinan por deep-merge con overlays opcionales en:
 
 - Config: `$XDG_CONFIG_HOME/maestro/<perfil>/` (fallback `~/.config/maestro/<perfil>/`) — `profile.toml`, `allowlist.toml`, `theme.toml`, `router.yaml`, `mcp.json`, `projects/*.yaml`, `workflows/`.
 - Estado: `$XDG_STATE_HOME/maestro/<perfil>/` (fallback `~/.local/state/maestro/<perfil>/`) — `maestro.sqlite`, `session.json`, `mcp/`.

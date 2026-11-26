@@ -93,6 +93,18 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
             ];
             (popup, " RENOMBRAR PROYECTO ", lines)
         }
+        ModalState::ConfirmQuit => {
+            let popup = centered_rect(area, 36, 5);
+            let lines = vec![
+                Line::from("¿Salir de maestro? [s/N]"),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "[s/y] salir  [otra] cancelar",
+                    Style::default().fg(theme.muted),
+                )),
+            ];
+            (popup, " SALIR ", lines)
+        }
     };
 
     f.render_widget(Clear, popup);

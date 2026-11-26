@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,15 +55,18 @@ pub struct LoadedProfile {
     pub guard: ProfileGuard,
 }
 
-/// Loads embedded profile defaults and deep-merges optional user overlays from `paths.config_root`.
+/// Loads profile defaults (from `paths.maestro_home/profiles/<profile>/` when present, otherwise
+/// embedded defaults) and deep-merges optional user overlays from `paths.config_root`.
 ///
 /// Overlays may never alter the active profile identity (`PROFILE_MISMATCH`), and this loader
-/// never reads outside `paths.config_root`.
+/// never reads outside the active profile's directories.
 pub fn load_profile(profile: Profile, paths: &ConfigPaths) -> Result<LoadedProfile> {
     let defaults = embedded_defaults(profile);
+    let home = paths.maestro_home.as_deref();
 
+    let profile_base = base_asset(home, profile, "profile.toml", defaults.profile_toml)?;
     let profile_merged = load_and_merge_toml(
-        defaults.profile_toml,
+        &profile_base,
         &paths.profile_toml(),
         Some(("name", profile)),
         "profile.toml",
@@ -78,20 +82,25 @@ pub fn load_profile(profile: Profile, paths: &ConfigPaths) -> Result<LoadedProfi
         ));
     }
 
+    let allowlist_base = base_asset(home, profile, "allowlist.toml", defaults.allowlist_toml)?;
     let allowlist_merged = load_and_merge_toml(
-        defaults.allowlist_toml,
+        &allowlist_base,
         &paths.allowlist_toml(),
         Some(("profile", profile)),
         "allowlist.toml",
     )?;
     let allowlist = Allowlist::from_toml(&allowlist_merged)?;
-    let guard = ProfileGuard::new(profile, allowlist)?;
+    let mut guard = ProfileGuard::new(profile, allowlist)?;
+    if let Some(base) = home {
+        guard = guard.with_base_dir(base);
+    }
 
-    let theme_merged =
-        load_and_merge_toml(defaults.theme_toml, &paths.theme_toml(), None, "theme.toml")?;
+    let theme_base = base_asset(home, profile, "theme.toml", defaults.theme_toml)?;
+    let theme_merged = load_and_merge_toml(&theme_base, &paths.theme_toml(), None, "theme.toml")?;
     let theme = Theme::from_toml(&theme_merged)?;
 
-    let router_merged = load_and_merge_yaml(defaults.router_yaml, &paths.router_yaml())?;
+    let router_base = base_asset(home, profile, "router.yaml", defaults.router_yaml)?;
+    let router_merged = load_and_merge_yaml(&router_base, &paths.router_yaml())?;
     let router = RouterConfig::from_yaml(&router_merged)?;
 
     let _ = McpCatalog::load_or_empty(&paths.mcp_json())?;
@@ -187,13 +196,28 @@ pub fn load_projects(
     (projects, errors)
 }
 
+fn base_asset<'a>(
+    maestro_home: Option<&Path>,
+    profile: Profile,
+    filename: &str,
+    embedded: &'a str,
+) -> Result<Cow<'a, str>> {
+    if let Some(home) = maestro_home {
+        let repo_path = home.join("profiles").join(profile.as_str()).join(filename);
+        if let Some(raw) = read_optional_file(&repo_path)? {
+            return Ok(Cow::Owned(raw));
+        }
+    }
+    Ok(Cow::Borrowed(embedded))
+}
+
 fn read_optional_file(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(raw) => Ok(Some(raw)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(MaestroError::new(
             ErrorCode::ConfigInvalid,
-            format!("failed to read overlay '{}': {err}", path.display()),
+            format!("failed to read '{}': {err}", path.display()),
         )),
     }
 }

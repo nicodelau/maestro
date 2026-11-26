@@ -1,3 +1,4 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maestro_core::{Profile, ProjectConfig, ProjectId, Theme};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::Frame;
@@ -21,6 +22,7 @@ pub enum ModalState {
     CreateProject { name: String, repo: String },
     Rename { project: ProjectId, input: String },
     ConfirmClose { project: ProjectId },
+    ConfirmQuit,
 }
 
 /// Root TUI application state.
@@ -33,6 +35,7 @@ pub struct App {
     pub last: Option<usize>,
     pub zoom: bool,
     pub modal: Option<ModalState>,
+    pub should_quit: bool,
 }
 
 impl App {
@@ -78,6 +81,7 @@ impl App {
             last,
             zoom: session.zoom,
             modal: None,
+            should_quit: false,
         }
     }
 
@@ -156,7 +160,77 @@ impl App {
             Action::ToggleZoom => {
                 self.zoom = !self.zoom;
             }
+            Action::ConfirmQuit => {
+                self.modal = Some(ModalState::ConfirmQuit);
+            }
+            Action::Quit => {
+                self.should_quit = true;
+            }
             Action::SendLiteralCtrlA | Action::Passthrough(_) | Action::None => {}
+        }
+    }
+
+    pub fn handle_modal_key(&mut self, key: KeyEvent) {
+        let Some(mut modal) = self.modal.take() else {
+            return;
+        };
+
+        match (&mut modal, key.code) {
+            (ModalState::ConfirmQuit, KeyCode::Char('s' | 'S' | 'y' | 'Y'))
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                self.should_quit = true;
+            }
+            (ModalState::ConfirmQuit, _) | (_, KeyCode::Esc) => {}
+            (ModalState::Picker(picker), KeyCode::Up) => {
+                picker.move_up();
+                self.modal = Some(modal);
+            }
+            (ModalState::Picker(picker), KeyCode::Down) => {
+                picker.move_down();
+                self.modal = Some(modal);
+            }
+            (ModalState::Picker(picker), KeyCode::Backspace) => {
+                picker.pop_char();
+                self.modal = Some(modal);
+            }
+            (ModalState::Picker(picker), KeyCode::Enter) => {
+                if let Some(target_id) = picker.selected_item().map(|item| item.id.clone()) {
+                    if let Some(idx) = self.tabs.iter().position(|t| t.config.id == target_id) {
+                        self.apply(Action::GoTo(idx));
+                    }
+                }
+            }
+            (ModalState::Picker(picker), KeyCode::Char(c))
+                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                picker.push_char(c);
+                self.modal = Some(modal);
+            }
+            (ModalState::ConfirmClose { .. }, KeyCode::Char('a')) => {
+                self.close_active_tab();
+            }
+            (ModalState::Rename { input, .. }, KeyCode::Backspace) => {
+                input.pop();
+                self.modal = Some(modal);
+            }
+            (ModalState::Rename { input, .. }, KeyCode::Enter) => {
+                let trimmed = input.trim().to_owned();
+                if !trimmed.is_empty() {
+                    if let Some(tab) = self.tabs.get_mut(self.active) {
+                        tab.config.name = trimmed;
+                    }
+                }
+            }
+            (ModalState::Rename { input, .. }, KeyCode::Char(c))
+                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                input.push(c);
+                self.modal = Some(modal);
+            }
+            _ => {
+                self.modal = Some(modal);
+            }
         }
     }
 

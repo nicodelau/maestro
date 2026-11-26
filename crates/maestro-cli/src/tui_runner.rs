@@ -8,9 +8,7 @@ use crossterm::terminal::{
 };
 use maestro_core::{ErrorCode, MaestroError, Profile, ProjectConfig, ProjectId, Result};
 use maestro_store::Store;
-use maestro_tui::{
-    demo, load_session, save_session, Action, App, Keymap, ModalState, ProjectView, Session,
-};
+use maestro_tui::{demo, load_session, save_session, Action, App, Keymap, ProjectView, Session};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
@@ -149,34 +147,29 @@ pub fn run_tui(
             }
 
             if app.modal.is_some() {
-                handle_modal_key(&mut app, key);
+                app.handle_modal_key(key);
+                if app.should_quit {
+                    break;
+                }
                 continue;
             }
 
-            let was_pending = keymap.is_pending();
             let action = keymap.handle(key);
-
-            let quit_via_prefix = was_pending
-                && key.code == KeyCode::Char('q')
-                && key.modifiers == KeyModifiers::NONE;
-            let quit_direct = matches!(
+            if matches!(
                 action,
                 Action::Passthrough(KeyEvent {
-                    code: KeyCode::Char('q'),
-                    modifiers: KeyModifiers::NONE,
-                    ..
-                }) | Action::Passthrough(KeyEvent {
                     code: KeyCode::Char('c'),
                     modifiers: KeyModifiers::CONTROL,
                     ..
                 })
-            );
-
-            if quit_via_prefix || quit_direct {
+            ) {
                 break;
             }
 
             app.apply(action);
+            if app.should_quit {
+                break;
+            }
         }
     }
 
@@ -216,65 +209,6 @@ fn drain_project_events(store: &Store, project: &ProjectId, view: &mut ProjectVi
 pub fn refresh_views_from_store(app: &mut App, store: &Store) {
     for tab in &mut app.tabs {
         let _ = drain_project_events(store, &tab.config.id, &mut tab.view);
-    }
-}
-
-fn handle_modal_key(app: &mut App, key: KeyEvent) {
-    let Some(mut modal) = app.modal.take() else {
-        return;
-    };
-
-    match (&mut modal, key.code) {
-        (_, KeyCode::Esc) => {}
-        (ModalState::Picker(picker), KeyCode::Up) => {
-            picker.move_up();
-            app.modal = Some(modal);
-        }
-        (ModalState::Picker(picker), KeyCode::Down) => {
-            picker.move_down();
-            app.modal = Some(modal);
-        }
-        (ModalState::Picker(picker), KeyCode::Backspace) => {
-            picker.pop_char();
-            app.modal = Some(modal);
-        }
-        (ModalState::Picker(picker), KeyCode::Enter) => {
-            if let Some(target_id) = picker.selected_item().map(|item| item.id.clone()) {
-                if let Some(idx) = app.tabs.iter().position(|t| t.config.id == target_id) {
-                    app.apply(Action::GoTo(idx));
-                }
-            }
-        }
-        (ModalState::Picker(picker), KeyCode::Char(c))
-            if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            picker.push_char(c);
-            app.modal = Some(modal);
-        }
-        (ModalState::ConfirmClose { .. }, KeyCode::Char('a')) => {
-            app.close_active_tab();
-        }
-        (ModalState::Rename { input, .. }, KeyCode::Backspace) => {
-            input.pop();
-            app.modal = Some(modal);
-        }
-        (ModalState::Rename { input, .. }, KeyCode::Enter) => {
-            let trimmed = input.trim().to_owned();
-            if !trimmed.is_empty() {
-                if let Some(tab) = app.tabs.get_mut(app.active) {
-                    tab.config.name = trimmed;
-                }
-            }
-        }
-        (ModalState::Rename { input, .. }, KeyCode::Char(c))
-            if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            input.push(c);
-            app.modal = Some(modal);
-        }
-        _ => {
-            app.modal = Some(modal);
-        }
     }
 }
 

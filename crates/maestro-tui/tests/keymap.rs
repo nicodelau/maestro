@@ -3,6 +3,8 @@ use maestro_core::{
     Event, EventEnvelope, JobId, JobStatus, Profile, ProjectConfig, ProjectId, Theme,
 };
 use maestro_tui::{Action, App, Keymap, ModalState, ProjectView, Session};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
 
 fn ctrl(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
@@ -216,11 +218,83 @@ fn unknown_key_or_esc_after_prefix_cancels_prefix() {
     assert!(!km.is_pending());
 
     assert_eq!(km.handle(ctrl('a')), Action::None);
-    assert_eq!(km.handle(plain('q')), Action::None);
+    assert_eq!(km.handle(plain('k')), Action::None);
     assert!(!km.is_pending());
 
-    let passthrough = plain('q');
+    let passthrough = plain('k');
     assert_eq!(km.handle(passthrough), Action::Passthrough(passthrough));
+}
+
+#[test]
+fn plain_q_asks_for_confirmation() {
+    let mut km = Keymap::default();
+    let mut app = sample_app(false);
+
+    let action = km.handle(plain('q'));
+    assert_eq!(action, Action::ConfirmQuit);
+    assert!(!km.is_pending());
+
+    app.apply(action);
+    assert!(matches!(app.modal, Some(ModalState::ConfirmQuit)));
+    assert!(!app.should_quit);
+
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut rendered = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            rendered.push_str(buf[(x, y)].symbol());
+        }
+        rendered.push('\n');
+    }
+    assert!(
+        rendered.contains("¿Salir de maestro? [s/N]"),
+        "expected quit confirm dialog text, got:\n{rendered}"
+    );
+
+    app.handle_modal_key(plain('n'));
+    assert!(app.modal.is_none());
+    assert!(!app.should_quit);
+
+    app.apply(Action::ConfirmQuit);
+    app.handle_modal_key(key(KeyCode::Esc));
+    assert!(app.modal.is_none());
+    assert!(!app.should_quit);
+
+    app.apply(Action::ConfirmQuit);
+    app.handle_modal_key(plain('x'));
+    assert!(app.modal.is_none());
+    assert!(!app.should_quit);
+
+    app.apply(Action::ConfirmQuit);
+    app.handle_modal_key(plain('s'));
+    assert!(app.modal.is_none());
+    assert!(app.should_quit);
+
+    let mut app_y = sample_app(false);
+    app_y.apply(Action::ConfirmQuit);
+    app_y.handle_modal_key(plain('y'));
+    assert!(app_y.modal.is_none());
+    assert!(app_y.should_quit);
+}
+
+#[test]
+fn prefix_q_quits() {
+    let mut km = Keymap::default();
+    let mut app = sample_app(false);
+
+    assert_eq!(km.handle(ctrl('a')), Action::None);
+    assert!(km.is_pending());
+
+    let action = km.handle(plain('q'));
+    assert_eq!(action, Action::Quit);
+    assert!(!km.is_pending());
+
+    app.apply(action);
+    assert!(app.should_quit);
+    assert!(app.modal.is_none());
 }
 
 #[test]

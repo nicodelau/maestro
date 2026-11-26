@@ -28,12 +28,14 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    let paths = ConfigPaths::from_env(cli.profile)?;
+    let home = paths::resolve_maestro_home(cli.repo.as_deref())?;
+    let paths = ConfigPaths::from_env(cli.profile)?.with_maestro_home(home);
     let loaded = config_loader::load_profile(cli.profile, &paths)?;
 
     match cli.command {
         Some(Command::Validate { workflow, json }) => {
-            let output = validate_cmd::run_validate(&workflow, &loaded, &paths, None, json);
+            let base = paths.maestro_home.as_deref();
+            let output = validate_cmd::run_validate(&workflow, &loaded, &paths, base, json);
             if !output.stdout.is_empty() {
                 print!("{}", output.stdout);
             }

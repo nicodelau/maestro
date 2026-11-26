@@ -13,6 +13,8 @@ pub enum Action {
     Close,
     ToggleZoom,
     SendLiteralCtrlA,
+    ConfirmQuit,
+    Quit,
     Passthrough(KeyEvent),
     None,
 }
@@ -48,6 +50,9 @@ impl Keymap {
                 self.pending = true;
                 return Action::None;
             }
+            if key.code == KeyCode::Char('q') && key.modifiers == KeyModifiers::NONE {
+                return Action::ConfirmQuit;
+            }
             return Action::Passthrough(key);
         }
 
@@ -65,6 +70,7 @@ impl Keymap {
             (KeyCode::Char(','), KeyModifiers::NONE) => Action::Rename,
             (KeyCode::Char('x'), KeyModifiers::NONE) => Action::Close,
             (KeyCode::Char('z'), KeyModifiers::NONE) => Action::ToggleZoom,
+            (KeyCode::Char('q'), KeyModifiers::NONE) => Action::Quit,
             (KeyCode::Char('a'), KeyModifiers::NONE | KeyModifiers::CONTROL) => {
                 Action::SendLiteralCtrlA
             }
