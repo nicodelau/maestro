@@ -114,6 +114,18 @@ pub(crate) fn apply_step_skipped(
     Ok(())
 }
 
+fn job_exists(tx: &Transaction<'_>, job: &JobId) -> Result<bool> {
+    let found = tx
+        .query_row(
+            "SELECT 1 FROM jobs WHERE job_id = ?1 LIMIT 1",
+            params![job.as_str()],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(store_err)?;
+    Ok(found.is_some())
+}
+
 pub(crate) fn apply_token_usage(
     tx: &Transaction<'_>,
     job: &JobId,
@@ -121,6 +133,9 @@ pub(crate) fn apply_token_usage(
     usage: &TokenUsage,
     ts_ms: i64,
 ) -> Result<()> {
+    if !job_exists(tx, job)? {
+        return Ok(());
+    }
     let delta = i64::try_from(usage.total).unwrap_or(i64::MAX);
     tx.execute(
         "INSERT INTO job_steps (job_id, step_id, status, skipped, attempt, tokens_total, updated_ms)
@@ -148,6 +163,9 @@ pub(crate) fn apply_agent_init(
     model: &str,
     ts_ms: i64,
 ) -> Result<()> {
+    if !job_exists(tx, job)? {
+        return Ok(());
+    }
     tx.execute(
         "INSERT INTO job_steps (job_id, step_id, status, skipped, attempt, agent, model, tokens_total, updated_ms)
          VALUES (?1, ?2, ?3, 0, 0, ?4, ?5, 0, ?6)
