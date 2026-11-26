@@ -1,41 +1,11 @@
-use maestro_core::{ErrorCode, MaestroError, Result, StepStatus};
+use maestro_core::{is_valid_job_transition, job_transition, Result, StepStatus};
 
 /// Returns `true` if transitioning from `from` to `to` is allowed by spec §6.4.
 pub fn is_valid_transition(from: StepStatus, to: StepStatus) -> bool {
-    matches!(
-        (from, to),
-        (StepStatus::Queued, StepStatus::Running)
-            | (
-                StepStatus::Running,
-                StepStatus::WaitingApproval
-                    | StepStatus::Verifying
-                    | StepStatus::Done
-                    | StepStatus::Blocked
-                    | StepStatus::Cancelled
-            )
-            | (
-                StepStatus::WaitingApproval,
-                StepStatus::Running | StepStatus::Blocked | StepStatus::Cancelled
-            )
-            | (
-                StepStatus::Verifying,
-                StepStatus::Done | StepStatus::Blocked | StepStatus::Running
-            )
-            | (
-                StepStatus::Blocked,
-                StepStatus::Queued | StepStatus::Cancelled
-            )
-    )
+    is_valid_job_transition(from, to)
 }
 
-/// Validates a job/step state transition against the §6.4 transition table.
+/// Validates a job/step state transition against `maestro_core::job_transition`.
 pub fn transition(from: StepStatus, to: StepStatus) -> Result<StepStatus> {
-    if is_valid_transition(from, to) {
-        Ok(to)
-    } else {
-        Err(MaestroError::new(
-            ErrorCode::WorkflowInvalid,
-            format!("invalid state transition from '{from}' to '{to}'"),
-        ))
-    }
+    job_transition(from, to)
 }

@@ -6,10 +6,17 @@ license.workspace = true
 
 [dependencies]
 jsonschema.workspace = true
+maestro-adapters = { path = "../maestro-adapters" }
 maestro-core.workspace = true
+maestro-supervisor = { path = "../maestro-supervisor" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
+shlex.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

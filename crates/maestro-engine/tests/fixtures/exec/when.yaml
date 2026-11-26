@@ -1,0 +1,10 @@
+name: when-test
+profile: personal
+steps:
+  - id: first
+    run: git status --short
+    out: status.txt
+  - id: second
+    when: ${first.ok} == false
+    run: git status --short
+    out: second.txt

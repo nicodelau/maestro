@@ -1,0 +1,9 @@
+name: bad-inputs
+profile: personal
+inputs:
+  required_msg: { type: string, required: true }
+  optional_flag: { type: string, default: "short" }
+steps:
+  - id: bad-cmd
+    run: git status --${unknown_var}
+    out: ../escape.txt
