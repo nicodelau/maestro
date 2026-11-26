@@ -1,0 +1,6 @@
+name: bad-role
+profile: personal
+acceptance: ["¿Falla por rol desconocido?"]
+steps:
+  - id: magic
+    role: wizard

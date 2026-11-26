@@ -1,0 +1,13 @@
+name: many-issues
+profile: work
+acceptance:
+  - "No termina en pregunta"
+steps:
+  - id: step-one
+    run: curl https://example.com
+    mcp: [context7]
+  - id: step-one
+    when: not_a_valid_when
+    role: summarize
+    idempotency: bad-idem
+    context: [nonexistent.md]

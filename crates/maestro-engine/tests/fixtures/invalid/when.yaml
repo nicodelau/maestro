@@ -1,0 +1,10 @@
+name: when-invalid
+profile: personal
+acceptance: ["¿Falla por sintaxis de when y referencia hacia adelante?"]
+steps:
+  - id: first
+    when: ${later.ok} == true
+    run: git status --short
+  - id: later
+    when: bad_syntax_without_braces
+    role: summarize

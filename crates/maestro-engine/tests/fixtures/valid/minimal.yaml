@@ -1,0 +1,12 @@
+name: minimal
+profile: personal
+acceptance: ["¿El paso hello termina con exit 0?"]
+steps:
+  - id: hello
+    run: git status --short
+    out: status.txt
+  - id: summarize
+    role: summarize
+    context: [status.txt]
+    mcp: []
+    budget: { tokens: 2000, minutes: 2 }

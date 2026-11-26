@@ -1,0 +1,9 @@
+name: on-fail-invalid
+profile: personal
+acceptance: ["¿Falla por retry_with inexistente y max > 3?"]
+steps:
+  - id: verify
+    run: cargo test
+    on_fail:
+      retry_with: ghost-step
+      max: 5

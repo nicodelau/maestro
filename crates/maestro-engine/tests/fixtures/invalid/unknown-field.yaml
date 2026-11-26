@@ -1,0 +1,7 @@
+name: unknown-field
+profile: personal
+extra_root_key: true
+acceptance: ["¿Falla por campo desconocido?"]
+steps:
+  - id: check
+    run: git status --short

@@ -1,0 +1,10 @@
+name: fanout-invalid
+profile: personal
+acceptance: ["¿Falla por fanout.max > 3 y step faltante?"]
+steps:
+  - id: too-wide
+    fanout:
+      from: spec.md#subtasks
+      max: 4
+      require_disjoint_files: true
+      worktree: .maestro/wt/${job}/${i}

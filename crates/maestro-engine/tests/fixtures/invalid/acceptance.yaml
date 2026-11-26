@@ -1,0 +1,10 @@
+name: acceptance-invalid
+profile: personal
+acceptance:
+  - "El paso termina bien."
+  - "   "
+steps:
+  - id: hello
+    run: git status --short
+    acceptance:
+      - "Sin signo de pregunta"

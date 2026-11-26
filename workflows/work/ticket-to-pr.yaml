@@ -1,0 +1,80 @@
+name: ticket-to-pr
+profile: work
+inputs:
+  ticket: { type: jira_key, required: true }
+defaults:
+  budget: { turns: 20, minutes: 30 }
+acceptance:
+  - "¿Los tests y el linter pasan sin errores?"
+  - "¿El PR quedó creado con la revisión aprobada?"
+
+steps:
+  - id: fetch
+    run: maestro-tools jira get ${ticket} --fields summary,description,acceptance,links
+    out: ticket.json
+
+  - id: memory
+    run: maestro-tools notion recall --scope work --topic ${ticket} --limit 2
+    out: memory.md
+
+  - id: prespec
+    role: spec
+    skill: app-workflow-def/spec
+    context: [ticket.json, memory.md, repo:CLAUDE.md]
+    budget: { tokens: 40000 }
+    output_schema: schemas/prespec.json
+    out: pre-spec.md
+
+  - id: approve-spec
+    approval: { show: pre-spec.md, notify: ntfy }
+
+  - id: branch
+    run: git switch -c feature/${ticket}-${slug}
+
+  - id: implement
+    when: ${prespec.parallelizable} == false
+    role: implement
+    skill: app-workflow-def/implement
+    context: [pre-spec.md]
+    mcp: [context7]
+    budget: { tokens: 120000, turns: 40 }
+    out: handoff.json
+
+  - id: implement-fanout
+    when: ${prespec.parallelizable} == true
+    fanout:
+      from: pre-spec.md#subtasks
+      max: 3
+      require_disjoint_files: true
+      worktree: .maestro/wt/${job}/${i}
+    step:
+      role: fanout-worker
+      context: ["subtask:${i}", "files:${subtask.files}", contracts]
+      budget: { tokens: 40000, turns: 20 }
+      out: handoff-${i}.json
+
+  - id: merge
+    when: ${prespec.parallelizable} == true
+    run: maestro-tools git merge-worktrees ${job} --into feature/${ticket}-${slug}
+    on_conflict: { role: implement, context: [conflict_diff] }
+
+  - id: verify
+    run: make test lint && gitleaks detect --no-banner
+    on_fail: { retry_with: implement, max: 1, context: [diff, test_failures:trim(200)] }
+
+  - id: review
+    role: review
+    skill: app-workflow-def/review
+    context: [pre-spec.md, diff, handoff.json]
+    budget: { tokens: 30000 }
+    out: review.md
+
+  - id: approve-pr
+    approval: { show: [review.md, diff], action: "gh pr create" }
+
+  - id: pr
+    run: gh pr create --fill --body-file .maestro/pr-body.md
+    idempotency: pr:${ticket}
+
+  - id: checkpoint
+    run: maestro-tools notion checkpoint --scope work --topic ${ticket}
