@@ -3,9 +3,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use maestro_core::{
-    AgentKind, ErrorCode, MaestroError, ProjectId, Result, MAX_AGY_PROCS_HARD_CAP,
-};
+use maestro_core::{AgentKind, ErrorCode, MaestroError, ProjectId, Result, MAX_AGY_PROCS_HARD_CAP};
 use tokio_util::sync::CancellationToken;
 
 const SLOT_POLL_INTERVAL: Duration = Duration::from_millis(15);
@@ -210,9 +208,8 @@ fn try_lock_path(path: &Path) -> Result<Option<FlockFile>> {
 
     loop {
         // SAFETY: `file` holds a valid open descriptor and `flock` takes an integer fd + flags.
-        let rc = unsafe {
-            nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB)
-        };
+        let rc =
+            unsafe { nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB) };
         if rc == 0 {
             return Ok(Some(FlockFile { file }));
         }

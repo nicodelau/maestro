@@ -135,7 +135,10 @@ async fn minimal_env_policy_clears_environment() {
     let minimal_exec = RealExecutor::new().with_env(EnvPolicy::Minimal {
         extra: vec![
             ("MAESTRO_JOB".to_owned(), "j-env-1".to_owned()),
-            ("MAESTRO_ARTIFACTS".to_owned(), "/tmp/maestro-art".to_owned()),
+            (
+                "MAESTRO_ARTIFACTS".to_owned(),
+                "/tmp/maestro-art".to_owned(),
+            ),
         ],
     });
     let mut minimal_proc = minimal_exec.spawn(&spec).await.unwrap();

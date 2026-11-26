@@ -236,9 +236,8 @@ async fn tokens_over_budget_mid_stream_is_budget_exceeded_and_kills_group() {
                 .to_owned(),
         );
     }
-    let exec_over = Arc::new(
-        FakeExecutor::from_lines(lines, 0).with_line_delay(Duration::from_millis(10)),
-    );
+    let exec_over =
+        Arc::new(FakeExecutor::from_lines(lines, 0).with_line_delay(Duration::from_millis(10)));
     let sup_over = make_supervisor(exec_over.clone(), store.clone(), dir.path());
 
     let report_over = sup_over
@@ -309,9 +308,8 @@ async fn tokens_over_budget_mid_stream_is_budget_exceeded_and_kills_group() {
 async fn agy_turns_over_budget_post_hoc_is_budget_exceeded() {
     let dir = TempDir::new().unwrap();
     let store = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
-    let exec = Arc::new(
-        FakeExecutor::from_manifest(&fixtures_root(), "agy/resume-conversation").unwrap(),
-    );
+    let exec =
+        Arc::new(FakeExecutor::from_manifest(&fixtures_root(), "agy/resume-conversation").unwrap());
     let sup = make_supervisor(exec, store, dir.path());
 
     // agy/resume-conversation.jsonl reports num_turns = 2.

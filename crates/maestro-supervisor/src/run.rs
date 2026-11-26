@@ -426,8 +426,9 @@ impl Supervisor {
         } else if budget_exceeded {
             result.outcome = Outcome::Failure(ErrorCode::BudgetExceeded);
             let limit = policy.budget_tokens.unwrap_or(0);
-            result.error_detail =
-                Some(format!("step exceeded token budget: {billable_used} > {limit}"));
+            result.error_detail = Some(format!(
+                "step exceeded token budget: {billable_used} > {limit}"
+            ));
         } else if !paid_api_detected {
             if let Some((limit, turns)) = policy.budget_turns.zip(observed_turns) {
                 if turns > limit {

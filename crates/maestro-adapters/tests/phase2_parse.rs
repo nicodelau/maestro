@@ -102,7 +102,10 @@ fn claude_permission_denials_keep_only_tool_names() {
         r#"{"type":"result","is_error":false,"permission_denials":[{"tool_input":{"secret":"do-not-expose"}}]}"#,
     );
     let fallback_res = parser.finish(ExitStatusInfo::exited(0), "", 10);
-    assert_eq!(fallback_res.outcome, Outcome::Failure(ErrorCode::PolicyDenied));
+    assert_eq!(
+        fallback_res.outcome,
+        Outcome::Failure(ErrorCode::PolicyDenied)
+    );
     assert_eq!(fallback_res.permission_denials, vec!["unknown"]);
     assert!(!fallback_res.permission_denials[0].contains("do-not-expose"));
 }
@@ -134,7 +137,10 @@ fn agy_denied_actions_become_display_names() {
         r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"","denied_actions":[{"display_name":"WriteFile","parameters":{"secret":"nope"}}]}}"#,
     );
     let synthetic_res = parser.finish(ExitStatusInfo::exited(0), "", 10);
-    assert_eq!(synthetic_res.outcome, Outcome::Failure(ErrorCode::PolicyDenied));
+    assert_eq!(
+        synthetic_res.outcome,
+        Outcome::Failure(ErrorCode::PolicyDenied)
+    );
     assert_eq!(synthetic_res.permission_denials, vec!["WriteFile"]);
 }
 

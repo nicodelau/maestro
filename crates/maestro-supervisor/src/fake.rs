@@ -201,13 +201,16 @@ impl RunningProcess for FakeProcess {
     }
 }
 
+/// Callback invoked when a [`ScriptedCall`] is spawned.
+pub type SpawnHook = Arc<dyn Fn(&CommandSpec) + Send + Sync>;
+
 /// One scripted invocation mapped to a manifest fixture for [`ScriptedExecutor`].
 #[derive(Clone)]
 pub struct ScriptedCall {
     pub program: String,
     pub fixture_id: String,
     pub exit_code: Option<i32>,
-    pub on_spawn: Option<Arc<dyn Fn(&CommandSpec) + Send + Sync>>,
+    pub on_spawn: Option<SpawnHook>,
 }
 
 impl fmt::Debug for ScriptedCall {
@@ -225,7 +228,7 @@ struct LoadedCall {
     lines: Vec<String>,
     stderr: String,
     exit_code: i32,
-    on_spawn: Option<Arc<dyn Fn(&CommandSpec) + Send + Sync>>,
+    on_spawn: Option<SpawnHook>,
 }
 
 /// Test [`Executor`] that replays fixtures per `(program, nth call)` and records spawned specs.
@@ -310,7 +313,10 @@ impl Executor for ScriptedExecutor {
     async fn spawn(&self, spec: &CommandSpec) -> Result<Box<dyn RunningProcess>> {
         let loaded = {
             let mut queues = self.queues.lock().map_err(|_| {
-                MaestroError::new(ErrorCode::Unknown, "scripted executor queues mutex poisoned")
+                MaestroError::new(
+                    ErrorCode::Unknown,
+                    "scripted executor queues mutex poisoned",
+                )
             })?;
             let direct = queues.get_mut(&spec.program).and_then(VecDeque::pop_front);
             match direct {

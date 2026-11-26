@@ -34,4 +34,6 @@ pub use ports::{
 };
 pub use profile::Profile;
 pub use redact::{sha256_hex, RedactedArgv};
-pub use state::{is_valid_job_transition, is_valid_step_transition, job_transition, step_transition};
+pub use state::{
+    is_valid_job_transition, is_valid_step_transition, job_transition, step_transition,
+};
