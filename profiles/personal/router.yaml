@@ -13,6 +13,16 @@ roles:
   classify: [claude@claude.cheap]
   commit-msg: [claude@claude.cheap]
 
+tools:
+  spec: [Read, Grep, Glob]
+  review: [Read, Grep, Glob]
+  summarize: []
+  classify: []
+  commit-msg: []
+
+grok:
+  enabled: false
+
 limits:
   agy:
     max_procs: 3
@@ -22,8 +32,6 @@ limits:
 on_fallback:
   notify:
     via: ntfy
-    topic: "${profile}-maestro"
     priority: high
-    message: "Claude sin cupo en ${step}: paso a agy Neon xhigh"
 
 fallback_on: [QUOTA_EXHAUSTED]

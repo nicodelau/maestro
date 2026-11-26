@@ -968,9 +968,18 @@ dependencies = [
 name = "maestro-router"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "maestro-adapters",
  "maestro-core",
+ "maestro-notify",
+ "maestro-store",
+ "maestro-supervisor",
  "serde",
+ "serde_json",
  "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

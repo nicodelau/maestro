@@ -40,6 +40,26 @@ impl fmt::Display for Role {
     }
 }
 
+impl FromStr for Role {
+    type Err = MaestroError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "spec" => Ok(Self::Spec),
+            "review" => Ok(Self::Review),
+            "implement" => Ok(Self::Implement),
+            "fanout-worker" => Ok(Self::FanoutWorker),
+            "summarize" => Ok(Self::Summarize),
+            "classify" => Ok(Self::Classify),
+            "commit-msg" => Ok(Self::CommitMsg),
+            _ => Err(MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!("unknown role '{s}'"),
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub agent: AgentKind,
@@ -119,11 +139,19 @@ pub struct RouterLimits {
     pub agy_forbidden_flags: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrokConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FallbackNotifyConfig {
     via: String,
-    topic: String,
+    #[serde(default)]
+    topic: Option<String>,
     #[serde(default)]
     priority: Option<String>,
     #[serde(default)]
@@ -145,6 +173,10 @@ struct RawRouterConfig {
     #[serde(default)]
     roles: BTreeMap<Role, Vec<Candidate>>,
     #[serde(default)]
+    tools: BTreeMap<Role, Vec<String>>,
+    #[serde(default)]
+    grok: GrokConfig,
+    #[serde(default)]
     limits: RouterLimits,
     #[serde(default)]
     on_fallback: Option<OnFallbackConfig>,
@@ -156,25 +188,66 @@ struct RawRouterConfig {
 pub struct RouterConfig {
     pub models: BTreeMap<String, String>,
     pub roles: BTreeMap<Role, Vec<Candidate>>,
+    pub tools: BTreeMap<Role, Vec<String>>,
+    pub grok: GrokConfig,
     pub limits: RouterLimits,
     pub fallback_on: Vec<ErrorCode>,
+    #[serde(skip)]
+    warnings: Vec<String>,
 }
 
 impl<'de> Deserialize<'de> for RouterConfig {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let raw = RawRouterConfig::deserialize(deserializer)?;
-        let _ = raw.on_fallback;
+        let mut warnings = Vec::new();
+        if raw
+            .on_fallback
+            .as_ref()
+            .and_then(|on| on.notify.as_ref())
+            .and_then(|n| n.topic.as_ref())
+            .is_some()
+        {
+            warnings.push("on_fallback.notify.topic ignorado".to_owned());
+        }
         Ok(Self {
             models: raw.models,
             roles: raw.roles,
+            tools: raw.tools,
+            grok: raw.grok,
             limits: raw.limits,
             fallback_on: raw.fallback_on,
+            warnings,
         })
     }
 }
 
+/// Validates a single `--allowedTools` entry according to §5.1 / §6.2.
+///
+/// Rejects empty values, `*`, `Bash`, `Bash(*)`, and any token containing `bypass`.
+pub fn validate_allowed_tool(tool: &str) -> Result<()> {
+    let trimmed = tool.trim();
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if trimmed.is_empty()
+        || trimmed == "*"
+        || compact.eq_ignore_ascii_case("bash")
+        || compact.eq_ignore_ascii_case("bash(*)")
+        || trimmed.to_ascii_lowercase().contains("bypass")
+    {
+        return Err(MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!("forbidden allowed tool '{tool}'"),
+        ));
+    }
+    Ok(())
+}
+
 impl RouterConfig {
-    /// Parses a `router.yaml` document and validates Phase 1 invariants.
+    /// Returns non-fatal configuration warnings collected during parsing (e.g. deprecated `topic`).
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Parses a `router.yaml` document and validates Phase 1 + Phase 2 invariants.
     pub fn from_yaml(s: &str) -> Result<Self> {
         let cfg: Self = serde_yaml::from_str(s).map_err(|err| {
             MaestroError::new(
@@ -187,8 +260,9 @@ impl RouterConfig {
     }
 
     /// Validates that `fallback_on` is strictly `[QUOTA_EXHAUSTED]`,
-    /// `agy_forbidden_flags` includes all mandatory safety flags, and
-    /// `limits.agy.max_procs` (if set) is within `1..=MAX_AGY_PROCS_HARD_CAP`.
+    /// `agy_forbidden_flags` includes all mandatory safety flags,
+    /// `limits.agy.max_procs` (if set) is within `1..=MAX_AGY_PROCS_HARD_CAP`,
+    /// and `tools` contains no wildcards, `Bash`, `Bash(*)`, or `bypass`.
     pub fn validate(&self) -> Result<()> {
         if self.fallback_on != [ErrorCode::QuotaExhausted] {
             return Err(MaestroError::new(
@@ -229,6 +303,12 @@ impl RouterConfig {
                     ErrorCode::ConfigInvalid,
                     "router.models entries must have non-empty alias and slug",
                 ));
+            }
+        }
+
+        for tools in self.tools.values() {
+            for tool in tools {
+                validate_allowed_tool(tool)?;
             }
         }
 
