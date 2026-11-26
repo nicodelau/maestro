@@ -1,0 +1,13 @@
+accent = "#2EC4B6"
+frame = "rounded"
+muted = "#7A7A7A"
+ok = "#5FD787"
+warn = "#F5A623"
+err = "#FF5F5F"
+
+[icons]
+running = "◉"
+approval = "⚑"
+failed = "✖"
+done = "✔"
+idle = "○"
