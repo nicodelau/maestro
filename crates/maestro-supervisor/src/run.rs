@@ -362,11 +362,11 @@ impl Supervisor {
         match agent {
             AgentKind::Agy => {
                 let p = self.agy_permits.acquire(project, cancel).await?;
-                Ok(PermitGuard::Agy(p))
+                Ok(PermitGuard::Agy { _permit: p })
             }
             AgentKind::Claude => {
                 let p = self.claude_permits.acquire(cancel).await?;
-                Ok(PermitGuard::Claude(p))
+                Ok(PermitGuard::Claude { _permit: p })
             }
             AgentKind::Grok => Err(MaestroError::new(
                 ErrorCode::AdapterUnsupported,
@@ -423,7 +423,8 @@ impl Supervisor {
     }
 }
 
+/// Holds an acquired concurrency permit for RAII release on drop.
 enum PermitGuard {
-    Agy(AgyPermit),
-    Claude(ClaudePermit),
+    Agy { _permit: AgyPermit },
+    Claude { _permit: ClaudePermit },
 }
