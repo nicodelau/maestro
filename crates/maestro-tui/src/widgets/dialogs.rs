@@ -1,10 +1,11 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::ModalState;
+use crate::app::{CreateProjectField, ModalState};
+use crate::preview::strip_ansi;
 use crate::theme::ResolvedTheme;
 
 fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
@@ -16,6 +17,14 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
 }
 
 pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &ResolvedTheme) {
+    let wrap_modal = matches!(
+        modal,
+        ModalState::CreateProject { .. }
+            | ModalState::ConfirmApprove { .. }
+            | ModalState::ConfirmReject { .. }
+            | ModalState::Help
+    );
+
     let (popup, title, lines) = match modal {
         ModalState::Picker(picker) => {
             let popup = centered_rect(area, 64, 14);
@@ -67,17 +76,42 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
             ];
             (popup, " CERRAR PROYECTO ", lines)
         }
-        ModalState::CreateProject { .. } => {
-            let popup = centered_rect(area, 62, 7);
-            let lines = vec![
-                Line::from("Crear proyectos desde la TUI no disponible en Fase 1."),
-                Line::from("Usar: maestro --profile <p> project new <id> --repo <path>"),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "[Esc] cerrar",
+        ModalState::CreateProject {
+            id,
+            repo,
+            focus,
+            error,
+        } => {
+            let inner_w = usize::from(area.width.saturating_sub(4).min(66)).max(20);
+            let err_lines = error
+                .as_deref()
+                .map_or(1, |m| (m.chars().count() + 7).div_ceil(inner_w).max(1) + 1);
+            let height = u16::try_from(7 + err_lines).unwrap_or(13);
+            let popup = centered_rect(area, 68, height);
+
+            let id_focused = *focus == CreateProjectField::Id;
+            let repo_focused = *focus == CreateProjectField::Repo;
+
+            let id_line = field_line("id:            ", id, id_focused, theme);
+            let repo_line = field_line("ruta del repo: ", repo, repo_focused, theme);
+
+            let mut lines = vec![id_line, repo_line, Line::from("")];
+            if let Some(msg) = error {
+                lines.push(Line::from(Span::styled(
+                    format!("error: {msg}"),
+                    Style::default().fg(theme.err),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "ej: id = mi-app · ruta = ~/Projects/mi-app",
                     Style::default().fg(theme.muted),
-                )),
-            ];
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "[Tab] campo  [Enter] crear  [Esc] cancelar",
+                Style::default().fg(theme.muted),
+            )));
             (popup, " NUEVO PROYECTO ", lines)
         }
         ModalState::Rename { project, input } => {
@@ -97,10 +131,14 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
             approval_id,
             summary,
         } => {
-            let popup = centered_rect(area, 56, 7);
+            let clean = strip_ansi(summary);
+            let inner_w = usize::from(area.width.saturating_sub(4).min(66)).max(20);
+            let summary_lines = clean.chars().count().div_ceil(inner_w).max(1);
+            let height = u16::try_from(6 + summary_lines).unwrap_or(12);
+            let popup = centered_rect(area, 68, height);
             let lines = vec![
                 Line::from(format!("¿Aprobar {approval_id}?")),
-                Line::from(summary.as_str()),
+                Line::from(clean),
                 Line::from(""),
                 Line::from(Span::styled(
                     "[y] confirmar  [n/Esc] cancelar",
@@ -113,10 +151,14 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
             approval_id,
             summary,
         } => {
-            let popup = centered_rect(area, 56, 7);
+            let clean = strip_ansi(summary);
+            let inner_w = usize::from(area.width.saturating_sub(4).min(66)).max(20);
+            let summary_lines = clean.chars().count().div_ceil(inner_w).max(1);
+            let height = u16::try_from(6 + summary_lines).unwrap_or(12);
+            let popup = centered_rect(area, 68, height);
             let lines = vec![
                 Line::from(format!("¿Rechazar {approval_id}?")),
-                Line::from(summary.as_str()),
+                Line::from(clean),
                 Line::from(""),
                 Line::from(Span::styled(
                     "[y] confirmar  [n/Esc] cancelar",
@@ -149,6 +191,43 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
             ];
             (popup, " SALIR ", lines)
         }
+        ModalState::Help => {
+            let popup = centered_rect(area, 68, 21);
+            let section_style = Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD);
+            let lines = vec![
+                Line::from(Span::styled(
+                    "Navegación (prefijo Ctrl-a · nunca consume Ctrl-b):",
+                    section_style,
+                )),
+                Line::from("  Ctrl-a 1..9   ir a la pestaña 1..9"),
+                Line::from("  Ctrl-a n / p  pestaña siguiente / anterior"),
+                Line::from("  Ctrl-a Tab    volver a la última pestaña"),
+                Line::from("  Ctrl-a w      selector difuso de proyectos"),
+                Line::from("  Ctrl-a c      crear nuevo proyecto (id + repo)"),
+                Line::from("  Ctrl-a ,      renombrar pestaña actual"),
+                Line::from("  Ctrl-a x      cerrar pestaña actual"),
+                Line::from("  Ctrl-a z      alternar zoom del panel de log"),
+                Line::from("  Ctrl-a a      enviar Ctrl-a literal"),
+                Line::from("  Ctrl-a q      salir directo y guardar sesión"),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Proyecto, pedidos y aprobaciones:",
+                    section_style,
+                )),
+                Line::from("  i / Enter     enfocar PEDIDO (Enter envía, Esc cancela)"),
+                Line::from("  ↑ / ↓         mover foco entre aprobaciones"),
+                Line::from("  a / r         aprobar / rechazar (confirma y/n)"),
+                Line::from("  c             cancelar job activo (confirma y/n)"),
+                Line::from("  q             salir con confirmación (s/y)"),
+                Line::from(Span::styled(
+                    "  ? / Esc       abrir / cerrar esta ayuda",
+                    Style::default().fg(theme.muted),
+                )),
+            ];
+            (popup, " AYUDA · TECLAS ", lines)
+        }
     };
 
     f.render_widget(Clear, popup);
@@ -162,5 +241,37 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ));
-    f.render_widget(Paragraph::new(lines).block(block), popup);
+    let paragraph = if wrap_modal {
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block)
+    } else {
+        Paragraph::new(lines).block(block)
+    };
+    f.render_widget(paragraph, popup);
+}
+
+fn field_line<'a>(
+    label: &'a str,
+    value: &'a str,
+    focused: bool,
+    theme: &ResolvedTheme,
+) -> Line<'a> {
+    if focused {
+        Line::from(vec![
+            Span::styled(
+                format!("> {label}"),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(value),
+            Span::styled("█", Style::default().fg(theme.accent)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(format!("  {label}"), Style::default().fg(theme.muted)),
+            Span::raw(value),
+        ])
+    }
 }

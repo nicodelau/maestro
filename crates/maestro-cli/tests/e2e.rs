@@ -11,6 +11,10 @@ mod config_loader;
 mod validate_cmd;
 
 #[allow(dead_code)]
+#[path = "../src/project_cmd.rs"]
+mod project_cmd;
+
+#[allow(dead_code)]
 #[path = "../src/tui_runner.rs"]
 mod tui_runner;
 
