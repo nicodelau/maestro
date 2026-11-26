@@ -1,0 +1,322 @@
+use maestro_core::{
+    truncate_stderr_tail, AgentKind, ErrorCode, ExecutionResult, ExitStatusInfo, Outcome,
+    QuotaSnapshot, TokenUsage,
+};
+use serde_json::Value;
+
+use crate::contract::{AgentEvent, StreamParser};
+
+#[derive(Debug)]
+pub struct ClaudeStreamParser {
+    _requested_model: String,
+    model_reported: Option<String>,
+    external_session_id: Option<String>,
+    permission_mode: Option<String>,
+    api_key_source: Option<String>,
+    accumulated_text: String,
+    result_text: Option<String>,
+    usage: TokenUsage,
+    quota: Option<QuotaSnapshot>,
+    permission_denials: Vec<String>,
+    list_price_equivalent_usd: Option<f64>,
+    saw_result: bool,
+    result_is_error: bool,
+    api_error_status: Option<u16>,
+    invalid_json: bool,
+}
+
+impl ClaudeStreamParser {
+    pub fn new(requested_model: &str) -> Self {
+        Self {
+            _requested_model: requested_model.to_string(),
+            model_reported: None,
+            external_session_id: None,
+            permission_mode: None,
+            api_key_source: None,
+            accumulated_text: String::new(),
+            result_text: None,
+            usage: TokenUsage::default(),
+            quota: None,
+            permission_denials: Vec::new(),
+            list_price_equivalent_usd: None,
+            saw_result: false,
+            result_is_error: false,
+            api_error_status: None,
+            invalid_json: false,
+        }
+    }
+
+    fn capture_session_id(&mut self, value: &Value) {
+        if self.external_session_id.is_none() {
+            if let Some(id) = value.get("session_id").and_then(Value::as_str) {
+                if !id.is_empty() {
+                    self.external_session_id = Some(id.to_string());
+                }
+            }
+        }
+    }
+}
+
+impl StreamParser for ClaudeStreamParser {
+    fn feed_line(&mut self, line: &str) -> Vec<AgentEvent> {
+        if line.trim().is_empty() {
+            return Vec::new();
+        }
+
+        let value: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => {
+                self.invalid_json = true;
+                return Vec::new();
+            }
+        };
+
+        self.capture_session_id(&value);
+
+        let mut events = Vec::new();
+        let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+
+        match event_type {
+            "system" => {
+                let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
+                if subtype == "init" {
+                    let model = value
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let external_session_id = value
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let permission_mode = value
+                        .get("permissionMode")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let api_key_source = value
+                        .get("apiKeySource")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+
+                    if !model.is_empty() {
+                        self.model_reported = Some(model.clone());
+                    }
+                    if !external_session_id.is_empty() {
+                        self.external_session_id = Some(external_session_id.clone());
+                    }
+                    self.permission_mode = permission_mode.clone();
+                    self.api_key_source = api_key_source.clone();
+
+                    events.push(AgentEvent::Init {
+                        model,
+                        external_session_id,
+                        permission_mode,
+                        api_key_source,
+                    });
+                }
+            }
+            "assistant" => {
+                if let Some(status) = value.get("api_error_status").and_then(Value::as_u64) {
+                    if let Ok(code) = u16::try_from(status) {
+                        self.api_error_status = Some(code);
+                    }
+                }
+                if let Some(blocks) = value
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                {
+                    for block in blocks {
+                        if block.get("type").and_then(Value::as_str) == Some("text") {
+                            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                self.accumulated_text.push_str(text);
+                                events.push(AgentEvent::TextDelta(text.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            "rate_limit_event" => {
+                if let Some(info) = value.get("rate_limit_info") {
+                    let snapshot = QuotaSnapshot {
+                        status: info
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string(),
+                        rate_limit_type: info
+                            .get("rateLimitType")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        resets_at: info.get("resetsAt").and_then(Value::as_i64),
+                        five_hour: info
+                            .pointer("/unifiedWindows/five_hour/utilization")
+                            .and_then(Value::as_f64),
+                        seven_day: info
+                            .pointer("/unifiedWindows/seven_day/utilization")
+                            .and_then(Value::as_f64),
+                    };
+                    self.quota = Some(snapshot.clone());
+                    events.push(AgentEvent::Quota(snapshot));
+                }
+            }
+            "result" => {
+                self.saw_result = true;
+                self.result_is_error = value
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
+                if let Some(status) = value.get("api_error_status").and_then(Value::as_u64) {
+                    if let Ok(code) = u16::try_from(status) {
+                        self.api_error_status = Some(code);
+                    }
+                }
+
+                if let Some(text) = value.get("result").and_then(Value::as_str) {
+                    self.result_text = Some(text.to_string());
+                }
+
+                if let Some(cost) = value.get("total_cost_usd").and_then(Value::as_f64) {
+                    self.list_price_equivalent_usd = Some(cost);
+                }
+
+                if let Some(usage_obj) = value.get("usage") {
+                    let usage = parse_claude_usage(usage_obj);
+                    self.usage = usage;
+                    events.push(AgentEvent::Usage(usage));
+                }
+
+                if let Some(denials) = value.get("permission_denials").and_then(Value::as_array) {
+                    for item in denials {
+                        let text = item
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| item.to_string());
+                        self.permission_denials.push(text);
+                    }
+                }
+
+                events.push(AgentEvent::Finished);
+            }
+            _ => {}
+        }
+
+        events
+    }
+
+    fn finish(
+        self: Box<Self>,
+        exit: ExitStatusInfo,
+        stderr_tail: &str,
+        duration_ms: u64,
+    ) -> ExecutionResult {
+        let outcome = if exit.timed_out {
+            Outcome::Failure(ErrorCode::Timeout)
+        } else if exit.cancelled {
+            Outcome::Failure(ErrorCode::Cancelled)
+        } else if self
+            .api_key_source
+            .as_deref()
+            .is_some_and(|src| src != "none")
+        {
+            Outcome::Failure(ErrorCode::PaidApiRequired)
+        } else if !self.saw_result || self.invalid_json {
+            Outcome::Failure(ErrorCode::OutputInvalid)
+        } else if exit.code == Some(0) && !self.result_is_error {
+            Outcome::Success
+        } else if self.api_error_status == Some(404) {
+            Outcome::Failure(ErrorCode::AdapterUnsupported)
+        } else if self.api_error_status == Some(429)
+            || self
+                .quota
+                .as_ref()
+                .is_some_and(|q| q.status != "allowed")
+        {
+            Outcome::Failure(ErrorCode::QuotaExhausted)
+        } else if matches!(self.api_error_status, Some(401 | 403)) {
+            Outcome::Failure(ErrorCode::AuthRequired)
+        } else if !self.permission_denials.is_empty() {
+            Outcome::Failure(ErrorCode::PolicyDenied)
+        } else {
+            Outcome::Failure(ErrorCode::Unknown)
+        };
+
+        let response_text = match self.result_text.clone() {
+            Some(text) => Some(text),
+            None if !self.accumulated_text.is_empty() => Some(self.accumulated_text),
+            None => None,
+        };
+
+        let error_detail = if outcome.is_success() {
+            None
+        } else if self.invalid_json {
+            Some("invalid JSON line in claude stream".to_string())
+        } else if !self.saw_result && matches!(outcome, Outcome::Failure(ErrorCode::OutputInvalid)) {
+            Some("missing result event in claude stream".to_string())
+        } else {
+            self.result_text.clone().or_else(|| {
+                self.api_error_status
+                    .map(|code| format!("api_error_status={code}"))
+            })
+        };
+
+        ExecutionResult {
+            agent: AgentKind::Claude,
+            outcome,
+            exit,
+            model_reported: self.model_reported,
+            external_session_id: self.external_session_id,
+            permission_mode: self.permission_mode,
+            response_text,
+            usage: self.usage,
+            quota: self.quota,
+            permission_denials: self.permission_denials,
+            list_price_equivalent_usd: self.list_price_equivalent_usd,
+            duration_ms,
+            stderr_tail: truncate_stderr_tail(stderr_tail),
+            error_detail,
+        }
+    }
+}
+
+fn parse_claude_usage(usage_obj: &Value) -> TokenUsage {
+    let input = usage_obj
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = usage_obj
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage_obj
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation = usage_obj
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let thinking = usage_obj
+        .pointer("/output_tokens_details/thinking_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = usage_obj
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            input
+                .saturating_add(output)
+                .saturating_add(cache_read)
+                .saturating_add(cache_creation)
+        });
+
+    TokenUsage {
+        input,
+        output,
+        cache_read,
+        cache_creation,
+        thinking,
+        total,
+    }
+}
