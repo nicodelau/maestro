@@ -102,6 +102,7 @@ impl Supervisor {
     pub async fn run_step(&self, req: StepRun, cancel: CancellationToken) -> ExecutionResult {
         let start = Instant::now();
         let agent = req.adapter.kind();
+        let mut append_error: Option<MaestroError> = None;
 
         let _permit = match self.acquire_permit(agent, &req.project, &cancel).await {
             Ok(p) => p,
@@ -137,13 +138,14 @@ impl Supervisor {
             },
             AgentKind::Agy => {
                 if !req.mcp_servers.is_empty() {
-                    self.emit(
+                    self.record_emit_error(
                         &req,
                         Event::Warning {
                             code: ErrorCode::PolicyDenied,
                             message: "mcp servers declared on agy step; agy ignores --mcp-config"
                                 .to_owned(),
                         },
+                        &mut append_error,
                     );
                 }
                 None
@@ -215,7 +217,7 @@ impl Supervisor {
             spec.prompt_arg_index,
             spec.stdin.as_deref(),
         );
-        self.emit(
+        if let Err(err) = self.emit(
             &req,
             Event::ProcessSpawned {
                 agent,
@@ -223,7 +225,35 @@ impl Supervisor {
                 pgid,
                 argv,
             },
-        );
+        ) {
+            let exit = proc.terminate(self.grace).await;
+            let stderr_tail = proc.stderr_tail();
+            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let outcome = Outcome::Failure(ErrorCode::StoreError);
+            let _ = self.emit(
+                &req,
+                Event::StepFinished {
+                    outcome,
+                    exit_code: exit.code,
+                },
+            );
+            return ExecutionResult {
+                agent,
+                outcome,
+                exit,
+                model_reported: None,
+                external_session_id: None,
+                permission_mode: None,
+                response_text: None,
+                usage: TokenUsage::default(),
+                quota: None,
+                permission_denials: Vec::new(),
+                list_price_equivalent_usd: None,
+                duration_ms,
+                stderr_tail,
+                error_detail: Some(format!("failed to append ProcessSpawned event: {err}")),
+            };
+        }
 
         let mut parser = req.adapter.new_parser(&req.model_slug);
         let deadline = tokio::time::sleep(spec.hard_timeout);
@@ -256,7 +286,7 @@ impl Supervisor {
                                         permission_mode,
                                         api_key_source,
                                     } => {
-                                        self.emit(
+                                        self.record_emit_error(
                                             &req,
                                             Event::AgentInit {
                                                 agent,
@@ -264,6 +294,7 @@ impl Supervisor {
                                                 external_session_id,
                                                 permission_mode,
                                             },
+                                            &mut append_error,
                                         );
                                         if agent == AgentKind::Claude {
                                             if let Some(ref src) = api_key_source {
@@ -275,10 +306,18 @@ impl Supervisor {
                                     }
                                     AgentEvent::TextDelta(_) => {}
                                     AgentEvent::Usage(usage) => {
-                                        self.emit(&req, Event::TokenUsage { agent, usage });
+                                        self.record_emit_error(
+                                            &req,
+                                            Event::TokenUsage { agent, usage },
+                                            &mut append_error,
+                                        );
                                     }
                                     AgentEvent::Quota(quota) => {
-                                        self.emit(&req, Event::QuotaObserved { agent, quota });
+                                        self.record_emit_error(
+                                            &req,
+                                            Event::QuotaObserved { agent, quota },
+                                            &mut append_error,
+                                        );
                                     }
                                     AgentEvent::Finished => {}
                                 }
@@ -307,7 +346,7 @@ impl Supervisor {
             proc.wait().await
         };
 
-        self.emit(&req, Event::ProcessExited { pid, exit });
+        self.record_emit_error(&req, Event::ProcessExited { pid, exit }, &mut append_error);
 
         let stderr_tail = proc.stderr_tail();
         let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -324,28 +363,36 @@ impl Supervisor {
             result.error_detail = Some("step cancelled".to_owned());
         }
 
-        self.emit(
+        if let Some(err) = append_error.take() {
+            apply_store_error(&mut result, err);
+        }
+
+        if let Err(err) = self.emit(
             &req,
             Event::StepFinished {
                 outcome: result.outcome,
                 exit_code: result.exit.code,
             },
-        );
+        ) {
+            apply_store_error(&mut result, err);
+        }
 
         if result.is_success() {
-            if let Some(ref ext_id) = result.external_session_id {
+            let record_err = result.external_session_id.as_deref().and_then(|ext_id| {
                 let model = result.model_reported.as_deref().unwrap_or(&req.model_slug);
-                if let Err(err) =
-                    self.sessions
-                        .record(agent, ext_id, &req.project, &req.job, &req.step, model)
-                {
-                    self.emit(
-                        &req,
-                        Event::Warning {
-                            code: err.code,
-                            message: err.message,
-                        },
-                    );
+                self.sessions
+                    .record(agent, ext_id, &req.project, &req.job, &req.step, model)
+                    .err()
+            });
+            if let Some(err) = record_err {
+                if let Err(emit_err) = self.emit(
+                    &req,
+                    Event::Warning {
+                        code: err.code,
+                        message: err.message,
+                    },
+                ) {
+                    apply_store_error(&mut result, emit_err);
                 }
             }
         }
@@ -384,13 +431,16 @@ impl Supervisor {
         start: Instant,
     ) -> ExecutionResult {
         let outcome = Outcome::Failure(err.code);
-        self.emit(
+        let mut error_detail = err.message;
+        if let Err(append_err) = self.emit(
             req,
             Event::StepFinished {
                 outcome,
                 exit_code: exit.code,
             },
-        );
+        ) {
+            error_detail = format!("{error_detail}; event store append failed: {append_err}");
+        }
         ExecutionResult {
             agent,
             outcome,
@@ -405,11 +455,11 @@ impl Supervisor {
             list_price_equivalent_usd: None,
             duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
             stderr_tail: String::new(),
-            error_detail: Some(err.message),
+            error_detail: Some(error_detail),
         }
     }
 
-    fn emit(&self, req: &StepRun, event: Event) {
+    fn emit(&self, req: &StepRun, event: Event) -> maestro_core::Result<i64> {
         let envelope = EventEnvelope {
             seq: None,
             ts_ms: now_ms(),
@@ -419,7 +469,31 @@ impl Supervisor {
             step: Some(req.step.clone()),
             event,
         };
-        let _ = self.sink.append(envelope);
+        self.sink.append(envelope)
+    }
+
+    fn record_emit_error(
+        &self,
+        req: &StepRun,
+        event: Event,
+        append_error: &mut Option<MaestroError>,
+    ) {
+        if let Err(err) = self.emit(req, event) {
+            append_error.get_or_insert(err);
+        }
+    }
+}
+
+fn apply_store_error(result: &mut ExecutionResult, err: MaestroError) {
+    let note = format!("event store append failed: {err}");
+    if result.is_success() {
+        result.outcome = Outcome::Failure(ErrorCode::StoreError);
+        result.error_detail = Some(note);
+    } else {
+        result.error_detail = Some(match result.error_detail.take() {
+            Some(existing) => format!("{existing}; {note}"),
+            None => note,
+        });
     }
 }
 

@@ -181,9 +181,10 @@ impl RunningProcess for RealProcess {
             return info;
         }
 
+        let deadline = tokio::time::Instant::now() + grace;
         let _ = self.registry.signal_group(self.pgid, Signal::SIGTERM);
 
-        let info = match tokio::time::timeout(grace, self.child.wait()).await {
+        let info = match tokio::time::timeout_at(deadline, self.child.wait()).await {
             Ok(Ok(status)) => exit_status_to_info(status),
             Ok(Err(_)) => ExitStatusInfo::default(),
             Err(_) => {
@@ -194,6 +195,26 @@ impl RunningProcess for RealProcess {
                 }
             }
         };
+
+        while self.registry.group_is_alive(self.pgid) {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let _ = self.registry.signal_group(self.pgid, Signal::SIGKILL);
+                break;
+            }
+            let remaining = (deadline - now).min(Duration::from_millis(10));
+            tokio::time::sleep(remaining).await;
+        }
+
+        if self.registry.group_is_alive(self.pgid) {
+            let _ = self.registry.signal_group(self.pgid, Signal::SIGKILL);
+            for _ in 0..20 {
+                if !self.registry.group_is_alive(self.pgid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
 
         self.flush_stderr().await;
         self.registry.unregister(self.pgid);

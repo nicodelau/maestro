@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use maestro_core::{
-    now_ms, AgentKind, ErrorCode, Event, EventEnvelope, EventSink, JobId, MaestroError, Profile,
-    ProjectId, Result, SessionRegistry, StepId,
+    now_ms, truncate_log_line, AgentKind, ErrorCode, Event, EventEnvelope, EventSink, JobId,
+    MaestroError, Profile, ProjectId, Result, SessionRegistry, StepId, LOG_LINE_MAX_CHARS,
 };
 use rusqlite::Connection;
 
@@ -96,7 +96,7 @@ impl Store {
 }
 
 impl EventSink for Store {
-    fn append(&self, e: EventEnvelope) -> Result<i64> {
+    fn append(&self, mut e: EventEnvelope) -> Result<i64> {
         if e.profile != self.profile {
             return Err(MaestroError::new(
                 ErrorCode::ProfileMismatch,
@@ -105,6 +105,12 @@ impl EventSink for Store {
                     e.profile, self.profile
                 ),
             ));
+        }
+
+        if let Event::LogLine { text, .. } = &mut e.event {
+            if text.chars().count() > LOG_LINE_MAX_CHARS {
+                *text = truncate_log_line(text);
+            }
         }
 
         let mut conn = self.lock_conn()?;

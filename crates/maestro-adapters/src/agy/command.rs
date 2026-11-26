@@ -22,7 +22,7 @@ pub fn build_agy_command(
         "--model".to_string(),
         inv.model_slug.to_string(),
         "--print-timeout".to_string(),
-        inv.timeout.as_secs().to_string(),
+        format!("{}s", inv.timeout.as_secs().max(1)),
     ];
 
     if let Some(conversation_id) = inv.resume {

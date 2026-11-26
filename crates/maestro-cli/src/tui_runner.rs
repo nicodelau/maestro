@@ -57,8 +57,8 @@ pub fn build_app(
 
     let mut views = Vec::with_capacity(projects.len());
     for proj in projects {
-        let events = store.events_for_project(&proj.id, 0, EVENT_QUERY_LIMIT)?;
-        let view = ProjectView::fold(&proj.id, &events);
+        let mut view = ProjectView::default();
+        drain_project_events(&store, &proj.id, &mut view)?;
         views.push((proj, view));
     }
 
@@ -67,11 +67,10 @@ pub fn build_app(
         for (path, err) in load_errors {
             active_tab
                 .view
-                .log
-                .push_back(format!("WARN {}: {err}", path.display()));
+                .push_log_line(format!("WARN {}: {err}", path.display()));
         }
         for warn in session_warnings {
-            active_tab.view.log.push_back(format!("WARN {warn}"));
+            active_tab.view.push_log_line(format!("WARN {warn}"));
         }
     }
 
@@ -198,13 +197,25 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn refresh_views_from_store(app: &mut App, store: &Store) {
-    for tab in &mut app.tabs {
-        if let Ok(events) = store.events_for_project(&tab.config.id, 0, EVENT_QUERY_LIMIT) {
-            if !events.is_empty() {
-                tab.view = ProjectView::fold(&tab.config.id, &events);
-            }
+fn drain_project_events(store: &Store, project: &ProjectId, view: &mut ProjectView) -> Result<()> {
+    loop {
+        let after_seq = view.last_seq;
+        let events = store.events_for_project(project, after_seq, EVENT_QUERY_LIMIT)?;
+        let count = events.len();
+        if count == 0 {
+            break;
         }
+        view.apply_events(project, &events);
+        if count < EVENT_QUERY_LIMIT || view.last_seq <= after_seq {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub fn refresh_views_from_store(app: &mut App, store: &Store) {
+    for tab in &mut app.tabs {
+        let _ = drain_project_events(store, &tab.config.id, &mut tab.view);
     }
 }
 
@@ -240,11 +251,8 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) {
             picker.push_char(c);
             app.modal = Some(modal);
         }
-        (ModalState::ConfirmClose { .. }, KeyCode::Char('c')) => {
+        (ModalState::ConfirmClose { .. }, KeyCode::Char('a')) => {
             app.close_active_tab();
-        }
-        (ModalState::ConfirmClose { .. }, KeyCode::Char('a' | 'b')) => {
-            app.dismiss_modal();
         }
         (ModalState::Rename { input, .. }, KeyCode::Backspace) => {
             input.pop();

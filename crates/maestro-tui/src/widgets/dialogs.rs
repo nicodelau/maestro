@@ -55,13 +55,11 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
             (popup, " SELECTOR DE PROYECTOS ", lines)
         }
         ModalState::ConfirmClose { project } => {
-            let popup = centered_rect(area, 58, 9);
+            let popup = centered_rect(area, 58, 7);
             let lines = vec![
                 Line::from(format!("El proyecto '{project}' tiene jobs vivos.")),
                 Line::from(""),
                 Line::from("  [a] Dejar corriendo en segundo plano"),
-                Line::from("  [b] Pausar en checkpoint seguro"),
-                Line::from("  [c] Cancelar jobs y cerrar"),
                 Line::from(Span::styled(
                     "  [Esc] Volver",
                     Style::default().fg(theme.muted),
@@ -69,14 +67,14 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
             ];
             (popup, " CERRAR PROYECTO ", lines)
         }
-        ModalState::CreateProject { name, repo } => {
-            let popup = centered_rect(area, 56, 8);
+        ModalState::CreateProject { .. } => {
+            let popup = centered_rect(area, 62, 7);
             let lines = vec![
-                Line::from(format!("nombre: {name}")),
-                Line::from(format!("repo:   {repo}")),
+                Line::from("Crear proyectos desde la TUI no disponible en Fase 1."),
+                Line::from("Usar: maestro --profile <p> project new <id> --repo <path>"),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "[Enter] crear  [Esc] cancelar",
+                    "[Esc] cerrar",
                     Style::default().fg(theme.muted),
                 )),
             ];
