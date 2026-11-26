@@ -5,6 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+maestro-adapters = { path = "../maestro-adapters" }
 maestro-core.workspace = true
+maestro-supervisor = { path = "../maestro-supervisor" }
 serde.workspace = true
+serde_json.workspace = true
 serde_yaml.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+maestro-notify.workspace = true
+maestro-store = { path = "../maestro-store" }
+tempfile.workspace = true
+tokio.workspace = true
