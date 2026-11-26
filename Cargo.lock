@@ -897,6 +897,7 @@ dependencies = [
 name = "maestro-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "clap",
  "crossterm",
  "dirs",
@@ -904,10 +905,12 @@ dependencies = [
  "maestro-adapters",
  "maestro-core",
  "maestro-engine",
+ "maestro-notify",
  "maestro-router",
  "maestro-store",
  "maestro-supervisor",
  "maestro-tui",
+ "nix",
  "ratatui",
  "serde",
  "serde_json",

@@ -1,16 +1,26 @@
+mod approve_cmd;
 mod args;
+mod cancel_cmd;
 mod config_loader;
+mod jobs_cmd;
+mod notify_cmd;
 mod paths;
 mod project_cmd;
+mod run_cmd;
+mod signals;
 mod tui_runner;
 mod validate_cmd;
+mod wiring;
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
-use maestro_core::{ErrorCode, Result};
+use maestro_core::{ErrorCode, MaestroError, Result};
+use maestro_notify::UreqTransport;
+use maestro_store::Store;
 
-use crate::args::{Cli, Command, ProjectCommand};
+use crate::args::{Cli, Command, NotifyCommand, ProjectCommand};
 use crate::paths::ConfigPaths;
 
 fn main() -> ExitCode {
@@ -60,6 +70,94 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     project_cmd::create_project(&loaded, &paths, id, &repo, name.as_deref())?;
                 println!("created {}", created.display());
                 Ok(ExitCode::SUCCESS)
+            }
+        },
+        Some(Command::Run {
+            workflow,
+            project,
+            inputs,
+        }) => {
+            let target_project = project.or(cli.project);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    MaestroError::new(
+                        ErrorCode::Unknown,
+                        format!("failed to start tokio runtime: {err}"),
+                    )
+                })?;
+            let output = rt.block_on(run_cmd::run_foreground(
+                &workflow,
+                target_project.as_ref(),
+                &inputs,
+                &loaded,
+                &paths,
+            ))?;
+            if !output.stdout.is_empty() {
+                print!("{}", output.stdout);
+            }
+            if !output.stderr.is_empty() {
+                eprint!("{}", output.stderr);
+            }
+            Ok(ExitCode::from(output.exit_code))
+        }
+        Some(Command::Approve { approval_id }) => {
+            let store = Store::open(&paths.sqlite_db(), cli.profile)?;
+            let output = approve_cmd::run_approval_decision(&store, &approval_id, true);
+            if !output.stdout.is_empty() {
+                print!("{}", output.stdout);
+            }
+            if !output.stderr.is_empty() {
+                eprint!("{}", output.stderr);
+            }
+            Ok(ExitCode::from(output.exit_code))
+        }
+        Some(Command::Reject { approval_id }) => {
+            let store = Store::open(&paths.sqlite_db(), cli.profile)?;
+            let output = approve_cmd::run_approval_decision(&store, &approval_id, false);
+            if !output.stdout.is_empty() {
+                print!("{}", output.stdout);
+            }
+            if !output.stderr.is_empty() {
+                eprint!("{}", output.stderr);
+            }
+            Ok(ExitCode::from(output.exit_code))
+        }
+        Some(Command::Cancel { job_id }) => {
+            let store = Store::open(&paths.sqlite_db(), cli.profile)?;
+            let output = cancel_cmd::run_cancel(&store, &job_id);
+            if !output.stdout.is_empty() {
+                print!("{}", output.stdout);
+            }
+            if !output.stderr.is_empty() {
+                eprint!("{}", output.stderr);
+            }
+            Ok(ExitCode::from(output.exit_code))
+        }
+        Some(Command::Jobs { project, limit }) => {
+            let target_project = project.or(cli.project);
+            let store = Store::open(&paths.sqlite_db(), cli.profile)?;
+            let output = jobs_cmd::run_jobs(&store, target_project.as_ref(), limit)?;
+            if !output.stdout.is_empty() {
+                print!("{}", output.stdout);
+            }
+            if !output.stderr.is_empty() {
+                eprint!("{}", output.stderr);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Notify { action }) => match action {
+            NotifyCommand::Test => {
+                let transport = Arc::new(UreqTransport::new());
+                let output = notify_cmd::run_notify_test(&paths, cli.profile, transport);
+                if !output.stdout.is_empty() {
+                    print!("{}", output.stdout);
+                }
+                if !output.stderr.is_empty() {
+                    eprint!("{}", output.stderr);
+                }
+                Ok(ExitCode::from(output.exit_code))
             }
         },
         None => {
