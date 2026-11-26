@@ -23,3 +23,62 @@ Linux, Claude Code y agy autenticados con suscripción (Grok Build opcional), `g
 
 ## Estado
 Pre-alfa. Ver docs/architecture.md y docs/decisions/.
+
+---
+
+## Fase 1: compilación, pruebas y uso
+
+La Fase 1 entrega el esqueleto completo del workspace Rust (`maestro-core`, `maestro-store`, `maestro-engine`, `maestro-router`, `maestro-adapters`, `maestro-supervisor`, `maestro-tui` y `maestro-cli`), con validación de workflows, aislamiento de perfiles, SQLite append-only, adapters/supervisor probados contra fixtures grabados y la TUI con tabs y keymap `Ctrl-a`.
+
+### Compilación y verificación (sin red ni CLIs externos)
+
+Requiere Rust estable (edición 2021):
+
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace -- -D warnings
+cargo fmt --check
+```
+
+Ningún test requiere acceso a red ni tener `claude`, `agy` o `tmux` instalados.
+
+### Comandos disponibles en Fase 1
+
+```bash
+# Abrir la TUI en modo demo (datos falsos deterministas, sin lanzar procesos externos)
+cargo run -p maestro-cli -- --profile personal --demo
+cargo run -p maestro-cli -- --profile work --demo
+
+# Validar workflows YAML contra JSON Schema Draft 2020-12 y allowlist del perfil
+# Exit 0 = válido, Exit 2 = inválido (issues con JSON Pointer por stderr; --json para salida estructurada)
+cargo run -p maestro-cli -- --profile personal validate workflows/personal/side-project-feature.yaml
+cargo run -p maestro-cli -- --profile work validate workflows/work/ticket-to-pr.yaml --json
+
+# Gestionar proyectos del perfil activo (~/.config/maestro/<perfil>/projects/<id>.yaml)
+cargo run -p maestro-cli -- --profile personal project list
+cargo run -p maestro-cli -- --profile personal project new demo --repo ~/Projects/demo --name "Demo"
+```
+
+### Atajos de la TUI (`Ctrl-a`, nunca consume `Ctrl-b`)
+
+- `Ctrl-a 1..9`: ir a la tab del proyecto N
+- `Ctrl-a n` / `Ctrl-a p`: tab siguiente / anterior
+- `Ctrl-a Tab`: volver a la tab anterior
+- `Ctrl-a w`: abrir selector difuso de proyectos
+- `Ctrl-a c`: diálogo para crear proyecto
+- `Ctrl-a ,`: renombrar tab actual
+- `Ctrl-a x`: cerrar tab (pide confirmación si hay jobs vivos)
+- `Ctrl-a z`: alternar zoom del panel de log
+- `Ctrl-a a`: enviar `Ctrl-a` literal
+- `q` o `Ctrl-a q`: salir y guardar `session.json`
+
+### Configuración y estado por perfil (XDG)
+
+Los valores por defecto de `profiles/{work,personal}/` se embeben en el binario y se combinan por deep-merge con overlays opcionales en:
+
+- Config: `$XDG_CONFIG_HOME/maestro/<perfil>/` (fallback `~/.config/maestro/<perfil>/`) — `profile.toml`, `allowlist.toml`, `theme.toml`, `router.yaml`, `mcp.json`, `projects/*.yaml`, `workflows/`.
+- Estado: `$XDG_STATE_HOME/maestro/<perfil>/` (fallback `~/.local/state/maestro/<perfil>/`) — `maestro.sqlite`, `session.json`, `mcp/`.
+- Ejemplos de referencia en el repo: `projects/examples/{maestro,work-example}.yaml` y `workflows/{personal,work}/`.
+
+Ver [docs/architecture.md](docs/architecture.md), [docs/workflows.md](docs/workflows.md), [docs/adapters.md](docs/adapters.md) y [docs/decisions/0001-fase-0.md](docs/decisions/0001-fase-0.md).
