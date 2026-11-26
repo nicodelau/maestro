@@ -5,6 +5,7 @@
 - Base: reutiliza la pre-spec del orquestador laboral (6/11), el piloto PROJ-52 y la memoria compartida en Notion. No la reemplaza: Maestro es la cara visible (TUI) y el motor de workflows de ese mismo controlador.
 - Decidido por Nico: workflows en **YAML**; corre en **las dos PCs con perfiles estrictamente separados**; repo **privado** `nicodelau/maestro`.
 - **Ruteo nuevo (26/11, reemplaza el default anterior para Maestro):** Claude Code escribe **todas** las specs y reviews con el modelo más potente disponible; las implementaciones van a **agy con el modelo Neon**; cuando la tarea lo amerita, **fan-out a varios agy con el modelo Hydrogen** (subtareas en paralelo → merge → review). Grok Build pasa a ser opcional/fallback.
+- **Decisiones del 26/11 (t248u):** fan-out permitido con hasta **3** procesos agy headless propios de Maestro; `claude.top = opus`; Neon con effort **xhigh** y Hydrogen con **medium**; si Claude se queda sin cupo en una spec o review → **aviso al celu por ntfy + el paso pasa a agy Neon xhigh**.
 
 ---
 
@@ -29,12 +30,12 @@
 
 | Regla | Cómo la aplica Maestro |
 |---|---|
-| **Nuevo:** Claude Code escribe todas las specs y reviews con el modelo más potente | Roles `spec` y `review` → `claude` con alias configurable `models.claude.top` (default `opus`; ver §4.1) |
-| **Nuevo:** las implementaciones van a agy con Neon | Rol `implement` → `agy` con `models.agy.neon` |
-| **Nuevo:** fan-out con varios agy Hydrogen cuando conviene | Paso `fanout:` → N subtareas `agy` con `models.agy.hydrogen`, cada una en su worktree; después merge y review de Claude |
+| **Nuevo:** Claude Code escribe todas las specs y reviews con el modelo más potente | Roles `spec` y `review` → `claude` con alias configurable `models.claude.top` = `opus` (decidido) |
+| **Nuevo:** las implementaciones van a agy con Neon | Rol `implement` → `agy` con `models.agy.neon` = `gemini-4-neon-xhigh` |
+| **Nuevo:** fan-out con varios agy Hydrogen cuando conviene | Paso `fanout:` → hasta 3 subtareas `agy` con `models.agy.hydrogen` = `gemini-4-hydrogen-medium`, cada una en su worktree; después merge y review de Claude |
 | **Cambia:** Grok Build pasa a ser opcional/fallback | Solo si `implement` no puede correr en agy (cupo agotado confirmado o adaptador caído) o si un workflow lo pide explícitamente |
-| Fallback solo por cupo | El router cambia de agente **solo** ante `QUOTA_EXHAUSTED` confirmado. Un error de auth, red o permisos no cuenta como falta de cupo |
-| **En conflicto:** "nunca un segundo proceso agy" | El fan-out necesita varios agy a la vez. Propuesta en §4.2; **es una decisión abierta para Nico** (§10). Hasta que la apruebe, `agy.max_procs = 1` y el fan-out corre **en serie** |
+| Fallback solo por cupo | El router cambia de agente **solo** ante `QUOTA_EXHAUSTED` confirmado. Un error de auth, red o permisos no cuenta como falta de cupo. **Decidido:** si Claude se queda sin cupo en `spec` o `review` → ntfy al celu de Nico + el paso pasa a agy Neon xhigh |
+| **Actualizada (t248u):** "nunca un segundo proceso agy" | Nico autorizó hasta **3** procesos agy headless **propios de Maestro** (`agy.max_procs: 3`). Sigue prohibido tocar la sesión interactiva tmux `0:1` o cualquier agy que Maestro no lanzó (§4.2) |
 | Un solo modelo a la vez, sin polling por IA | Por defecto `concurrency: 1` en los pasos LLM. Los pasos de script sí pueden ir en paralelo |
 | Permisos nativos intactos | Si el CLI pide aprobación en modo headless, el paso queda en `waiting_approval` y aparece en el panel de aprobaciones |
 | Jira es la fuente de verdad. Notion guarda la memoria y los checkpoints | Se lee y escribe Notion solo del dominio del perfil activo |
@@ -86,32 +87,46 @@ Cómo se garantiza la separación:
 2. **Motor de workflows.** Carga el YAML, valida el esquema, arma un DAG y lo ejecuta con estados (`queued → running → waiting_approval → verifying → done / blocked`). Usa los estados, leases, idempotencia y outbox de la pre-spec. El scheduler no usa LLM.
 3. **Router.** Elige el agente y el **modelo** según el rol del paso (`spec`, `review`, `implement`, `fanout-worker`, `summarize`), el perfil, el cupo observado y el límite de procesos agy. El fallback se define por rol, no es implícito. Los modelos se configuran **por alias**, nunca con IDs fijos en el código.
 
-#### 4.1 Selección de modelos (investigado el 26/11, pendiente de confirmar en las PCs)
+#### 4.1 Selección de modelos (verificado en la PC del laburo el 26/11, agy 1.5.11)
 
 | Alias de Maestro | Qué ejecuta | Estado |
 |---|---|---|
-| `claude.top` | `claude --model opus` (alias oficial que sigue al Opus más nuevo; hoy Opus 5.5 en la API de Anthropic; `best` es equivalente) | Documentado. **Falta confirmar** que el plan Enterprise y Claude Code 2.1.319 lo resuelven así |
-| `claude.top` alternativo | `claude --model fable`: Fable es "el modelo más capaz de Claude Code", pero según la documentación **puede facturarse como usage credits en lugar del cupo del plan**, y en modo interactivo pide un consentimiento | **No es el default**, por la regla "solo suscripción". Se habilita solo si Nico confirma que en su plan no consume créditos. En headless, si aparece el pedido de créditos, el paso falla cerrado (`PAID_API_REQUIRED`) |
+| `claude.top` | `claude --model opus` (alias oficial que sigue al Opus más nuevo, hoy Opus 5.5 en la API de Anthropic) | **Decidido por Nico.** Que el plan Enterprise resuelva `opus` a Opus 5.5 se confirma con el campo `model` del primer `init` de stream-json |
 | `claude.cheap` | `claude --model haiku` | Documentado |
-| `agy.neon` | `agy --model gemini-4-neon-<effort>` (slugs `-low/-medium/-high/-xhigh`; hay que usar el slug completo) | Documentado. **agy no conoce los alias cortos `neon` ni `hydrogen`**: Maestro los traduce. Desde la 1.3.4, el ID base sin `--effort` usa el nivel por defecto. Hay que confirmar con `agy models` en cada PC qué slugs habilita el plan |
-| `agy.hydrogen` | `agy --model gemini-4-hydrogen-<effort>` | Igual que el anterior |
+| `agy.neon` | `agy --model gemini-4-neon-xhigh` | **Confirmado** con `agy models` en la PC del laburo |
+| `agy.hydrogen` | `agy --model gemini-4-hydrogen-medium` | **Confirmado** con `agy models` en la PC del laburo |
+
+Lo que devolvió `agy models` en la PC del laburo (agy 1.5.11, 26/11):
+- Neon: `gemini-4-neon-{low,medium,high,xhigh}`.
+- Hydrogen: `gemini-4-hydrogen-{low,medium,high,xhigh}`.
+- También aparecen Carbon, Argon, Orchestrator, Gemini 3.8 Flash, `claude-opus-5-5-*`, `claude-sonnet-5-5-*` y `gpt-oss-120b-medium`, que Maestro no usa.
+- En casa falta correrlo; el `probe` lo valida.
+
+Flags confirmados con `agy --help` (1.5.11):
+- Ejecución: `-p/--print`, `--model`, `--effort (low|medium|high|xhigh|max)`, `--output-format (text|json|stream-json)`, `--input-format stream-json`, `--print-timeout` y `--mode (accept-edits|auto|plan)`.
+- Sesiones: `--conversation <id>` (resume) y `-c/--continue`.
+- **Regla de Maestro:** pasa el **slug con el effort incluido** y **no** agrega `--effort`, porque según la documentación agy rechaza un slug con effort combinado con un `--effort` distinto.
+- **Nunca** usa `-c/--continue`: retoma "la conversación más reciente", que podría ser la sesión interactiva de Nico. Solo usa `--conversation <id>` con IDs que el mismo Maestro creó y registró.
+- **Nunca** usa `--dangerously-skip-permissions`.
+- Usa `--print-timeout` como timeout duro por paso.
 
 - En modo `-p`, un slug desconocido **falla con exit ≠ 0** en vez de usar otro modelo en silencio. Maestro lo toma como `ADAPTER_UNSUPPORTED`, no como falta de cupo.
 - `probe` corre `agy models` (no consume prompts) y valida que los slugs configurados existan antes de arrancar un workflow.
 - `--model` aplica solo a esa ejecución. Maestro nunca usa `/model`, porque cambiaría el default persistente de la sesión interactiva de Nico.
 - Fuentes: code.claude.com/docs/en/model-config, antigravity.google/docs/cli/headless y /cli/reference.
 
-#### 4.2 Fan-out seguro de agy (propuesta, **decisión abierta**)
+#### 4.2 Fan-out seguro de agy (**decidido por Nico, t248u: hasta 3**)
 
-La regla vigente "nunca un segundo proceso agy" nació para no pisar la sesión interactiva de Nico. La propuesta para el fan-out:
+La regla "nunca un segundo proceso agy" nació para no pisar la sesión interactiva de Nico. Nico la actualizó: Maestro puede correr hasta 3 agy headless propios, con estas garantías:
 
 1. **Procesos propios de Maestro:** cada worker es un `agy -p` headless que Maestro lanza en su propio grupo de procesos, con PID registrado en el event log. Maestro **nunca** se adjunta, envía teclas ni mata nada fuera de sus PIDs, y en particular **no toca la sesión interactiva de Nico en tmux `0:1`**.
 2. **Un worktree por worker:** `git worktree add .maestro/wt/<job>/<n> -b maestro/<ticket>/<n>`. Ningún worker escribe en el árbol de Nico ni en el de otro worker.
-3. **Tope configurable:** `agy.max_procs` (propuesta: 3 por defecto) más un `max_fanout` por paso. Cuando el CLI informa cupo agotado, el fan-out baja a serie y no reintenta en paralelo.
+3. **Tope:** `agy.max_procs: 3` (decidido), que **incluye** cualquier fallback Neon activo, más un `max` por paso. Cuando el CLI informa cupo agotado, el fan-out baja a serie y no reintenta en paralelo.
 4. **Subtareas disjuntas:** la spec de Claude declara un `files:` por subtarea. Antes de lanzar, Maestro valida que los conjuntos no se solapen; si se solapan, corre esas subtareas en serie.
 5. **Merge determinista:** un script aplica los commits de cada worktree sobre la rama del ticket. Si hay un conflicto, un único worker Neon lo resuelve con solo el diff del conflicto, y después corren los tests y la review de Claude.
 6. **Limpieza:** se borran los worktrees y ramas `maestro/*` al cerrar el job, y nunca otras ramas.
-7. **Estado compartido de agy:** hay que verificar en el spike que varios `agy -p` concurrentes no se pisan la config, la caché ni el login, y no rompen la sesión interactiva. Si no es seguro, el fan-out queda en serie.
+7. **Estado compartido de agy:** igual hay que verificar en el spike, en una carpeta de prueba, que 3 `agy -p` concurrentes no se pisan la config, la caché ni el login, y no rompen la sesión interactiva. Si falla, el fan-out baja a serie automáticamente y Maestro avisa.
+8. **Nunca `-c/--continue`** (ver §4.1).
 4. **Memoria compartida.** Al iniciar un job lee 1 o 2 entradas de Notion del proyecto o ticket. Al cerrar escribe un checkpoint (decisiones, estado, blockers, próximo paso). mem0 o graphiti son opcionales y quedan detrás de una interfaz `MemoryStore`, por si Notion se queda corto.
 5. **Capa de tools/MCP.** La usan los pasos script directamente (Jira, GitHub vía `gh`, Notion, `aws --profile my-aws-profile` solo lectura), sin pasar por un LLM. Los agentes reciben solo los MCP que el paso declara (por ejemplo context7 en `implement`).
 6. **Event log.** SQLite append-only por perfil: cada evento de proceso, tokens informados, diffs (hash), comandos con su exit code y aprobaciones. Alimenta la TUI, el replay y las métricas. No guarda secretos ni conversaciones completas.
@@ -128,7 +143,7 @@ La regla vigente "nunca un segundo proceso agy" nació para no pisar la sesión 
 | Ruteo a modelo barato | Los roles `summarize`, `classify` y `commit-msg` usan el modelo más chico de la suscripción (`claude.cheap` = `haiku`) | |
 | Modelo top solo donde importa | `claude.top` solo en `spec` y `review`, y la review recibe solo el diff. La implementación usa Neon y las subtareas Hydrogen | |
 | Fan-out con contexto mínimo | Cada worker Hydrogen recibe **solo su subtarea**, sus `files:` y los contratos o interfaces que toca, no la spec entera. El merge y la review ven solo el diff combinado | Tres subtareas de unos 3k de contexto cada una, en lugar de un implementador con 15k o más |
-| `--effort` por paso | `effort: low/medium/high` en el YAML; por defecto `medium` en los workers y `high` solo si la spec lo marca | |
+| Effort por rol | Decidido: Neon `xhigh` (implementación y fallback de specs y reviews), Hydrogen `medium` (subtareas del fan-out). Va en el slug, así que el YAML solo elige el alias | |
 | Caché | Clave = hash del input empaquetado, el modelo y la versión del prompt. Si se repite, se reutiliza la salida | Volver a correr un workflow después de un fallo de test no repite la pre-spec |
 | Reanudar la sesión | `--resume` del mismo CLI dentro de un mismo rol. Al cambiar de agente se pasa el checkpoint, no el transcript | |
 | Presupuesto por paso | `budget: {tokens, turns, minutes}`. Al pasarse, el paso se corta y queda `blocked`, sin reintentos infinitos (1 reparación por defecto) | |
@@ -161,7 +176,7 @@ steps:
     out: memory.md
 
   - id: prespec
-    role: spec                            # → claude
+    role: spec                            # → claude opus; sin cupo → ntfy + agy neon xhigh
     skill: app-workflow-def/spec
     context: [ticket.json, memory.md, repo:CLAUDE.md]
     budget: { tokens: 40000 }
@@ -176,11 +191,10 @@ steps:
 
   - id: implement
     when: ${prespec.parallelizable} == false
-    role: implement                       # → agy · models.agy.neon
+    role: implement                       # → agy · gemini-4-neon-xhigh
     skill: app-workflow-def/implement
     context: [pre-spec.md]
     mcp: [context7]
-    effort: medium
     budget: { tokens: 120000, turns: 40 }
     out: handoff.json
 
@@ -188,13 +202,12 @@ steps:
     when: ${prespec.parallelizable} == true
     fanout:
       from: pre-spec.md#subtasks          # la spec de Claude lista subtareas con sus files:
-      max: 3                              # tope; requiere agy.max_procs ≥ 3 (decisión abierta)
+      max: 3                              # = agy.max_procs (decidido)
       require_disjoint_files: true        # si se solapan, corre en serie
       worktree: .maestro/wt/${job}/${i}
     step:
-      role: fanout-worker                 # → agy · models.agy.hydrogen
+      role: fanout-worker                 # → agy · gemini-4-hydrogen-medium
       context: [subtask:${i}, files:${subtask.files}, contracts]
-      effort: medium
       budget: { tokens: 40000, turns: 20 }
       out: handoff-${i}.json
 
@@ -208,7 +221,7 @@ steps:
     on_fail: { retry_with: implement, max: 1, context: [diff, test_failures:trim(200)] }
 
   - id: review
-    role: review                          # → claude
+    role: review                          # → claude opus; sin cupo → ntfy + agy neon xhigh
     skill: app-workflow-def/review
     context: [pre-spec.md, diff, handoff.json]
     budget: { tokens: 30000 }
@@ -229,19 +242,23 @@ Router (`profiles/work/router.yaml`):
 
 ```yaml
 models:                           # alias de Maestro → modelo real (editable sin recompilar)
-  claude.top:    opus             # alternativa: fable, solo si no consume usage credits
+  claude.top:    opus                        # decidido (t248u)
   claude.cheap:  haiku
-  agy.neon:      gemini-4-neon    # ID base; validado con `agy models` en probe
-  agy.hydrogen:  gemini-4-hydrogen
+  agy.neon:      gemini-4-neon-xhigh         # confirmado con `agy models` (agy 1.5.11)
+  agy.hydrogen:  gemini-4-hydrogen-medium    # confirmado con `agy models` (agy 1.5.11)
 roles:
-  spec:          [claude@claude.top]
-  review:        [claude@claude.top]
-  implement:     [agy@agy.neon, grok]        # grok solo como fallback
-  fanout-worker: [agy@agy.hydrogen]          # sin fallback: si no hay cupo, a serie o blocked
+  spec:          [claude@claude.top, agy@agy.neon]   # fallback decidido
+  review:        [claude@claude.top, agy@agy.neon]   # fallback decidido
+  implement:     [agy@agy.neon, grok]                # grok solo como fallback
+  fanout-worker: [agy@agy.hydrogen]                  # sin fallback: si no hay cupo, a serie o blocked
   summarize:     [claude@claude.cheap]
 limits:
-  agy: { max_procs: 1 }           # 1 hasta que Nico apruebe el fan-out paralelo (propuesta: 3)
+  agy: { max_procs: 3 }           # decidido (t248u); cuenta solo procesos lanzados por Maestro
   never_touch: ["tmux:0:1"]       # sesión interactiva de agy de Nico
+  agy_forbidden_flags: ["-c", "--continue", "--dangerously-skip-permissions"]
+on_fallback:
+  notify: { via: ntfy, topic: "${profile}-maestro", priority: high,
+            message: "Claude sin cupo en ${step}: paso a agy Neon xhigh" }
 fallback_on: [QUOTA_EXHAUSTED]    # nunca AUTH_REQUIRED / POLICY_DENIED / NETWORK / ADAPTER_UNSUPPORTED
 ```
 
@@ -358,18 +375,18 @@ Pre-alfa. Ver docs/architecture.md y docs/decisions/.
 5. ¿mem0 o graphiti desde el MVP, o solo Notion al principio? Recomendado: solo Notion.
 6. ¿Relación con Cover? Recomendado: Cover pasa a enviar jobs a Maestro (`submit/status`) en lugar de lanzar Claude por su cuenta.
 7. ¿agy (y Grok Build, si se usa) expone el cupo y un error de cupo inequívoco? Se define en el spike.
-8. **Fan-out paralelo vs la regla "nunca un segundo proceso agy":** ¿Nico autoriza varios `agy -p` headless propios de Maestro (tope propuesto: 3, cada uno en su worktree, sin tocar la sesión interactiva tmux `0:1`)? ¿O se mantiene un solo agy y el fan-out corre en serie? Mientras no decida, el default es serie.
-9. **Modelo top de Claude:** ¿`opus` (default, dentro del cupo) o `fable` (más capaz, pero puede consumir usage credits según el plan)? ¿El Enterprise laboral habilita Fable?
-10. **Effort por defecto** de Neon y Hydrogen (`medium`?) y qué slugs exactos devuelve `agy models` en cada PC y plan.
-11. **Fallback de specs y reviews** si Claude se queda sin cupo: ¿esperar a que se renueve (`blocked`), usar agy Neon con aviso, o Grok? Propuesta: `blocked` con aviso por ntfy, para no bajar la calidad de la review.
+8. ~~Fan-out paralelo vs "un solo agy"~~ → **Decidido (t248u):** hasta 3 agy headless propios de Maestro, cada uno en su worktree, sin tocar tmux `0:1` ni sesiones interactivas.
+9. ~~Modelo top de Claude~~ → **Decidido:** `opus`.
+10. ~~Effort de Neon y Hydrogen~~ → **Decidido:** Neon `xhigh` (`gemini-4-neon-xhigh`), Hydrogen `medium` (`gemini-4-hydrogen-medium`). Los slugs están confirmados en la PC del laburo; en casa los valida el `probe`.
+11. ~~Fallback de specs y reviews sin cupo de Claude~~ → **Decidido:** aviso al celu por ntfy y el paso pasa a agy Neon xhigh.
 
 ## 11. Plan por fases (MVP)
 
-- **Fase 0, spike (sin repo de producto):** correr `agy models` en las dos PCs, probar concurrencia de `agy -p` en una carpeta de prueba (sin tocar tmux 0:1) y grabar fixtures de stream-json de los CLI (éxito, error de permisos, cupo, cancelación), confirmar los flags headless y resume, y verificar que se pueden mantener los permisos nativos. Entregable: `docs/adapters.md`.
+- **Fase 0, spike (sin repo de producto):** `agy models` ya se corrió en la PC del laburo (falta en casa), probar concurrencia de `agy -p` en una carpeta de prueba (sin tocar tmux 0:1) y grabar fixtures de stream-json de los CLI (éxito, error de permisos, cupo, cancelación), confirmar los flags headless y resume, y verificar que se pueden mantener los permisos nativos. Entregable: `docs/adapters.md`.
 - **Fase 1, núcleo:** crear el repo, `maestro-core/store/engine` con un executor falso, parser YAML con validación y tests verdes (TDD).
 - **Fase 2, un agente:** adaptador Claude, supervisor y una TUI mínima (agentes, progreso, log, aprobaciones). Workflow `ticket-to-pr` hasta la pre-spec en modo acompañado.
 - **Fase 3, ruteo:** adaptador agy (Neon), router agente@modelo con fallback por cupo, panel de tokens. Grok como adaptador opcional.
-- **Fase 3b, fan-out:** worktrees, workers Hydrogen, merge determinista; en serie hasta que Nico decida el punto 8, y en paralelo solo después de aprobarlo y de verificar la concurrencia en el spike.
+- **Fase 3b, fan-out:** worktrees, hasta 3 workers Hydrogen en paralelo (aprobado) después de verificar la concurrencia en el spike, y merge determinista.
 - **Fase 4, ahorro:** caché, context packer, presupuestos, recorte de logs y medición frente a la línea base.
 - **Fase 5, perfiles y remoto:** perfil personal en casa, cliente remoto SSH para work, ntfy y tema final.
 
@@ -378,8 +395,8 @@ Pre-alfa. Ver docs/architecture.md y docs/decisions/.
 1. ¿`maestro --profile work` arranca la TUI y muestra el estado de claude y agy (y grok si está habilitado) sin lanzar ningún prompt?
 2. ¿Un workflow YAML con un error de esquema se rechaza antes de ejecutar cualquier paso?
 3. ¿Un paso `run:` se ejecuta sin invocar ningún LLM y queda registrado en el event log con su exit code?
-4. ¿El workflow `ticket-to-pr` sobre un ticket de prueba produce la pre-spec con Claude `claude.top`, la implementación con agy Neon y la review con Claude `claude.top`?
-5. ¿Ante un `QUOTA_EXHAUSTED` confirmado, el router aplica el fallback configurado para ese rol (por ejemplo agy Neon → Grok en `implement`) y le pasa el checkpoint en lugar del transcript?
+4. ¿El workflow `ticket-to-pr` sobre un ticket de prueba produce la pre-spec con Claude `opus`, la implementación con `gemini-4-neon-xhigh` y la review con Claude `opus`?
+5. ¿Ante un `QUOTA_EXHAUSTED` confirmado de Claude en `spec` o `review`, Maestro manda un ntfy de prioridad alta al celu de Nico y el paso continúa en `gemini-4-neon-xhigh` con el checkpoint en lugar del transcript?
 6. ¿Un error de auth, red o permisos **no** dispara el fallback a otro agente?
 7. ¿Maestro nunca tiene más procesos agy propios vivos que `agy.max_procs`, incluso si dos workflows lo piden?
 8. ¿Cuando un CLI pide un permiso, el paso queda en `waiting_approval` y aparece en el panel de aprobaciones sin que Maestro lo apruebe solo?
@@ -396,10 +413,14 @@ Pre-alfa. Ver docs/architecture.md y docs/decisions/.
 19. ¿Cambiar `claude.top` o `agy.neon` en `router.yaml` cambia el modelo usado sin recompilar?
 20. ¿Cada ejecución de agy registra en el event log el `model` que informa el evento `init`, y coincide con el slug configurado?
 21. ¿Un slug de modelo inexistente hace fallar el `probe` antes de arrancar el workflow, sin caer en otro modelo?
-22. ¿Con `agy.max_procs = 1` el fan-out corre las subtareas en serie y termina igual?
+22. ¿Con `agy.max_procs: 3`, un fan-out de 5 subtareas nunca tiene más de 3 agy de Maestro vivos y termina las 5?
 23. ¿Cada worker del fan-out escribe solo en su propio worktree `.maestro/wt/<job>/<n>`?
 24. ¿Maestro nunca envía teclas, se adjunta ni mata la sesión tmux `0:1` ni ningún proceso agy que no lanzó él?
 25. ¿Dos subtareas con `files:` solapados corren en serie y no en paralelo?
 26. ¿Después del merge, los worktrees y ramas `maestro/*` del job se borran y ninguna otra rama se toca?
 27. ¿Un paso Claude que pediría consumir usage credits falla con `PAID_API_REQUIRED` en lugar de continuar?
-28. ¿Ningún comando agy lanzado contiene `--dangerously-skip-permissions` ni `/model`?
+28. ¿Ningún comando agy lanzado contiene `--dangerously-skip-permissions`, `-c`, `--continue` ni `/model`?
+29. ¿Los workers del fan-out se lanzan con `gemini-4-hydrogen-medium`, y el `model` del evento `init` lo confirma?
+30. ¿Un resume de agy usa solo `--conversation <id>` con un ID que Maestro creó y registró?
+31. ¿Si falla la prueba de concurrencia de 3 agy, el fan-out baja a serie y avisa por ntfy?
+32. ¿El aviso por ntfy del fallback llega al tópico del perfil activo y nunca al del otro perfil?
