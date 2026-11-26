@@ -1,11 +1,19 @@
 # Adapters de Maestro (`claude` y `agy`)
 
-Este documento describe el contrato de `maestro-adapters` para invocar y parsear los CLIs headless de **Claude Code** y **agy** en la Fase 1.
+Este documento describe el contrato de `maestro-adapters` para invocar y parsear los CLIs headless de **Claude Code** y **agy** (Fase 1 y Fase 2).
 
 ## 1. Contrato común (`maestro_adapters::contract`)
 
 - `Invocation`: describe el prompt, `model_slug`, `max_turns`, `timeout`, `resume`, `mcp_config`, `allowed_tools`, `permission_mode` y `cwd`.
 - `CommandSpec`: programa, argumentos, `stdin` opcional, `cwd`, índice del prompt en `args` (para redacción SHA-256 en logs) y `hard_timeout`.
+- `AgentEvent`:
+  - `Init { model, external_session_id, permission_mode, api_key_source }`
+  - `TextDelta(String)`: **nunca** se persiste en el event log.
+  - `Usage(TokenUsage)`
+  - `Quota(QuotaSnapshot)`
+  - `Activity(String)`: resumen seguro de uso de herramientas (≤120 caracteres, sin argumentos ni `tool_input`).
+  - `Turns(u32)`: cantidad de turnos reportada por `result.num_turns`.
+  - `Finished`
 - `Adapter`:
   - `build_command(&self, inv, sessions) -> Result<CommandSpec>`: construye la invocación y ejecuta `assert_no_forbidden` antes de devolverla.
   - `new_parser(&self, requested_model) -> Box<dyn StreamParser>`: crea un parser NDJSON por ejecución.
@@ -19,24 +27,29 @@ Este documento describe el contrato de `maestro-adapters` para invocar y parsear
   ```
   claude -p --output-format stream-json --verbose --model <slug> [--max-turns N] \
     --strict-mcp-config --mcp-config <path> [--resume <id>] \
-    [--allowedTools <t1,t2,...>] [--permission-mode default|acceptEdits|plan]
+    [--allowedTools <t1,t2,...>] --permission-mode default|plan
   ```
   El prompt se envía por **stdin** (`prompt_arg_index = None`).
-- **Verificación de stdin:** Prompt por stdin verificado el 26/11/2026 con Claude Code 2.1.332: echo ... | claude -p --output-format stream-json --verbose --model opus --strict-mcp-config ... → exit 0, result OK, is_error false.
+- **Verificación de stdin:** Prompt por stdin verificado el 26/11/2026 con Claude Code 2.1.332: `echo ... | claude -p --output-format stream-json --verbose --model opus --strict-mcp-config ...` → exit 0, result OK, `is_error: false`.
 - **Invariantes de seguridad:**
   - `mcp_config == None` → `POLICY_DENIED`.
   - `--strict-mcp-config` se emite siempre.
-  - `--permission-mode bypassPermissions` o cualquier valor distinto de `default | acceptEdits | plan` → `POLICY_DENIED`.
+  - `--permission-mode` usa `default` si no se especifica; en Fase 2 solo se admiten `default | plan`. `acceptEdits`, `bypassPermissions` y cualquier otro valor → `POLICY_DENIED`.
+  - `--allowedTools` rechaza con `POLICY_DENIED` los valores vacíos, `*`, `Bash`, `Bash(*)` y cualquier valor que contenga `bypass` (se permiten herramientas acotadas como `Bash(cargo test:*)`).
   - `--resume <id>` solo se permite si `SessionRegistry::is_recorded(AgentKind::Claude, id)` es `true` (en caso contrario `POLICY_DENIED`).
-- **Mapeo de salida (en orden de prioridad):**
+- **Eventos de streaming (Fase 2):**
+  - Cada bloque `assistant.message.content[].type == "tool_use"` emite `Activity("tool <name>")` (sin `input`).
+  - `result.num_turns` emite `Turns(n)`.
+  - `result.permission_denials[]` extrae únicamente `tool_name` (nunca serializa `tool_input`).
+- **Mapeo de salida (en orden de prioridad, decisión D7):**
   1. `Timeout` / `Cancelled` si el supervisor cortó la ejecución.
   2. `init.apiKeySource` presente y distinto de `"none"` → `PAID_API_REQUIRED`.
   3. Stream sin evento `result` o con alguna línea JSON inválida → `OUTPUT_INVALID`.
-  4. `exit == 0 && result.is_error == false` → `Success` (no se usa `subtype`).
-  5. `api_error_status == 404` → `ADAPTER_UNSUPPORTED`.
-  6. `api_error_status == 429` o último `rate_limit_event.rate_limit_info.status != "allowed"` → `QUOTA_EXHAUSTED`.
-  7. `api_error_status ∈ {401, 403}` → `AUTH_REQUIRED`.
-  8. `permission_denials` no vacío → `POLICY_DENIED`.
+  4. `permission_denials` no vacío → `POLICY_DENIED` (**antes** que el éxito, incluso si `exit == 0 && !is_error`; modifica 0001 §6.1).
+  5. `exit == 0 && result.is_error == false` → `Success` (no se usa `subtype`).
+  6. `api_error_status == 404` → `ADAPTER_UNSUPPORTED`.
+  7. `api_error_status == 429` o último `rate_limit_event.rate_limit_info.status != "allowed"` → `QUOTA_EXHAUSTED`.
+  8. `api_error_status ∈ {401, 403}` → `AUTH_REQUIRED`.
   9. Resto → `UNKNOWN`.
 
 ## 3. agy (`AgyAdapter`)
@@ -51,13 +64,16 @@ Este documento describe el contrato de `maestro-adapters` para invocar y parsear
   - Nunca se emiten `--effort` (el effort va incluido en el slug del modelo) ni `--mode`.
   - Un prompt que comience con `/model` (tras `trim_start()`) → `POLICY_DENIED`.
   - `--conversation <id>` solo se permite si `SessionRegistry::is_recorded(AgentKind::Agy, id)` es `true`.
+- **Eventos de streaming (Fase 2):**
+  - Cada `step_update` con `step_type == "tool"` emite `Activity("<tool_name> <state>")` (sin parámetros).
+  - `result.num_turns` emite `Turns(n)`.
 - **Mapeo de salida (fail-closed):**
   1. `Timeout` / `Cancelled` del supervisor.
   2. Stream sin `result` o con JSON inválido → `OUTPUT_INVALID`.
-  3. `result.denied_actions` no vacío → `POLICY_DENIED` (incluso cuando `exit == 0` y `result.status == "SUCCESS"`, p. ej. auto-denegación de `run_command` en modo headless; se registran en `permission_denials`).
+  3. `result.denied_actions` no vacío → `POLICY_DENIED` (incluso cuando `exit == 0` y `result.status == "SUCCESS"`, p. ej. auto-denegación de `run_command` en modo headless; se registran en `permission_denials` sin exponer parámetros).
   4. `exit == 0 && result.status == "SUCCESS"` → `Success` **solo si** `init.init.model == requested_model`; si difiere → `ADAPTER_UNSUPPORTED`.
   5. `result.status == "ERROR"` y `result.error` empieza con `"invalid model selection"` → `ADAPTER_UNSUPPORTED`.
-  6. Cualquier otro caso → `UNKNOWN` (en Fase 1 nunca se infiere `QUOTA_EXHAUSTED` para agy).
+  6. Cualquier otro caso → `UNKNOWN` (en Fase 2 nunca se infiere `QUOTA_EXHAUSTED` para agy).
 
 ## 4. Tokens prohibidos (`assert_no_forbidden`)
 
@@ -67,4 +83,4 @@ Se rechazan con `POLICY_DENIED` tanto en el builder como en el supervisor antes 
 
 ## 5. Fixtures y manifest (`tests/fixtures/manifest.toml`)
 
-Todos los tests de `maestro-adapters` corren sin red y sin binarios externos usando `tests/fixtures/manifest.toml`. Los 15 archivos reales de `tests/fixtures/{claude,agy}/` son de solo lectura; los casos de error no observados en Fase 0 viven en `tests/fixtures/synthetic/{claude,agy}/` con `synthetic = true`.
+Todos los tests de `maestro-adapters` y `maestro-supervisor` corren sin red y sin binarios externos usando `tests/fixtures/manifest.toml`. Los archivos reales de `tests/fixtures/{claude,agy}/` son de solo lectura; los casos sintéticos (incluyendo `synthetic/claude/permission-denied.jsonl` y `synthetic/claude/tool-activity.jsonl`) viven en `tests/fixtures/synthetic/{claude,agy}/` con `synthetic = true`.

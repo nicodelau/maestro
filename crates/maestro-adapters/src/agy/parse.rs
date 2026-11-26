@@ -4,7 +4,7 @@ use maestro_core::{
 };
 use serde_json::Value;
 
-use crate::contract::{AgentEvent, StreamParser};
+use crate::contract::{truncate_activity, AgentEvent, StreamParser};
 
 #[derive(Debug)]
 pub struct AgyStreamParser {
@@ -101,6 +101,32 @@ impl StreamParser for AgyStreamParser {
                     .and_then(Value::as_str);
                 self.capture_conversation_id(conv_id);
 
+                if value
+                    .pointer("/step_update/step_type")
+                    .and_then(Value::as_str)
+                    == Some("tool")
+                {
+                    let tool_name = value
+                        .pointer("/step_update/tool_name")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            value
+                                .pointer("/step_update/tool_info/name")
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("tool");
+                    let state = value
+                        .pointer("/step_update/state")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("UNKNOWN");
+                    let activity = truncate_activity(&format!("{tool_name} {state}"));
+                    events.push(AgentEvent::Activity(activity));
+                }
+
                 if let Some(delta) = value
                     .pointer("/step_update/text_delta")
                     .and_then(Value::as_str)
@@ -133,6 +159,12 @@ impl StreamParser for AgyStreamParser {
                         let usage = parse_agy_usage(usage_obj);
                         self.usage = usage;
                         events.push(AgentEvent::Usage(usage));
+                    }
+
+                    if let Some(turns) = res.get("num_turns").and_then(Value::as_u64) {
+                        if let Ok(n) = u32::try_from(turns) {
+                            events.push(AgentEvent::Turns(n));
+                        }
                     }
 
                     if let Some(denied) = res.get("denied_actions").and_then(Value::as_array) {
@@ -273,6 +305,6 @@ fn format_denied_action(item: &Value) -> String {
         }
         (Some(action), _) if !action.is_empty() => action.to_string(),
         (_, Some(display)) if !display.is_empty() => display.to_string(),
-        _ => item.to_string(),
+        _ => "unknown".to_string(),
     }
 }

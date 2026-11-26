@@ -28,6 +28,12 @@ pub struct CommandSpec {
     pub hard_timeout: Duration,
 }
 
+pub const ACTIVITY_MAX_CHARS: usize = 120;
+
+pub fn truncate_activity(text: &str) -> String {
+    text.chars().take(ACTIVITY_MAX_CHARS).collect()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
     Init {
@@ -39,6 +45,8 @@ pub enum AgentEvent {
     TextDelta(String),
     Usage(TokenUsage),
     Quota(QuotaSnapshot),
+    Activity(String),
+    Turns(u32),
     Finished,
 }
 

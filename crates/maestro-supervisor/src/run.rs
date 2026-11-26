@@ -13,6 +13,10 @@ use crate::executor::Executor;
 use crate::guard::pre_spawn_check;
 use crate::mcp::{write_step_mcp_config, McpCatalog};
 use crate::permits::{AgyPermit, AgyPermits, ClaudePermit, ClaudePermits};
+use crate::policy::{billable_tokens, LlmPolicy, StepReport};
+use crate::slots::{ProcessSlots, SlotGuard};
+
+const MAX_ACTIVITY_LOG_LINES: usize = 200;
 
 /// Computes the hard deadline for a step: `agy` adds `agy_grace` to `--print-timeout`.
 pub fn effective_hard_timeout(
@@ -65,6 +69,7 @@ pub struct Supervisor {
     guard: ProfileGuard,
     agy_permits: Arc<AgyPermits>,
     claude_permits: Arc<ClaudePermits>,
+    slots: Option<Arc<ProcessSlots>>,
     mcp_catalog: McpCatalog,
     state_dir: PathBuf,
     grace: Duration,
@@ -91,6 +96,7 @@ impl Supervisor {
             guard,
             agy_permits,
             claude_permits,
+            slots: None,
             mcp_catalog,
             state_dir,
             grace: config.grace,
@@ -98,8 +104,26 @@ impl Supervisor {
         }
     }
 
-    /// Runs a single step to completion, enforcing permits, guards, timeouts, and cancellation.
+    /// Attaches cross-process [`ProcessSlots`] lock enforcement to this supervisor.
+    pub fn with_slots(mut self, slots: Arc<ProcessSlots>) -> Self {
+        self.slots = Some(slots);
+        self
+    }
+
+    /// Runs a single step with default Phase 1 policy (compatibility wrapper over [`Self::run_step_with`]).
     pub async fn run_step(&self, req: StepRun, cancel: CancellationToken) -> ExecutionResult {
+        self.run_step_with(req, LlmPolicy::default(), cancel)
+            .await
+            .result
+    }
+
+    /// Runs a single step under [`LlmPolicy`], enforcing permits, slots, guards, budgets, and cancellation.
+    pub async fn run_step_with(
+        &self,
+        req: StepRun,
+        policy: LlmPolicy,
+        cancel: CancellationToken,
+    ) -> StepReport {
         let start = Instant::now();
         let agent = req.adapter.kind();
         let mut append_error: Option<MaestroError> = None;
@@ -112,7 +136,19 @@ impl Supervisor {
                 } else {
                     ExitStatusInfo::default()
                 };
-                return self.finish_pre_spawn_error(&req, agent, err, exit, start);
+                return self.pre_spawn_report(&req, agent, err, exit, start);
+            }
+        };
+
+        let _slot = match self.acquire_slot(agent, &req.project, &cancel).await {
+            Ok(s) => s,
+            Err(err) => {
+                let exit = if err.code == ErrorCode::Cancelled {
+                    ExitStatusInfo::cancelled()
+                } else {
+                    ExitStatusInfo::default()
+                };
+                return self.pre_spawn_report(&req, agent, err, exit, start);
             }
         };
 
@@ -127,7 +163,7 @@ impl Supervisor {
             ) {
                 Ok(path) => Some(path),
                 Err(err) => {
-                    return self.finish_pre_spawn_error(
+                    return self.pre_spawn_report(
                         &req,
                         agent,
                         err,
@@ -151,12 +187,12 @@ impl Supervisor {
                 None
             }
             AgentKind::Grok => {
-                return self.finish_pre_spawn_error(
+                return self.pre_spawn_report(
                     &req,
                     agent,
                     MaestroError::new(
                         ErrorCode::AdapterUnsupported,
-                        "grok adapter is not supported in phase 1",
+                        "grok adapter is not supported",
                     ),
                     ExitStatusInfo::default(),
                     start,
@@ -164,28 +200,31 @@ impl Supervisor {
             }
         };
 
+        let (max_turns, allowed_tools, permission_mode) = match agent {
+            AgentKind::Claude => (
+                policy.max_turns,
+                policy.allowed_tools.as_slice(),
+                Some(policy.permission_mode.as_str()),
+            ),
+            AgentKind::Agy | AgentKind::Grok => (None, &[][..], None),
+        };
+
         let inv = Invocation {
             prompt: &req.prompt,
             model_slug: &req.model_slug,
-            max_turns: None,
+            max_turns,
             timeout: req.timeout,
             resume: req.resume.as_deref(),
             mcp_config: mcp_config.as_deref(),
-            allowed_tools: &[],
-            permission_mode: None,
+            allowed_tools,
+            permission_mode,
             cwd: &req.cwd,
         };
 
         let mut spec = match req.adapter.build_command(&inv, self.sessions.as_ref()) {
             Ok(spec) => spec,
             Err(err) => {
-                return self.finish_pre_spawn_error(
-                    &req,
-                    agent,
-                    err,
-                    ExitStatusInfo::default(),
-                    start,
-                );
+                return self.pre_spawn_report(&req, agent, err, ExitStatusInfo::default(), start);
             }
         };
 
@@ -193,19 +232,13 @@ impl Supervisor {
             effective_hard_timeout(agent, req.timeout, self.agy_print_timeout_grace);
 
         if let Err(err) = pre_spawn_check(&self.guard, agent, &spec) {
-            return self.finish_pre_spawn_error(&req, agent, err, ExitStatusInfo::default(), start);
+            return self.pre_spawn_report(&req, agent, err, ExitStatusInfo::default(), start);
         }
 
         let mut proc = match self.executor.spawn(&spec).await {
             Ok(p) => p,
             Err(err) => {
-                return self.finish_pre_spawn_error(
-                    &req,
-                    agent,
-                    err,
-                    ExitStatusInfo::default(),
-                    start,
-                );
+                return self.pre_spawn_report(&req, agent, err, ExitStatusInfo::default(), start);
             }
         };
 
@@ -237,21 +270,25 @@ impl Supervisor {
                     exit_code: exit.code,
                 },
             );
-            return ExecutionResult {
-                agent,
-                outcome,
-                exit,
-                model_reported: None,
-                external_session_id: None,
-                permission_mode: None,
-                response_text: None,
-                usage: TokenUsage::default(),
-                quota: None,
-                permission_denials: Vec::new(),
-                list_price_equivalent_usd: None,
-                duration_ms,
-                stderr_tail,
-                error_detail: Some(format!("failed to append ProcessSpawned event: {err}")),
+            return StepReport {
+                result: ExecutionResult {
+                    agent,
+                    outcome,
+                    exit,
+                    model_reported: None,
+                    external_session_id: None,
+                    permission_mode: None,
+                    response_text: None,
+                    usage: TokenUsage::default(),
+                    quota: None,
+                    permission_denials: Vec::new(),
+                    list_price_equivalent_usd: None,
+                    duration_ms,
+                    stderr_tail,
+                    error_detail: Some(format!("failed to append ProcessSpawned event: {err}")),
+                },
+                turns: None,
+                budget_exceeded: false,
             };
         }
 
@@ -262,6 +299,10 @@ impl Supervisor {
         let mut timed_out = false;
         let mut cancelled = false;
         let mut paid_api_detected = false;
+        let mut budget_exceeded = false;
+        let mut billable_used: u64 = 0;
+        let mut observed_turns: Option<u32> = None;
+        let mut activity_log_lines: usize = 0;
 
         loop {
             tokio::select! {
@@ -305,12 +346,33 @@ impl Supervisor {
                                         }
                                     }
                                     AgentEvent::TextDelta(_) => {}
+                                    AgentEvent::Activity(text) => {
+                                        if activity_log_lines < MAX_ACTIVITY_LOG_LINES {
+                                            activity_log_lines += 1;
+                                            self.record_emit_error(
+                                                &req,
+                                                Event::log_line(Some(agent), text),
+                                                &mut append_error,
+                                            );
+                                        }
+                                    }
+                                    AgentEvent::Turns(turns) => {
+                                        observed_turns = Some(turns);
+                                    }
                                     AgentEvent::Usage(usage) => {
                                         self.record_emit_error(
                                             &req,
                                             Event::TokenUsage { agent, usage },
                                             &mut append_error,
                                         );
+                                        billable_used =
+                                            billable_used.saturating_add(billable_tokens(&usage));
+                                        if policy
+                                            .budget_tokens
+                                            .is_some_and(|limit| billable_used > limit)
+                                        {
+                                            budget_exceeded = true;
+                                        }
                                     }
                                     AgentEvent::Quota(quota) => {
                                         self.record_emit_error(
@@ -322,7 +384,7 @@ impl Supervisor {
                                     AgentEvent::Finished => {}
                                 }
                             }
-                            if paid_api_detected {
+                            if paid_api_detected || budget_exceeded {
                                 break;
                             }
                         }
@@ -340,7 +402,7 @@ impl Supervisor {
             let mut info = proc.terminate(self.grace).await;
             info.cancelled = true;
             info
-        } else if paid_api_detected {
+        } else if paid_api_detected || budget_exceeded {
             proc.terminate(self.grace).await
         } else {
             proc.wait().await
@@ -361,6 +423,31 @@ impl Supervisor {
         } else if cancelled {
             result.outcome = Outcome::Failure(ErrorCode::Cancelled);
             result.error_detail = Some("step cancelled".to_owned());
+        } else if budget_exceeded {
+            result.outcome = Outcome::Failure(ErrorCode::BudgetExceeded);
+            let limit = policy.budget_tokens.unwrap_or(0);
+            result.error_detail =
+                Some(format!("step exceeded token budget: {billable_used} > {limit}"));
+        } else if !paid_api_detected {
+            if let Some((limit, turns)) = policy.budget_turns.zip(observed_turns) {
+                if turns > limit {
+                    budget_exceeded = true;
+                    result.outcome = Outcome::Failure(ErrorCode::BudgetExceeded);
+                    result.error_detail =
+                        Some(format!("step exceeded turns budget: {turns} > {limit}"));
+                }
+            }
+        }
+
+        if !result.permission_denials.is_empty() {
+            self.record_emit_error(
+                &req,
+                Event::PermissionDenied {
+                    agent,
+                    tools: result.permission_denials.clone(),
+                },
+                &mut append_error,
+            );
         }
 
         if let Some(err) = append_error.take() {
@@ -377,7 +464,7 @@ impl Supervisor {
             apply_store_error(&mut result, err);
         }
 
-        if result.is_success() {
+        if result.is_success() && !budget_exceeded {
             let record_err = result.external_session_id.as_deref().and_then(|ext_id| {
                 let model = result.model_reported.as_deref().unwrap_or(&req.model_slug);
                 self.sessions
@@ -397,7 +484,38 @@ impl Supervisor {
             }
         }
 
-        result
+        StepReport {
+            result,
+            turns: observed_turns,
+            budget_exceeded,
+        }
+    }
+
+    async fn acquire_slot(
+        &self,
+        agent: AgentKind,
+        project: &ProjectId,
+        cancel: &CancellationToken,
+    ) -> maestro_core::Result<Option<SlotGuard>> {
+        match &self.slots {
+            Some(slots) => slots.acquire(agent, project, cancel).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn pre_spawn_report(
+        &self,
+        req: &StepRun,
+        agent: AgentKind,
+        err: MaestroError,
+        exit: ExitStatusInfo,
+        start: Instant,
+    ) -> StepReport {
+        StepReport {
+            result: self.finish_pre_spawn_error(req, agent, err, exit, start),
+            turns: None,
+            budget_exceeded: false,
+        }
     }
 
     async fn acquire_permit(

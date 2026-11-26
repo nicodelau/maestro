@@ -212,3 +212,23 @@ exit_code = 1
 synthetic = true
 derived_from = "agy/neon-xhigh-ok.jsonl"
 changes = "removed result event to simulate truncated stream"
+
+[[fixture]]
+id = "synthetic/claude/permission-denied"
+stdout = "synthetic/claude/permission-denied.jsonl"
+agent = "claude"
+requested_model = "claude-opus-5-5"
+exit_code = 0
+synthetic = true
+derived_from = "claude/ok.jsonl"
+changes = "exit_code 0 with is_error=false and non-empty permission_denials objects containing tool_input"
+
+[[fixture]]
+id = "synthetic/claude/tool-activity"
+stdout = "synthetic/claude/tool-activity.jsonl"
+agent = "claude"
+requested_model = "claude-opus-5-5"
+exit_code = 0
+synthetic = true
+derived_from = "claude/ok.jsonl"
+changes = "added 210 assistant tool_use blocks with input arguments and num_turns=3"

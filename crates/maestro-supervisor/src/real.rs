@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
+use crate::env::EnvPolicy;
 use crate::executor::{Executor, RunningProcess};
 use crate::process_group::ProcessGroupRegistry;
 
@@ -23,12 +24,24 @@ const STDERR_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone, Default)]
 pub struct RealExecutor {
     registry: ProcessGroupRegistry,
+    env: EnvPolicy,
 }
 
 impl RealExecutor {
-    /// Creates a new `RealExecutor` with an empty [`ProcessGroupRegistry`].
+    /// Creates a new `RealExecutor` with an empty [`ProcessGroupRegistry`] and [`EnvPolicy::Inherit`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures the [`EnvPolicy`] applied to spawned child processes.
+    pub fn with_env(mut self, env: EnvPolicy) -> Self {
+        self.env = env;
+        self
+    }
+
+    /// Returns the configured [`EnvPolicy`].
+    pub fn env_policy(&self) -> &EnvPolicy {
+        &self.env
     }
 
     /// Returns a reference to the internal [`ProcessGroupRegistry`].
@@ -41,6 +54,7 @@ impl RealExecutor {
 impl Executor for RealExecutor {
     async fn spawn(&self, spec: &CommandSpec) -> Result<Box<dyn RunningProcess>> {
         let mut cmd = Command::new(&spec.program);
+        self.env.apply(&mut cmd);
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
             .stdout(Stdio::piped())
@@ -51,6 +65,27 @@ impl Executor for RealExecutor {
                 Stdio::null()
             })
             .process_group(0);
+
+        #[cfg(target_os = "linux")]
+        {
+            let parent_pid = nix::unistd::getpid().as_raw();
+            // SAFETY: `prctl`, `getppid`, and `raise` are async-signal-safe syscalls
+            // executed in the forked child prior to `exec`.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let sig = nix::libc::SIGTERM as nix::libc::c_ulong;
+                    let zero: nix::libc::c_ulong = 0;
+                    let rc = nix::libc::prctl(nix::libc::PR_SET_PDEATHSIG, sig, zero, zero, zero);
+                    if rc != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if nix::libc::getppid() != parent_pid {
+                        nix::libc::raise(nix::libc::SIGTERM);
+                    }
+                    Ok(())
+                });
+            }
+        }
 
         let mut child = cmd.spawn().map_err(|err| {
             MaestroError::new(
