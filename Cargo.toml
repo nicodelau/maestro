@@ -1,6 +1,15 @@
 [workspace]
 resolver = "2"
-members = ["crates/maestro-core"]
+members = [
+    "crates/maestro-core",
+    "crates/maestro-store",
+    "crates/maestro-engine",
+    "crates/maestro-adapters",
+    "crates/maestro-supervisor",
+    "crates/maestro-router",
+    "crates/maestro-tui",
+    "crates/maestro-cli",
+]
 exclude = ["crates/maestro-context", "crates/maestro-tools"]
 
 [workspace.package]
