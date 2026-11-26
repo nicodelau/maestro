@@ -46,7 +46,7 @@ impl ProjectPicker {
             .enumerate()
             .filter_map(|(idx, item)| {
                 let name_score = fuzzy_match(&self.query, &item.name);
-                let repo_score = fuzzy_match(&self.query, &item.repo);
+                let repo_score = fuzzy_match(&self.query, repo_basename(&item.repo));
                 let best = match (name_score, repo_score) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (Some(a), None) => Some(a),
@@ -86,6 +86,15 @@ impl ProjectPicker {
         let filtered = self.filtered();
         filtered.get(self.selected).map(|(_, item)| *item)
     }
+}
+
+fn repo_basename(repo: &str) -> &str {
+    let trimmed = repo.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(repo)
 }
 
 /// Case-insensitive subsequence fuzzy matcher returning a relevance score.

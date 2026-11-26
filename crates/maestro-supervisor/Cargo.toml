@@ -17,3 +17,4 @@ tokio-util.workspace = true
 [dev-dependencies]
 maestro-store = { path = "../maestro-store" }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

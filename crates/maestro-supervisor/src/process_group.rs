@@ -44,6 +44,17 @@ impl ProcessGroupRegistry {
             .unwrap_or(false)
     }
 
+    /// Returns `true` if any process in `pgid` is still alive (`killpg(pgid, None)` != `ESRCH`).
+    pub fn group_is_alive(&self, pgid: i32) -> bool {
+        if !self.is_owned(pgid) {
+            return false;
+        }
+        !matches!(
+            killpg(Pid::from_raw(pgid), None::<Signal>),
+            Err(Errno::ESRCH)
+        )
+    }
+
     /// Sends `sig` to `pgid` if and only if `pgid` is owned by this supervisor; otherwise returns `PolicyDenied`.
     pub fn signal_group(&self, pgid: i32, sig: Signal) -> Result<()> {
         if !self.is_owned(pgid) {

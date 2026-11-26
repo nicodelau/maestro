@@ -75,15 +75,15 @@ expression: combined
 ││                                                                                                ││
 ││                                                                                                ││
 ││                                                                                                ││
+││                                                                                                ││
 ││                   ╭ CERRAR PROYECTO ───────────────────────────────────────╮                   ││
 ││                   │El proyecto 'maestro' tiene jobs vivos.                 │                   ││
 ││                   │                                                        │                   ││
 ││                   │  [a] Dejar corriendo en segundo plano                  │                   ││
-││                   │  [b] Pausar en checkpoint seguro                       │                   ││
-││                   │  [c] Cancelar jobs y cerrar                            │                   ││
 ││                   │  [Esc] Volver                                          │                   ││
 ││                   │                                                        │                   ││
 ││                   ╰────────────────────────────────────────────────────────╯                   ││
+││                                                                                                ││
 ││                                                                                                ││
 ││                                                                                                ││
 ││                                                                                                ││

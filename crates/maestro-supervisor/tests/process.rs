@@ -43,22 +43,54 @@ async fn real_timeout_kills_whole_process_group() {
     let pidfile = dir.path().join("pids.txt");
     let script = scripts_dir().join("spawn_child_and_sleep.sh");
 
-    let exec = RealExecutor::new();
-    let spec = CommandSpec {
-        program: "sh".to_owned(),
-        args: vec![
-            script.to_string_lossy().into_owned(),
-            pidfile.to_string_lossy().into_owned(),
-        ],
-        stdin: None,
-        cwd: dir.path().to_path_buf(),
-        prompt_arg_index: None,
-        hard_timeout: Duration::from_millis(100),
+    let store = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
+    let allowlist = Allowlist {
+        profile: Profile::Personal,
+        binaries: vec!["sh".to_owned()],
+        mcp: vec![],
+        repos: vec!["~/Projects/*".to_owned()],
+        workflow_dirs: vec!["workflows/personal".to_owned()],
     };
+    let guard = ProfileGuard::new(Profile::Personal, allowlist).unwrap();
 
-    let mut proc = exec.spawn(&spec).await.unwrap();
-    let ready = proc.next_stdout_line().await;
-    assert_eq!(ready.as_deref(), Some("ready"));
+    let sup = Supervisor::new(
+        Arc::new(RealExecutor::new()),
+        store.clone(),
+        store,
+        guard,
+        Arc::new(AgyPermits::new(3, 2).unwrap()),
+        Arc::new(ClaudePermits::new(1).unwrap()),
+        McpCatalog::empty(),
+        dir.path().to_path_buf(),
+        SupervisorConfig {
+            grace: Duration::from_millis(200),
+            agy_print_timeout_grace: Duration::from_secs(10),
+        },
+    );
+
+    let res = sup
+        .run_step(
+            StepRun {
+                project: ProjectId::new("proj-real").unwrap(),
+                job: JobId::new("job-timeout").unwrap(),
+                step: StepId::new("step-1").unwrap(),
+                adapter: Arc::new(ScriptAdapter {
+                    script,
+                    pidfile: pidfile.clone(),
+                }),
+                prompt: "ignored".to_owned(),
+                model_slug: "unused".to_owned(),
+                resume: None,
+                mcp_servers: vec![],
+                timeout: Duration::from_millis(350),
+                cwd: dir.path().to_path_buf(),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(res.outcome, Outcome::Failure(ErrorCode::Timeout));
+    assert!(res.exit.timed_out);
 
     let pids_raw = fs::read_to_string(&pidfile).unwrap();
     let pids: Vec<i32> = pids_raw
@@ -66,10 +98,9 @@ async fn real_timeout_kills_whole_process_group() {
         .map(|l| l.trim().parse::<i32>().unwrap())
         .collect();
     assert_eq!(pids.len(), 2);
-
-    let _exit = proc.terminate(Duration::from_millis(200)).await;
-    assert_pid_dead(pids[0]).await;
-    assert_pid_dead(pids[1]).await;
+    for pid in pids {
+        assert_pid_dead(pid).await;
+    }
 }
 
 struct ScriptAdapter {
@@ -203,6 +234,44 @@ async fn real_sigkill_after_grace_when_term_ignored() {
 
     let exit = proc.terminate(Duration::from_millis(100)).await;
     assert_eq!(exit.signal, Some(nix::libc::SIGKILL));
+}
+
+#[tokio::test]
+async fn real_terminate_kills_grandchild_that_ignores_term() {
+    let dir = TempDir::new().unwrap();
+    let pidfile = dir.path().join("pids.txt");
+    let script = scripts_dir().join("grandchild_ignores_term.sh");
+
+    let exec = RealExecutor::new();
+    let spec = CommandSpec {
+        program: "sh".to_owned(),
+        args: vec![
+            script.to_string_lossy().into_owned(),
+            pidfile.to_string_lossy().into_owned(),
+        ],
+        stdin: None,
+        cwd: dir.path().to_path_buf(),
+        prompt_arg_index: None,
+        hard_timeout: Duration::from_secs(30),
+    };
+
+    let mut proc = exec.spawn(&spec).await.unwrap();
+    let ready = proc.next_stdout_line().await;
+    assert_eq!(ready.as_deref(), Some("ready"));
+
+    let pids_raw = fs::read_to_string(&pidfile).unwrap();
+    let pids: Vec<i32> = pids_raw
+        .lines()
+        .map(|l| l.trim().parse::<i32>().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 3);
+
+    let pgid = proc.pgid();
+    let _exit = proc.terminate(Duration::from_millis(100)).await;
+    assert!(!exec.registry().is_owned(pgid));
+    for pid in pids {
+        assert_pid_dead(pid).await;
+    }
 }
 
 #[test]

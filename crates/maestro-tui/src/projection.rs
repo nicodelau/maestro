@@ -69,6 +69,9 @@ pub struct ProjectView {
     pub tokens: TokenPanel,
     pub approvals: Vec<ApprovalRow>,
     pub badge: TabBadge,
+    pub last_seq: i64,
+    latest_job_status: Option<JobStatus>,
+    has_failure: bool,
 }
 
 impl Default for ProjectView {
@@ -80,6 +83,9 @@ impl Default for ProjectView {
             tokens: TokenPanel::default(),
             approvals: Vec::new(),
             badge: TabBadge::Idle,
+            last_seq: 0,
+            latest_job_status: None,
+            has_failure: false,
         }
     }
 }
@@ -98,134 +104,149 @@ impl ProjectView {
             })
     }
 
+    pub fn push_log_line(&mut self, line: String) {
+        if self.log.len() >= MAX_LOG_LINES {
+            self.log.pop_front();
+        }
+        self.log.push_back(line);
+    }
+
     pub fn fold(project: &ProjectId, events: &[EventEnvelope]) -> Self {
         let mut view = Self::default();
-        let mut latest_job_status: Option<JobStatus> = None;
-        let mut has_failure = false;
+        view.apply_events(project, events);
+        view
+    }
 
+    pub fn apply_events(&mut self, project: &ProjectId, events: &[EventEnvelope]) {
         for env in events.iter().filter(|e| &e.project == project) {
-            match &env.event {
-                Event::JobCreated { workflow } => {
-                    view.workflow = Some(WorkflowRow {
-                        job_id: env.job.clone(),
-                        name: workflow.clone(),
-                        status: JobStatus::Queued,
-                        current_step: None,
-                    });
-                    latest_job_status = Some(JobStatus::Queued);
-                }
-                Event::JobStatusChanged { from: _, to } => {
-                    if let Some(wf) = &mut view.workflow {
-                        wf.status = *to;
-                    }
-                    latest_job_status = Some(*to);
-                    if *to == JobStatus::Blocked {
-                        has_failure = true;
-                    }
-                    if matches!(
-                        to,
-                        JobStatus::Done | JobStatus::Blocked | JobStatus::Cancelled
-                    ) {
-                        for agent in &mut view.agents {
-                            if agent.status == JobStatus::Running {
-                                agent.status = *to;
-                            }
-                        }
-                    }
-                }
-                Event::StepStatusChanged { from: _, to } => {
-                    if let Some(wf) = &mut view.workflow {
-                        if let Some(step) = &env.step {
-                            wf.current_step = Some(step.clone());
-                        }
-                    }
-                    if *to == JobStatus::Blocked {
-                        has_failure = true;
-                    }
-                }
-                Event::ProcessSpawned { .. } => {}
-                Event::ProcessExited { pid: _, exit } => {
-                    if exit.timed_out || exit.cancelled || exit.code.is_some_and(|c| c != 0) {
-                        has_failure = true;
-                    }
-                }
-                Event::AgentInit {
-                    agent,
-                    model,
-                    external_session_id,
-                    permission_mode: _,
-                } => {
-                    if let Some(existing) = view.agents.iter_mut().find(|row| {
-                        row.agent == *agent && row.external_session_id == *external_session_id
-                    }) {
-                        existing.model = model.clone();
-                        existing.status = JobStatus::Running;
-                    } else {
-                        view.agents.push(AgentRow {
-                            agent: *agent,
-                            model: model.clone(),
-                            external_session_id: external_session_id.clone(),
-                            status: JobStatus::Running,
-                            quota_pct: None,
-                        });
-                    }
-                }
-                Event::LogLine { agent, text } => {
-                    let line = match agent {
-                        Some(kind) => format!("[{kind}] {text}"),
-                        None => text.clone(),
-                    };
-                    if view.log.len() >= MAX_LOG_LINES {
-                        view.log.pop_front();
-                    }
-                    view.log.push_back(line);
-                }
-                Event::TokenUsage { agent: _, usage } => {
-                    view.tokens.step_tokens = usage.total;
-                    view.tokens.job_tokens = view.tokens.job_tokens.saturating_add(usage.total);
-                    view.tokens.total_usage += *usage;
-                }
-                Event::QuotaObserved { agent, quota } => {
-                    view.tokens.quota = Some(quota.clone());
-                    for row in &mut view.agents {
-                        if row.agent == *agent {
-                            row.quota_pct = quota.five_hour;
-                        }
-                    }
-                }
-                Event::ApprovalRequested { id, summary } => {
-                    if !view.approvals.iter().any(|a| a.id == *id) {
-                        view.approvals.push(ApprovalRow {
-                            id: id.clone(),
-                            summary: summary.clone(),
-                            step: env.step.clone(),
-                        });
-                    }
-                }
-                Event::ApprovalResolved { id, approved: _ } => {
-                    view.approvals.retain(|a| a.id != *id);
-                }
-                Event::StepFinished {
-                    outcome,
-                    exit_code: _,
-                } => {
-                    if !outcome.is_success() {
-                        has_failure = true;
-                    }
-                }
-                Event::Warning { code, message } => {
-                    if view.log.len() >= MAX_LOG_LINES {
-                        view.log.pop_front();
-                    }
-                    view.log.push_back(format!("WARN {code}: {message}"));
-                }
-            }
+            self.apply_event(env);
+        }
+        self.recompute_badge();
+    }
+
+    fn apply_event(&mut self, env: &EventEnvelope) {
+        if let Some(seq) = env.seq {
+            self.last_seq = self.last_seq.max(seq);
         }
 
-        view.badge = if !view.approvals.is_empty() {
-            TabBadge::Approvals(u32::try_from(view.approvals.len()).unwrap_or(u32::MAX))
+        match &env.event {
+            Event::JobCreated { workflow } => {
+                self.workflow = Some(WorkflowRow {
+                    job_id: env.job.clone(),
+                    name: workflow.clone(),
+                    status: JobStatus::Queued,
+                    current_step: None,
+                });
+                self.latest_job_status = Some(JobStatus::Queued);
+                self.has_failure = false;
+                self.tokens.step_tokens = 0;
+                self.tokens.job_tokens = 0;
+            }
+            Event::JobStatusChanged { from: _, to } => {
+                if let Some(wf) = &mut self.workflow {
+                    wf.status = *to;
+                }
+                self.latest_job_status = Some(*to);
+                if *to == JobStatus::Blocked {
+                    self.has_failure = true;
+                }
+                if matches!(
+                    to,
+                    JobStatus::Done | JobStatus::Blocked | JobStatus::Cancelled
+                ) {
+                    for agent in &mut self.agents {
+                        if agent.status == JobStatus::Running {
+                            agent.status = *to;
+                        }
+                    }
+                }
+            }
+            Event::StepStatusChanged { from: _, to } => {
+                if let (Some(wf), Some(step)) = (&mut self.workflow, &env.step) {
+                    wf.current_step = Some(step.clone());
+                }
+                if *to == JobStatus::Blocked {
+                    self.has_failure = true;
+                }
+            }
+            Event::ProcessSpawned { .. } => {}
+            Event::ProcessExited { pid: _, exit } => {
+                if exit.timed_out || exit.cancelled || exit.code.is_some_and(|c| c != 0) {
+                    self.has_failure = true;
+                }
+            }
+            Event::AgentInit {
+                agent,
+                model,
+                external_session_id,
+                permission_mode: _,
+            } => {
+                if let Some(existing) = self.agents.iter_mut().find(|row| {
+                    row.agent == *agent && row.external_session_id == *external_session_id
+                }) {
+                    existing.model = model.clone();
+                    existing.status = JobStatus::Running;
+                } else {
+                    self.agents.push(AgentRow {
+                        agent: *agent,
+                        model: model.clone(),
+                        external_session_id: external_session_id.clone(),
+                        status: JobStatus::Running,
+                        quota_pct: None,
+                    });
+                }
+            }
+            Event::LogLine { agent, text } => {
+                let line = match agent {
+                    Some(kind) => format!("[{kind}] {text}"),
+                    None => text.clone(),
+                };
+                self.push_log_line(line);
+            }
+            Event::TokenUsage { agent: _, usage } => {
+                self.tokens.step_tokens = usage.total;
+                self.tokens.job_tokens = self.tokens.job_tokens.saturating_add(usage.total);
+                self.tokens.total_usage += *usage;
+            }
+            Event::QuotaObserved { agent, quota } => {
+                self.tokens.quota = Some(quota.clone());
+                for row in &mut self.agents {
+                    if row.agent == *agent {
+                        row.quota_pct = quota.five_hour;
+                    }
+                }
+            }
+            Event::ApprovalRequested { id, summary } => {
+                if !self.approvals.iter().any(|a| a.id == *id) {
+                    self.approvals.push(ApprovalRow {
+                        id: id.clone(),
+                        summary: summary.clone(),
+                        step: env.step.clone(),
+                    });
+                }
+            }
+            Event::ApprovalResolved { id, approved: _ } => {
+                self.approvals.retain(|a| a.id != *id);
+            }
+            Event::StepFinished {
+                outcome,
+                exit_code: _,
+            } => {
+                if !outcome.is_success() {
+                    self.has_failure = true;
+                }
+            }
+            Event::Warning { code, message } => {
+                self.push_log_line(format!("WARN {code}: {message}"));
+            }
+        }
+    }
+
+    fn recompute_badge(&mut self) {
+        self.badge = if !self.approvals.is_empty() {
+            TabBadge::Approvals(u32::try_from(self.approvals.len()).unwrap_or(u32::MAX))
         } else if matches!(
-            latest_job_status,
+            self.latest_job_status,
             Some(
                 JobStatus::Queued
                     | JobStatus::Running
@@ -235,17 +256,15 @@ impl ProjectView {
         ) {
             TabBadge::Running
         } else if matches!(
-            latest_job_status,
+            self.latest_job_status,
             Some(JobStatus::Blocked | JobStatus::Cancelled)
-        ) || has_failure
+        ) || self.has_failure
         {
             TabBadge::Failed
-        } else if matches!(latest_job_status, Some(JobStatus::Done)) {
+        } else if matches!(self.latest_job_status, Some(JobStatus::Done)) {
             TabBadge::Done
         } else {
             TabBadge::Idle
         };
-
-        view
     }
 }

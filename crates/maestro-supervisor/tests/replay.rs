@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use maestro_adapters::{Adapter, AgyAdapter, ClaudeAdapter, CommandSpec, Invocation, StreamParser};
 use maestro_core::{
-    AgentKind, Allowlist, ErrorCode, Event, JobId, Outcome, Profile, ProfileGuard, ProjectId,
-    Result, SessionRegistry, StepId,
+    AgentKind, Allowlist, ErrorCode, Event, EventEnvelope, EventSink, JobId, MaestroError, Outcome,
+    Profile, ProfileGuard, ProjectId, Result, SessionRegistry, StepId,
 };
 use maestro_store::Store;
 use maestro_supervisor::{
@@ -367,4 +367,55 @@ fn writes_step_mcp_config_with_only_declared_servers_0600() {
     assert!(servers.contains_key("context7"));
     assert!(!servers.contains_key("mem0"));
     assert!(!servers.contains_key("extra"));
+}
+
+struct FailingSink;
+
+impl EventSink for FailingSink {
+    fn append(&self, _e: EventEnvelope) -> Result<i64> {
+        Err(MaestroError::new(
+            ErrorCode::StoreError,
+            "simulated store failure",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn run_step_terminates_and_returns_store_error_when_spawn_append_fails() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
+    let exec = Arc::new(FakeExecutor::from_manifest(&fixtures_root(), "claude/ok").unwrap());
+    let sup = Supervisor::new(
+        exec.clone(),
+        Arc::new(FailingSink),
+        store,
+        test_guard(Profile::Personal),
+        Arc::new(AgyPermits::new(3, 2).unwrap()),
+        Arc::new(ClaudePermits::new(1).unwrap()),
+        test_catalog(),
+        dir.path().to_path_buf(),
+        SupervisorConfig::default(),
+    );
+
+    let res = sup
+        .run_step(
+            StepRun {
+                project: ProjectId::new("maestro").unwrap(),
+                job: JobId::new("job-store-err").unwrap(),
+                step: StepId::new("step-1").unwrap(),
+                adapter: Arc::new(ClaudeAdapter),
+                prompt: "hello".to_owned(),
+                model_slug: "claude-opus-5-5".to_owned(),
+                resume: None,
+                mcp_servers: vec![],
+                timeout: Duration::from_secs(30),
+                cwd: dir.path().to_path_buf(),
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(res.outcome, Outcome::Failure(ErrorCode::StoreError));
+    assert_eq!(exec.spawn_count(), 1);
+    assert_eq!(exec.terminated_count(), 1);
 }

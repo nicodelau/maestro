@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config_loader::load_profile;
 use crate::paths::ConfigPaths;
-use crate::tui_runner::build_app;
+use crate::tui_runner::{build_app, refresh_views_from_store};
 use crate::validate_cmd::validate_workflow;
 
 fn repo_root() -> PathBuf {
@@ -337,4 +337,78 @@ fn demo_mode_renders_without_spawning_processes() {
     assert_eq!(work_buf[(0, 0)].fg, Color::Rgb(0xF5, 0xA6, 0x23));
     assert!(buffer_text(&work_buf).contains("MAESTRO · WORK"));
     assert!(!work_paths.sqlite_db().exists());
+}
+
+#[test]
+fn tui_refresh_reads_incrementally_past_500_events_and_keeps_warnings() {
+    let dir = tempdir().unwrap();
+    let paths = isolated_paths(dir.path(), Profile::Personal);
+    let loaded = load_profile(Profile::Personal, &paths).unwrap();
+    let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
+    let project_id = ProjectId::new("maestro").unwrap();
+
+    for idx in 1..=550 {
+        store
+            .append(EventEnvelope {
+                seq: None,
+                ts_ms: now_ms(),
+                profile: Profile::Personal,
+                project: project_id.clone(),
+                job: None,
+                step: None,
+                event: Event::log_line(None, format!("line-{idx}")),
+            })
+            .unwrap();
+    }
+
+    let project_cfg = ProjectConfig {
+        id: project_id.clone(),
+        name: "maestro".to_owned(),
+        profile: Profile::Personal,
+        repo: "~/Projects/maestro".to_owned(),
+        default_branch: "main".to_owned(),
+        workflows: vec!["side-project-feature".to_owned()],
+        router: None,
+        mcp: Vec::new(),
+        budget: None,
+        layout: "default".to_owned(),
+        memory: None,
+        notify: None,
+    };
+    let session = Session::default_for(Profile::Personal, std::slice::from_ref(&project_id));
+    let mut app = App::new(
+        Profile::Personal,
+        loaded.theme.clone(),
+        session,
+        vec![(project_cfg, ProjectView::default())],
+    );
+
+    refresh_views_from_store(&mut app, &store);
+    assert_eq!(app.tabs[0].view.last_seq, 550);
+    let log = &app.tabs[0].view.log;
+    assert_eq!(log.back().map(String::as_str), Some("line-550"));
+
+    app.tabs[0]
+        .view
+        .push_log_line("WARN startup warning".to_owned());
+    refresh_views_from_store(&mut app, &store);
+    let log = &app.tabs[0].view.log;
+    assert!(log.iter().any(|l| l == "WARN startup warning"));
+
+    store
+        .append(EventEnvelope {
+            seq: None,
+            ts_ms: now_ms(),
+            profile: Profile::Personal,
+            project: project_id,
+            job: None,
+            step: None,
+            event: Event::log_line(None, "line-551"),
+        })
+        .unwrap();
+    refresh_views_from_store(&mut app, &store);
+    assert_eq!(app.tabs[0].view.last_seq, 551);
+    let log = &app.tabs[0].view.log;
+    assert_eq!(log.back().map(String::as_str), Some("line-551"));
+    assert!(log.iter().any(|l| l == "WARN startup warning"));
 }

@@ -84,7 +84,17 @@ fn agy_cmd_has_print_stream_json_model_and_print_timeout() {
     assert!(spec
         .args
         .windows(2)
-        .any(|w| w == ["--print-timeout", "300"]));
+        .any(|w| w == ["--print-timeout", "300s"]));
+
+    let mut short_inv = base_invocation("Reply with exactly: OK");
+    short_inv.timeout = Duration::from_millis(250);
+    let short_spec = adapter
+        .build_command(&short_inv, &sessions)
+        .expect("build short-timeout agy cmd");
+    assert!(short_spec
+        .args
+        .windows(2)
+        .any(|w| w == ["--print-timeout", "1s"]));
 }
 
 #[test]

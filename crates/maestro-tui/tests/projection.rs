@@ -1,4 +1,7 @@
-use maestro_core::{Event, EventEnvelope, JobId, JobStatus, Outcome, Profile, ProjectId, StepId};
+use maestro_core::{
+    AgentKind, Event, EventEnvelope, JobId, JobStatus, Outcome, Profile, ProjectId, StepId,
+    TokenUsage,
+};
 use maestro_tui::{demo, PickerItem, ProjectPicker, ProjectView, TabBadge};
 
 #[test]
@@ -80,9 +83,9 @@ fn picker_fuzzy_filters_by_name_and_repo() {
             tokens: 18_600,
         },
         PickerItem {
-            id: ProjectId::new("app-link").unwrap(),
-            name: "app-link".to_owned(),
-            repo: "~/code/app-link".to_owned(),
+            id: ProjectId::new("notes-app").unwrap(),
+            name: "notes-app".to_owned(),
+            repo: "~/code/notes-app".to_owned(),
             badge: TabBadge::Done,
             tokens: 5_000,
         },
@@ -102,12 +105,145 @@ fn picker_fuzzy_filters_by_name_and_repo() {
         picker.push_char(ch);
     }
     let filtered = picker.filtered();
-    assert_eq!(filtered.len(), 2);
+    assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].1.id.as_str(), "maestro");
-    assert_eq!(filtered[1].1.id.as_str(), "app-link");
 
-    picker.query = "github".to_owned();
+    picker.query = "personal".to_owned();
     let by_repo = picker.filtered();
     assert_eq!(by_repo.len(), 1);
-    assert_eq!(by_repo[0].1.id.as_str(), "app-link");
+    assert_eq!(by_repo[0].1.id.as_str(), "notes");
+}
+
+#[test]
+fn projection_resets_failure_and_job_tokens_on_new_job() {
+    let project = ProjectId::new("maestro").unwrap();
+    let j1 = JobId::new("job-1").unwrap();
+    let j2 = JobId::new("job-2").unwrap();
+    let step = StepId::new("verify").unwrap();
+
+    let batch1 = vec![
+        EventEnvelope {
+            seq: Some(1),
+            ts_ms: 1_000,
+            profile: Profile::Personal,
+            project: project.clone(),
+            job: Some(j1.clone()),
+            step: None,
+            event: Event::JobCreated {
+                workflow: "wf".to_owned(),
+            },
+        },
+        EventEnvelope {
+            seq: Some(2),
+            ts_ms: 2_000,
+            profile: Profile::Personal,
+            project: project.clone(),
+            job: Some(j1.clone()),
+            step: Some(step.clone()),
+            event: Event::TokenUsage {
+                agent: AgentKind::Claude,
+                usage: TokenUsage {
+                    input: 800,
+                    output: 200,
+                    total: 1_000,
+                    ..TokenUsage::default()
+                },
+            },
+        },
+        EventEnvelope {
+            seq: Some(3),
+            ts_ms: 3_000,
+            profile: Profile::Personal,
+            project: project.clone(),
+            job: Some(j1.clone()),
+            step: Some(step.clone()),
+            event: Event::StepFinished {
+                outcome: Outcome::Failure(maestro_core::ErrorCode::Unknown),
+                exit_code: Some(1),
+            },
+        },
+        EventEnvelope {
+            seq: Some(4),
+            ts_ms: 4_000,
+            profile: Profile::Personal,
+            project: project.clone(),
+            job: Some(j1),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Running,
+                to: JobStatus::Blocked,
+            },
+        },
+    ];
+
+    let batch2 = vec![
+        EventEnvelope {
+            seq: Some(5),
+            ts_ms: 5_000,
+            profile: Profile::Personal,
+            project: project.clone(),
+            job: Some(j2.clone()),
+            step: None,
+            event: Event::JobCreated {
+                workflow: "wf".to_owned(),
+            },
+        },
+        EventEnvelope {
+            seq: Some(6),
+            ts_ms: 6_000,
+            profile: Profile::Personal,
+            project: project.clone(),
+            job: Some(j2.clone()),
+            step: Some(step.clone()),
+            event: Event::TokenUsage {
+                agent: AgentKind::Claude,
+                usage: TokenUsage {
+                    input: 200,
+                    output: 50,
+                    total: 250,
+                    ..TokenUsage::default()
+                },
+            },
+        },
+        EventEnvelope {
+            seq: Some(7),
+            ts_ms: 7_000,
+            profile: Profile::Personal,
+            project: project.clone(),
+            job: Some(j2.clone()),
+            step: Some(step),
+            event: Event::StepFinished {
+                outcome: Outcome::Success,
+                exit_code: Some(0),
+            },
+        },
+        EventEnvelope {
+            seq: Some(8),
+            ts_ms: 8_000,
+            profile: Profile::Personal,
+            project: project.clone(),
+            job: Some(j2),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Running,
+                to: JobStatus::Done,
+            },
+        },
+    ];
+
+    let mut incremental = ProjectView::default();
+    incremental.apply_events(&project, &batch1);
+    assert_eq!(incremental.badge, TabBadge::Failed);
+    assert_eq!(incremental.tokens.job_tokens, 1_000);
+    assert_eq!(incremental.last_seq, 4);
+
+    incremental.apply_events(&project, &batch2);
+    assert_eq!(incremental.badge, TabBadge::Done);
+    assert_eq!(incremental.tokens.job_tokens, 250);
+    assert_eq!(incremental.tokens.total_usage.total, 1_250);
+    assert_eq!(incremental.last_seq, 8);
+
+    let mut combined = batch1;
+    combined.extend(batch2);
+    assert_eq!(incremental, ProjectView::fold(&project, &combined));
 }

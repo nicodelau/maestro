@@ -3,7 +3,7 @@ use std::thread;
 
 use maestro_core::{
     now_ms, AgentKind, ErrorCode, Event, EventEnvelope, EventSink, JobId, JobStatus, Profile,
-    ProjectId, SessionRegistry, StepId,
+    ProjectId, SessionRegistry, StepId, LOG_LINE_MAX_CHARS,
 };
 use rusqlite::Connection;
 use tempfile::tempdir;
@@ -346,5 +346,31 @@ fn appends_from_threads_are_serialized_without_gaps() {
     for (idx, item) in events.iter().enumerate() {
         let expected_seq = i64::try_from(idx + 1).unwrap();
         assert_eq!(item.seq, Some(expected_seq));
+    }
+}
+
+#[test]
+fn append_truncates_manual_log_line_to_200_chars() {
+    let store = Store::open_in_memory(Profile::Personal).unwrap();
+    let p = proj("maestro");
+    let raw_long = "á".repeat(LOG_LINE_MAX_CHARS + 50);
+
+    store
+        .append(env(
+            Profile::Personal,
+            &p,
+            None,
+            Event::LogLine {
+                agent: None,
+                text: raw_long,
+            },
+        ))
+        .unwrap();
+
+    let events = store.events_for_project(&p, 0, 10).unwrap();
+    assert_eq!(events.len(), 1);
+    match &events[0].event {
+        Event::LogLine { text, .. } => assert_eq!(text.chars().count(), LOG_LINE_MAX_CHARS),
+        other => panic!("expected LogLine, got {other:?}"),
     }
 }

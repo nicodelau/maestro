@@ -22,6 +22,7 @@ Este documento describe el contrato de `maestro-adapters` para invocar y parsear
     [--allowedTools <t1,t2,...>] [--permission-mode default|acceptEdits|plan]
   ```
   El prompt se envía por **stdin** (`prompt_arg_index = None`).
+- **Verificación de stdin:** Prompt por stdin verificado el 26/11/2026 con Claude Code 2.1.332: echo ... | claude -p --output-format stream-json --verbose --model opus --strict-mcp-config ... → exit 0, result OK, is_error false.
 - **Invariantes de seguridad:**
   - `mcp_config == None` → `POLICY_DENIED`.
   - `--strict-mcp-config` se emite siempre.
@@ -42,10 +43,10 @@ Este documento describe el contrato de `maestro-adapters` para invocar y parsear
 
 - **Comando:**
   ```
-  agy -p <prompt> --output-format stream-json --model <slug> --print-timeout <secs> [--conversation <id>]
+  agy -p <prompt> --output-format stream-json --model <slug> --print-timeout <n>s [--conversation <id>]
   ```
   El prompt se pasa en el argumento `-p` (`prompt_arg_index = Some(1)`).
-- **Nota sobre `--print-timeout`:** en `agy 1.5.11` la unidad asumida es **segundos** (`timeout.as_secs()`).
+- **Nota sobre `--print-timeout`:** en `agy 1.5.11` la duración lleva unidad explícita en segundos (`<n>s`, donde `0s` significa sin timeout); el builder emite `format!("{}s", timeout.as_secs().max(1))`.
 - **Invariantes de seguridad:**
   - Nunca se emiten `--effort` (el effort va incluido en el slug del modelo) ni `--mode`.
   - Un prompt que comience con `/model` (tras `trim_start()`) → `POLICY_DENIED`.
