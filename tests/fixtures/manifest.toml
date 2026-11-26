@@ -232,3 +232,13 @@ exit_code = 0
 synthetic = true
 derived_from = "claude/ok.jsonl"
 changes = "added 210 assistant tool_use blocks with input arguments and num_turns=3"
+
+[[fixture]]
+id = "agy/quota-exhausted"
+stdout = "agy/quota-exhausted.jsonl"
+stderr = "agy/quota-exhausted.stderr.txt"
+agent = "agy"
+cli_version = "1.5.18"
+requested_model = "gemini-4-neon-xhigh"
+exit_code = 3
+synthetic = false
