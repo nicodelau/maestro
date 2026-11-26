@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ErrorCode, MaestroError, Result};
 use crate::execution::{AgentKind, ExitStatusInfo, Outcome, QuotaSnapshot, TokenUsage};
 use crate::ids::{JobId, ProjectId, StepId};
+use crate::notify::NotifyKind;
 use crate::profile::Profile;
 use crate::redact::RedactedArgv;
 
@@ -36,6 +37,14 @@ impl JobStatus {
             Self::Blocked => "blocked",
             Self::Cancelled => "cancelled",
         }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Blocked | Self::Cancelled)
+    }
+
+    pub fn is_live(self) -> bool {
+        !self.is_terminal()
     }
 }
 
@@ -76,6 +85,28 @@ pub fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    WhenFalse,
+    Idempotent,
+}
+
+impl SkipReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WhenFalse => "when_false",
+            Self::Idempotent => "idempotent",
+        }
+    }
+}
+
+impl fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,6 +167,30 @@ pub enum Event {
         code: ErrorCode,
         message: String,
     },
+    StepSkipped {
+        reason: SkipReason,
+    },
+    PermissionDenied {
+        agent: AgentKind,
+        tools: Vec<String>,
+    },
+    FallbackTriggered {
+        from: AgentKind,
+        from_model: String,
+        to: AgentKind,
+        to_model: String,
+        code: ErrorCode,
+    },
+    NotificationSent {
+        #[serde(rename = "notify_kind")]
+        kind: NotifyKind,
+        delivered: bool,
+    },
+    ArtifactWritten {
+        rel_path: String,
+        sha256: String,
+        bytes: u64,
+    },
 }
 
 impl Event {
@@ -161,6 +216,11 @@ impl Event {
             Self::ApprovalResolved { .. } => "approval_resolved",
             Self::StepFinished { .. } => "step_finished",
             Self::Warning { .. } => "warning",
+            Self::StepSkipped { .. } => "step_skipped",
+            Self::PermissionDenied { .. } => "permission_denied",
+            Self::FallbackTriggered { .. } => "fallback_triggered",
+            Self::NotificationSent { .. } => "notification_sent",
+            Self::ArtifactWritten { .. } => "artifact_written",
         }
     }
 }
