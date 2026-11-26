@@ -1,5 +1,5 @@
 profile = "personal"
-binaries = ["claude", "agy", "git", "make", "cargo", "gh", "gitleaks", "maestro-tools"]
+binaries = ["claude", "agy", "git", "make", "cargo", "gh", "gitleaks", "maestro-tools", "test"]
 mcp = ["context7", "mem0"]
 repos = ["~/Projects/*"]
 workflow_dirs = ["workflows/personal", "~/.config/maestro/personal/workflows"]
