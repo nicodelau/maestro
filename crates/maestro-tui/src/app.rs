@@ -1,11 +1,15 @@
+use std::sync::Arc;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use maestro_core::{Profile, ProjectConfig, ProjectId, Theme};
+use maestro_core::{EventEnvelope, JobId, JobStatus, Profile, ProjectConfig, ProjectId, Theme};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::Frame;
 
-use crate::keymap::Action;
+use crate::commands::UiCommand;
+use crate::keymap::{Action, Keymap};
 use crate::picker::{PickerItem, ProjectPicker};
-use crate::projection::ProjectView;
+use crate::preview::ArtifactPreview;
+use crate::projection::{ApprovalRow, ProjectView};
 use crate::session::{Session, SESSION_VERSION};
 use crate::theme::ResolvedTheme;
 use crate::widgets;
@@ -14,19 +18,39 @@ use crate::widgets;
 pub struct TabEntry {
     pub config: ProjectConfig,
     pub view: ProjectView,
+    pub approval_focus: usize,
 }
 
 #[derive(Debug, Clone)]
 pub enum ModalState {
     Picker(ProjectPicker),
-    CreateProject { name: String, repo: String },
-    Rename { project: ProjectId, input: String },
-    ConfirmClose { project: ProjectId },
+    CreateProject {
+        name: String,
+        repo: String,
+    },
+    Rename {
+        project: ProjectId,
+        input: String,
+    },
+    ConfirmClose {
+        project: ProjectId,
+    },
+    ConfirmApprove {
+        approval_id: String,
+        summary: String,
+    },
+    ConfirmReject {
+        approval_id: String,
+        summary: String,
+    },
+    ConfirmCancelJob {
+        job_id: JobId,
+    },
     ConfirmQuit,
 }
 
 /// Root TUI application state.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct App {
     pub profile: Profile,
     pub theme: ResolvedTheme,
@@ -36,6 +60,26 @@ pub struct App {
     pub zoom: bool,
     pub modal: Option<ModalState>,
     pub should_quit: bool,
+    pub live: bool,
+    pending_commands: Vec<UiCommand>,
+    artifact_preview: Option<Arc<dyn ArtifactPreview>>,
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("profile", &self.profile)
+            .field("tabs", &self.tabs)
+            .field("active", &self.active)
+            .field("last", &self.last)
+            .field("zoom", &self.zoom)
+            .field("modal", &self.modal)
+            .field("should_quit", &self.should_quit)
+            .field("live", &self.live)
+            .field("pending_commands", &self.pending_commands)
+            .field("has_artifact_preview", &self.artifact_preview.is_some())
+            .finish()
+    }
 }
 
 impl App {
@@ -50,7 +94,11 @@ impl App {
 
         let mut remaining: Vec<TabEntry> = views
             .into_iter()
-            .map(|(config, view)| TabEntry { config, view })
+            .map(|(config, view)| TabEntry {
+                config,
+                view,
+                approval_focus: 0,
+            })
             .collect();
 
         let mut ordered = Vec::with_capacity(remaining.len());
@@ -82,11 +130,61 @@ impl App {
             zoom: session.zoom,
             modal: None,
             should_quit: false,
+            live: false,
+            pending_commands: Vec::new(),
+            artifact_preview: None,
         }
     }
 
     pub fn active_tab(&self) -> Option<&TabEntry> {
         self.tabs.get(self.active)
+    }
+
+    pub fn set_live(&mut self, live: bool) {
+        self.live = live;
+    }
+
+    pub fn set_artifact_preview(&mut self, p: Arc<dyn ArtifactPreview>) {
+        self.live = true;
+        self.artifact_preview = Some(p);
+    }
+
+    pub fn apply_events(&mut self, project: &ProjectId, events: &[EventEnvelope]) {
+        self.live = true;
+        for tab in &mut self.tabs {
+            if &tab.config.id == project {
+                tab.view.apply_events(project, events);
+                if tab.view.approvals.is_empty() {
+                    tab.approval_focus = 0;
+                } else if tab.approval_focus >= tab.view.approvals.len() {
+                    tab.approval_focus = tab.view.approvals.len() - 1;
+                }
+            }
+        }
+    }
+
+    pub fn take_commands(&mut self) -> Vec<UiCommand> {
+        std::mem::take(&mut self.pending_commands)
+    }
+
+    pub fn focused_approval(&self) -> Option<&ApprovalRow> {
+        let tab = self.active_tab()?;
+        if tab.view.approvals.is_empty() {
+            return None;
+        }
+        let idx = tab.approval_focus.min(tab.view.approvals.len() - 1);
+        tab.view.approvals.get(idx)
+    }
+
+    pub fn handle_key(&mut self, keymap: &mut Keymap, key: KeyEvent) -> Action {
+        if self.modal.is_some() {
+            self.handle_modal_key(key);
+            return Action::None;
+        }
+        let action = keymap.handle(key);
+        let ret = action.clone();
+        self.apply(action);
+        ret
     }
 
     pub fn apply(&mut self, a: Action) {
@@ -166,7 +264,75 @@ impl App {
             Action::Quit => {
                 self.should_quit = true;
             }
-            Action::SendLiteralCtrlA | Action::Passthrough(_) | Action::None => {}
+            Action::Passthrough(key) => {
+                if self.modal.is_none() {
+                    self.handle_passthrough_key(key);
+                }
+            }
+            Action::SendLiteralCtrlA | Action::None => {}
+        }
+    }
+
+    fn handle_passthrough_key(&mut self, key: KeyEvent) {
+        if key.modifiers != KeyModifiers::NONE {
+            return;
+        }
+        match key.code {
+            KeyCode::Up => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    let len = tab.view.approvals.len();
+                    if len > 0 {
+                        let cur = tab.approval_focus.min(len - 1);
+                        tab.approval_focus = if cur == 0 { len - 1 } else { cur - 1 };
+                    }
+                }
+            }
+            KeyCode::Down => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    let len = tab.view.approvals.len();
+                    if len > 0 {
+                        let cur = tab.approval_focus.min(len - 1);
+                        tab.approval_focus = (cur + 1) % len;
+                    }
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(apr) = self.focused_approval().cloned() {
+                    self.modal = Some(ModalState::ConfirmApprove {
+                        approval_id: apr.id,
+                        summary: apr.summary,
+                    });
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(apr) = self.focused_approval().cloned() {
+                    self.modal = Some(ModalState::ConfirmReject {
+                        approval_id: apr.id,
+                        summary: apr.summary,
+                    });
+                }
+            }
+            KeyCode::Char('c') => {
+                if let Some(tab) = self.active_tab() {
+                    if let Some(wf) = &tab.view.workflow {
+                        let is_live_job = matches!(
+                            wf.status,
+                            JobStatus::Queued
+                                | JobStatus::Running
+                                | JobStatus::WaitingApproval
+                                | JobStatus::Verifying
+                        );
+                        if is_live_job {
+                            if let Some(job_id) = &wf.job_id {
+                                self.modal = Some(ModalState::ConfirmCancelJob {
+                                    job_id: job_id.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -210,6 +376,33 @@ impl App {
             (ModalState::ConfirmClose { .. }, KeyCode::Char('a')) => {
                 self.close_active_tab();
             }
+            (ModalState::ConfirmApprove { approval_id, .. }, KeyCode::Char('y' | 'Y'))
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                self.pending_commands.push(UiCommand::Approve {
+                    approval_id: approval_id.clone(),
+                });
+            }
+            (ModalState::ConfirmApprove { .. }, KeyCode::Char('n' | 'N'))
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) => {}
+            (ModalState::ConfirmReject { approval_id, .. }, KeyCode::Char('y' | 'Y'))
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                self.pending_commands.push(UiCommand::Reject {
+                    approval_id: approval_id.clone(),
+                });
+            }
+            (ModalState::ConfirmReject { .. }, KeyCode::Char('n' | 'N'))
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) => {}
+            (ModalState::ConfirmCancelJob { job_id }, KeyCode::Char('y' | 'Y'))
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                self.pending_commands.push(UiCommand::CancelJob {
+                    job: job_id.clone(),
+                });
+            }
+            (ModalState::ConfirmCancelJob { .. }, KeyCode::Char('n' | 'N'))
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) => {}
             (ModalState::Rename { input, .. }, KeyCode::Backspace) => {
                 input.pop();
                 self.modal = Some(modal);
@@ -285,19 +478,31 @@ impl App {
         let area = f.area();
         let inner = widgets::frame::render_outer_frame(f, area, self.profile, &self.theme);
 
+        let active_tab = self.active_tab();
+        let has_active_approvals =
+            self.live && active_tab.is_some_and(|t| !t.view.approvals.is_empty());
+        let approvals_height = if has_active_approvals {
+            if inner.height >= 18 {
+                6
+            } else {
+                4
+            }
+        } else {
+            2
+        };
+
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(8),
-                Constraint::Length(2),
+                Constraint::Length(approvals_height),
                 Constraint::Length(1),
             ])
             .split(inner);
 
         widgets::tabs::render_tabs(f, rows[0], &self.tabs, self.active, &self.theme);
 
-        let active_tab = self.active_tab();
         if self.zoom {
             widgets::log::render_log(f, rows[1], active_tab, true, &self.theme);
         } else {
@@ -311,18 +516,45 @@ impl App {
                 .constraints([Constraint::Length(13), Constraint::Min(4)])
                 .split(cols[0]);
 
+            let wf_height = if self.live && active_tab.is_some_and(|t| !t.view.steps.is_empty()) {
+                if cols[1].height >= 16 {
+                    8
+                } else {
+                    6
+                }
+            } else {
+                6
+            };
+
             let right = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(6), Constraint::Min(4)])
+                .constraints([Constraint::Length(wf_height), Constraint::Min(4)])
                 .split(cols[1]);
 
-            widgets::agents::render_agents(f, left[0], active_tab, &self.theme);
-            widgets::tokens::render_tokens(f, left[1], active_tab, &self.theme);
-            widgets::workflow::render_workflow(f, right[0], active_tab, &self.theme);
+            if self.live {
+                widgets::agents::render_agents_live(f, left[0], active_tab, &self.theme);
+                widgets::tokens::render_tokens_live(f, left[1], active_tab, &self.theme);
+                widgets::workflow::render_workflow_live(f, right[0], active_tab, &self.theme);
+            } else {
+                widgets::agents::render_agents(f, left[0], active_tab, &self.theme);
+                widgets::tokens::render_tokens(f, left[1], active_tab, &self.theme);
+                widgets::workflow::render_workflow(f, right[0], active_tab, &self.theme);
+            }
             widgets::log::render_log(f, right[1], active_tab, false, &self.theme);
         }
 
-        widgets::approvals::render_approvals(f, rows[2], &self.tabs, self.active, &self.theme);
+        if self.live {
+            widgets::approvals::render_approvals_live(
+                f,
+                rows[2],
+                &self.tabs,
+                self.active,
+                self.artifact_preview.as_deref(),
+                &self.theme,
+            );
+        } else {
+            widgets::approvals::render_approvals(f, rows[2], &self.tabs, self.active, &self.theme);
+        }
         widgets::frame::render_footer(f, rows[3], self.zoom, &self.theme);
 
         if let Some(modal) = &self.modal {
