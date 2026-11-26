@@ -1,0 +1,6 @@
+name: binary-invalid
+profile: personal
+acceptance: ["¿Falla por binario no permitido?"]
+steps:
+  - id: danger
+    run: rm -rf /tmp/something

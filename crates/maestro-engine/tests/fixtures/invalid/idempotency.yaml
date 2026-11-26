@@ -1,0 +1,7 @@
+name: idempotency-invalid
+profile: personal
+acceptance: ["¿Falla por idempotency en un paso no run?"]
+steps:
+  - id: summarize
+    role: summarize
+    idempotency: sum-1

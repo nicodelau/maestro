@@ -1,0 +1,10 @@
+name: mcp-invalid
+profile: personal
+acceptance: ["¿Falla por mcp en paso run y mcp fuera de allowlist?"]
+steps:
+  - id: shell
+    run: git status --short
+    mcp: [context7]
+  - id: llm
+    role: summarize
+    mcp: [forbidden-mcp]

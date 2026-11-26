@@ -1,0 +1,42 @@
+name: side-project-feature
+profile: personal
+inputs:
+  feature: { type: string, required: true }
+defaults:
+  budget: { turns: 20, minutes: 20 }
+acceptance:
+  - "¿La funcionalidad compila y pasa cargo test?"
+  - "¿El diff está limpio y sin secretos según gitleaks?"
+
+steps:
+  - id: status
+    run: git status --short
+    out: status.txt
+
+  - id: spec
+    role: spec
+    context: [status.txt, repo:README.md]
+    mcp: [context7]
+    budget: { tokens: 30000, minutes: 10 }
+    out: spec.md
+
+  - id: approve-spec
+    approval: { show: spec.md, notify: none }
+
+  - id: implement
+    role: implement
+    context: [spec.md]
+    mcp: [context7, mem0]
+    budget: { tokens: 80000, turns: 30, minutes: 15 }
+    out: handoff.json
+
+  - id: verify
+    run: cargo test --workspace
+    on_fail: { retry_with: implement, max: 1, context: [diff, test_failures:trim(200)] }
+
+  - id: summarize
+    role: summarize
+    context: [handoff.json, diff]
+    mcp: []
+    budget: { tokens: 10000, minutes: 5 }
+    out: summary.md

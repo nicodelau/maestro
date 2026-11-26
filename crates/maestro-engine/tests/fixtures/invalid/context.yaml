@@ -1,0 +1,7 @@
+name: context-invalid
+profile: personal
+acceptance: ["¿Falla por referencia de contexto desconocida?"]
+steps:
+  - id: summarize
+    role: summarize
+    context: [missing-artifact.txt]

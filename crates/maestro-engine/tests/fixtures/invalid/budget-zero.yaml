@@ -1,0 +1,7 @@
+name: budget-zero
+profile: personal
+acceptance: ["¿Falla por budget con valor cero?"]
+steps:
+  - id: check
+    role: summarize
+    budget: { tokens: 0, minutes: 1 }

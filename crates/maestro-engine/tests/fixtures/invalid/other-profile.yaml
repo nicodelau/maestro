@@ -1,0 +1,6 @@
+name: other-profile
+profile: work
+acceptance: ["¿Falla por perfil distinto?"]
+steps:
+  - id: hello
+    run: git status --short

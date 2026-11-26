@@ -1,0 +1,24 @@
+name: builtin-context
+profile: personal
+acceptance:
+  - "¿Todos los pasos usan referencias válidas?"
+steps:
+  - id: prep
+    run: git status --short
+    out: status.txt
+  - id: review-diff
+    when: ${prep.exit_code} == 0
+    role: review
+    context:
+      - status.txt
+      - diff
+      - conflict_diff
+      - contracts
+      - repo:README.md
+      - subtask:${i}
+      - files:${subtask.files}
+      - test_failures:trim(120)
+  - id: finish
+    when: ${review-diff.approved} != false
+    role: summarize
+    context: [status.txt]

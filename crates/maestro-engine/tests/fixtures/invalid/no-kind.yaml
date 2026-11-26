@@ -1,0 +1,6 @@
+name: no-kind
+profile: personal
+acceptance: ["¿Falla por paso sin tipo?"]
+steps:
+  - id: empty
+    out: nothing.txt

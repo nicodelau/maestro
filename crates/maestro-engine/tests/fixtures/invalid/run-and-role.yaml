@@ -1,0 +1,7 @@
+name: run-and-role
+profile: personal
+acceptance: ["¿Falla por dos tipos en un paso?"]
+steps:
+  - id: both
+    run: git status --short
+    role: summarize
