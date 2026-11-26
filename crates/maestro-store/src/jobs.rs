@@ -87,6 +87,39 @@ pub(crate) fn insert_job(
     Ok(())
 }
 
+/// Ensures a `jobs` row exists for `job`, returning `true` if a new row was inserted.
+pub(crate) fn ensure_job_exists(
+    tx: &Transaction<'_>,
+    project: &ProjectId,
+    job: &JobId,
+    workflow: &str,
+    ts_ms: i64,
+) -> Result<bool> {
+    let existing_project: Option<String> = tx
+        .query_row(
+            "SELECT project_id FROM jobs WHERE job_id = ?1",
+            params![job.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(store_err)?;
+
+    if let Some(existing_proj) = existing_project {
+        if existing_proj != project.as_str() {
+            return Err(MaestroError::new(
+                ErrorCode::StoreError,
+                format!(
+                    "job '{job}' already belongs to project '{existing_proj}', cannot associate with '{project}'"
+                ),
+            ));
+        }
+        return Ok(false);
+    }
+
+    insert_job(tx, project, job, workflow, ts_ms)?;
+    Ok(true)
+}
+
 pub(crate) fn insert_job_with_runner(
     tx: &Transaction<'_>,
     project: &ProjectId,

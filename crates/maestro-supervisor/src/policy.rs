@@ -38,13 +38,5 @@ pub struct StepReport {
 
 /// Returns the token count charged against step budgets, excluding `cache_read` (Decision D4).
 pub fn billable_tokens(usage: &TokenUsage) -> u64 {
-    let explicit = usage
-        .input
-        .saturating_add(usage.output)
-        .saturating_add(usage.cache_creation);
-    if explicit > 0 {
-        explicit
-    } else {
-        usage.total.saturating_sub(usage.cache_read)
-    }
+    maestro_core::countable_tokens(usage)
 }

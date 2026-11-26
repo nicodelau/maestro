@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use maestro_core::{ErrorCode, StepId};
+use maestro_adapters::AGY_QUOTA_EXHAUSTED_DETAIL;
+use maestro_core::{AgentKind, ErrorCode, ExecutionResult, StepId};
 
 use crate::model::OnFailSpec;
 
@@ -9,6 +10,12 @@ pub fn is_retry_eligible(code: ErrorCode) -> bool {
         code,
         ErrorCode::BudgetExceeded | ErrorCode::Cancelled | ErrorCode::PolicyDenied
     )
+}
+
+pub fn is_non_retryable_result(result: &ExecutionResult) -> bool {
+    result.agent == AgentKind::Agy
+        && result.error_code() == Some(ErrorCode::Unknown)
+        && result.error_detail.as_deref() == Some(AGY_QUOTA_EXHAUSTED_DETAIL)
 }
 
 pub fn should_retry_on_fail(

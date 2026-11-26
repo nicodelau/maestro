@@ -239,26 +239,36 @@ pub fn resolve_binary_in_path(program: &str, path_env: &str, repo_root: &Path) -
     ))
 }
 
-/// Checks that any path-like argument (`/`, `.`, `~`) normalizes inside `repo_root`.
+/// Checks that any path-like argument (containing `/`, `~`, `.`, or `..`) normalizes inside `repo_root`.
 pub fn check_arg_path_in_repo(arg: &str, repo_root: &Path, home: Option<&Path>) -> Result<()> {
-    if is_path_like(arg) {
-        ensure_within_repo(arg, repo_root, home)?;
-    } else if let Some((_, rhs)) = arg.strip_prefix('-').and_then(|s| s.split_once('=')) {
+    if let Some((_, rhs)) = arg.split_once('=') {
         if is_path_like(rhs) {
             ensure_within_repo(rhs, repo_root, home)?;
         }
+        return Ok(());
     }
+
+    if let Some(after_dash) = arg.strip_prefix('-') {
+        if !after_dash.starts_with('-') {
+            let mut chars = after_dash.chars();
+            if chars.next().is_some() {
+                let rest = chars.as_str();
+                if is_path_like(rest) {
+                    ensure_within_repo(rest, repo_root, home)?;
+                }
+            }
+        }
+    }
+
+    if is_path_like(arg) {
+        ensure_within_repo(arg, repo_root, home)?;
+    }
+
     Ok(())
 }
 
 fn is_path_like(s: &str) -> bool {
-    s == "."
-        || s == ".."
-        || s == "~"
-        || s.starts_with('/')
-        || s.starts_with("./")
-        || s.starts_with("../")
-        || s.starts_with("~/")
+    s == "." || s == ".." || s == "~" || s.contains('/') || s.contains('~')
 }
 
 fn ensure_within_repo(raw: &str, repo_root: &Path, home: Option<&Path>) -> Result<()> {
@@ -290,6 +300,9 @@ fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
             || PathBuf::from("/nonexistent-home").join(rest),
             |h| h.join(rest),
         );
+    }
+    if let Some(rest) = raw.strip_prefix('~') {
+        return PathBuf::from("/nonexistent-home").join(rest);
     }
     PathBuf::from(raw)
 }

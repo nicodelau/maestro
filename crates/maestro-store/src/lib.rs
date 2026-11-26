@@ -208,6 +208,17 @@ impl EventSink for Store {
         let tx = conn.transaction().map_err(store_err)?;
 
         match &e.event {
+            Event::JobCreated { workflow } => {
+                let job_id = require_job(&e, "job_created")?;
+                let inserted = jobs::ensure_job_exists(&tx, &e.project, job_id, workflow, e.ts_ms)?;
+                if !inserted {
+                    let existing = events::find_job_created_seq(&tx, job_id)?;
+                    if let Some(existing_seq) = existing {
+                        tx.commit().map_err(store_err)?;
+                        return Ok(existing_seq);
+                    }
+                }
+            }
             Event::JobStatusChanged { from, to } => {
                 let job_id = require_job(&e, "job_status_changed")?;
                 jobs::apply_status_change(&tx, job_id, *from, *to, e.ts_ms)?;
@@ -312,5 +323,10 @@ impl IdempotencyLedger for Store {
     fn complete(&self, project: &ProjectId, key: &str) -> Result<()> {
         let conn = self.lock_conn()?;
         idempotency::complete_idempotency(&conn, project, key, now_ms())
+    }
+
+    fn abort(&self, project: &ProjectId, key: &str, job: &JobId) -> Result<()> {
+        let conn = self.lock_conn()?;
+        idempotency::abort_idempotency(&conn, project, key, job)
     }
 }

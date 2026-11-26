@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use maestro_adapters::{AgyAdapter, ClaudeAdapter};
 use maestro_core::{
-    AgentKind, Allowlist, ErrorCode, Event, JobId, Outcome, Profile, ProfileGuard, ProjectId,
-    SessionRegistry, StepId,
+    countable_tokens, AgentKind, Allowlist, ErrorCode, Event, JobId, Outcome, Profile,
+    ProfileGuard, ProjectId, SessionRegistry, StepId, TokenUsage,
 };
 use maestro_store::Store;
 use maestro_supervisor::{
-    AgyPermits, ClaudePermits, Executor, FakeExecutor, LlmPolicy, McpCatalog, PermissionMode,
-    ScriptedCall, ScriptedExecutor, StepRun, Supervisor, SupervisorConfig,
+    billable_tokens, AgyPermits, ClaudePermits, Executor, FakeExecutor, LlmPolicy, McpCatalog,
+    PermissionMode, ScriptedCall, ScriptedExecutor, StepRun, Supervisor, SupervisorConfig,
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -546,13 +546,12 @@ async fn session_recorded_only_on_success_within_budget() {
     );
     assert!(!store.is_recorded(AgentKind::Claude, session_id).unwrap());
 
-    // 2. PolicyDenied run does NOT record the session.
-    let exec_deny = Arc::new(
-        FakeExecutor::from_manifest(&fixtures_root(), "synthetic/claude/permission-denied")
-            .unwrap(),
+    // 2. Non-resumable failure (AuthRequired) does NOT record the session.
+    let exec_auth = Arc::new(
+        FakeExecutor::from_manifest(&fixtures_root(), "synthetic/claude/auth-401").unwrap(),
     );
-    let sup_deny = make_supervisor(exec_deny, store.clone(), dir.path());
-    let denied = sup_deny
+    let sup_auth = make_supervisor(exec_auth, store.clone(), dir.path());
+    let auth_fail = sup_auth
         .run_step_with(
             StepRun {
                 project: ProjectId::new("proj-sess").unwrap(),
@@ -571,14 +570,79 @@ async fn session_recorded_only_on_success_within_budget() {
         )
         .await;
     assert_eq!(
-        denied.result.outcome,
-        Outcome::Failure(ErrorCode::PolicyDenied)
+        auth_fail.result.outcome,
+        Outcome::Failure(ErrorCode::AuthRequired)
     );
     assert!(!store.is_recorded(AgentKind::Claude, session_id).unwrap());
 
-    // 3. Successful run within budget DOES record the session.
+    // 3. Over-budget PolicyDenied run does NOT record the session.
+    let exec_deny_over = Arc::new(
+        FakeExecutor::from_manifest(&fixtures_root(), "synthetic/claude/permission-denied")
+            .unwrap(),
+    );
+    let sup_deny_over = make_supervisor(exec_deny_over, store.clone(), dir.path());
+    let deny_over = sup_deny_over
+        .run_step_with(
+            StepRun {
+                project: ProjectId::new("proj-sess").unwrap(),
+                job: JobId::new("job-sess-2b").unwrap(),
+                step: StepId::new("step-1").unwrap(),
+                adapter: Arc::new(ClaudeAdapter),
+                prompt: "hello".to_owned(),
+                model_slug: "claude-opus-5-5".to_owned(),
+                resume: None,
+                mcp_servers: vec![],
+                timeout: Duration::from_secs(30),
+                cwd: dir.path().to_path_buf(),
+            },
+            LlmPolicy {
+                budget_tokens: Some(10),
+                ..LlmPolicy::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        deny_over.result.outcome,
+        Outcome::Failure(ErrorCode::BudgetExceeded)
+    );
+    assert!(!store.is_recorded(AgentKind::Claude, session_id).unwrap());
+
+    // 4. Within-budget PolicyDenied run with permission denials DOES record the session (B1)
+    // so approval rerun can --resume it.
+    let exec_deny = Arc::new(
+        FakeExecutor::from_manifest(&fixtures_root(), "synthetic/claude/permission-denied")
+            .unwrap(),
+    );
+    let sup_deny = make_supervisor(exec_deny, store.clone(), dir.path());
+    let denied = sup_deny
+        .run_step_with(
+            StepRun {
+                project: ProjectId::new("proj-sess").unwrap(),
+                job: JobId::new("job-sess-2c").unwrap(),
+                step: StepId::new("step-1").unwrap(),
+                adapter: Arc::new(ClaudeAdapter),
+                prompt: "hello".to_owned(),
+                model_slug: "claude-opus-5-5".to_owned(),
+                resume: None,
+                mcp_servers: vec![],
+                timeout: Duration::from_secs(30),
+                cwd: dir.path().to_path_buf(),
+            },
+            LlmPolicy::default(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        denied.result.outcome,
+        Outcome::Failure(ErrorCode::PolicyDenied)
+    );
+    assert!(store.is_recorded(AgentKind::Claude, session_id).unwrap());
+
+    // 5. Successful run within budget DOES record the session.
+    let store_ok = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
     let exec_ok = Arc::new(FakeExecutor::from_manifest(&fixtures_root(), "claude/ok").unwrap());
-    let sup_ok = make_supervisor(exec_ok, store.clone(), dir.path());
+    let sup_ok = make_supervisor(exec_ok, store_ok.clone(), dir.path());
     let ok = sup_ok
         .run_step_with(
             StepRun {
@@ -602,5 +666,123 @@ async fn session_recorded_only_on_success_within_budget() {
         .await;
     assert!(ok.result.is_success());
     assert!(!ok.budget_exceeded);
-    assert!(store.is_recorded(AgentKind::Claude, session_id).unwrap());
+    assert!(store_ok.is_recorded(AgentKind::Claude, session_id).unwrap());
+}
+
+#[tokio::test]
+async fn budget_single_countable_tokens_rule() {
+    let usage = TokenUsage {
+        input: 1_000,
+        output: 200,
+        thinking: 5_000,
+        cache_read: 10_000,
+        cache_creation: 0,
+        total: 16_200,
+    };
+    // Decision D4: total - cache_read; thinking tokens are NOT subtracted.
+    assert_eq!(countable_tokens(&usage), 6_200);
+    assert_eq!(billable_tokens(&usage), 6_200);
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
+
+    let agy_lines = vec![
+        r#"{"event":"init","conversation_id":"c-budget","init":{"model":"gemini-4-neon-xhigh","permission_mode":"default"}}"#.to_owned(),
+        r#"{"event":"result","result":{"conversation_id":"c-budget","status":"SUCCESS","response":"ok","duration_seconds":1.0,"num_turns":1,"usage":{"input_tokens":1000,"output_tokens":200,"thinking_tokens":5000,"cache_read_tokens":10000,"total_tokens":16200},"finished_reason":"end_turn"}}"#.to_owned(),
+    ];
+
+    // Budget 4_000 < 6_200 countable tokens (includes thinking) -> BudgetExceeded.
+    let exec_over = Arc::new(FakeExecutor::from_lines(agy_lines.clone(), 0));
+    let sup_over = make_supervisor(exec_over, store.clone(), dir.path());
+    let over = sup_over
+        .run_step_with(
+            StepRun {
+                project: ProjectId::new("proj-d4").unwrap(),
+                job: JobId::new("job-d4-1").unwrap(),
+                step: StepId::new("step-1").unwrap(),
+                adapter: Arc::new(AgyAdapter),
+                prompt: "think".to_owned(),
+                model_slug: "gemini-4-neon-xhigh".to_owned(),
+                resume: None,
+                mcp_servers: vec![],
+                timeout: Duration::from_secs(30),
+                cwd: dir.path().to_path_buf(),
+            },
+            LlmPolicy {
+                budget_tokens: Some(4_000),
+                ..LlmPolicy::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        over.result.outcome,
+        Outcome::Failure(ErrorCode::BudgetExceeded)
+    );
+    assert!(over.budget_exceeded);
+
+    // Budget 7_000 >= 6_200 countable tokens -> Success.
+    let exec_ok = Arc::new(FakeExecutor::from_lines(agy_lines, 0));
+    let sup_ok = make_supervisor(exec_ok, store.clone(), dir.path());
+    let ok = sup_ok
+        .run_step_with(
+            StepRun {
+                project: ProjectId::new("proj-d4").unwrap(),
+                job: JobId::new("job-d4-2").unwrap(),
+                step: StepId::new("step-1").unwrap(),
+                adapter: Arc::new(AgyAdapter),
+                prompt: "think".to_owned(),
+                model_slug: "gemini-4-neon-xhigh".to_owned(),
+                resume: None,
+                mcp_servers: vec![],
+                timeout: Duration::from_secs(30),
+                cwd: dir.path().to_path_buf(),
+            },
+            LlmPolicy {
+                budget_tokens: Some(7_000),
+                ..LlmPolicy::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(ok.result.is_success());
+    assert!(!ok.budget_exceeded);
+
+    // I4: Claude emits incremental Usage from assistant.message.usage so cutoff happens mid-stream.
+    let claude_stream = vec![
+        r#"{"type":"system","subtype":"init","session_id":"s-mid","model":"claude-opus-5-5","permissionMode":"default","apiKeySource":"none"}"#.to_owned(),
+        r#"{"type":"assistant","message":{"id":"msg_1","model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"part 1"}],"usage":{"input_tokens":5000,"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"session_id":"s-mid"}"#.to_owned(),
+        r#"{"type":"assistant","message":{"id":"msg_2","model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"part 2"}],"usage":{"input_tokens":5000,"output_tokens":1000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"session_id":"s-mid"}"#.to_owned(),
+        r#"{"type":"assistant","message":{"id":"msg_3","model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"NEVER_REACHED"}],"usage":{"input_tokens":1000,"output_tokens":100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"session_id":"s-mid"}"#.to_owned(),
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":3,"session_id":"s-mid","result":"NEVER_REACHED","usage":{"input_tokens":11000,"output_tokens":2100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"permission_denials":[]}"#.to_owned(),
+    ];
+    let exec_mid = Arc::new(FakeExecutor::from_lines(claude_stream, 0));
+    let sup_mid = make_supervisor(exec_mid.clone(), store, dir.path());
+    let mid = sup_mid
+        .run_step_with(
+            StepRun {
+                project: ProjectId::new("proj-d4").unwrap(),
+                job: JobId::new("job-d4-3").unwrap(),
+                step: StepId::new("step-1").unwrap(),
+                adapter: Arc::new(ClaudeAdapter),
+                prompt: "stream".to_owned(),
+                model_slug: "claude-opus-5-5".to_owned(),
+                resume: None,
+                mcp_servers: vec![],
+                timeout: Duration::from_secs(30),
+                cwd: dir.path().to_path_buf(),
+            },
+            LlmPolicy {
+                budget_tokens: Some(10_000),
+                ..LlmPolicy::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        mid.result.outcome,
+        Outcome::Failure(ErrorCode::BudgetExceeded)
+    );
+    assert!(mid.budget_exceeded);
+    assert_eq!(exec_mid.terminated_count(), 1);
 }

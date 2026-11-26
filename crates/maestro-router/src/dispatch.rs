@@ -228,14 +228,10 @@ impl RoleBackend for Dispatcher {
 
         if cand1.agent == AgentKind::Grok && !self.cfg.grok.enabled {
             return RoleReport {
-                result: failure_result(
-                    AgentKind::Grok,
-                    ErrorCode::AdapterUnsupported,
-                    "grok adapter is disabled (grok.enabled = false)".to_owned(),
-                ),
-                agent: AgentKind::Grok,
-                model_slug: model1,
-                turns: None,
+                result: report0.result,
+                agent: cand0.agent,
+                model_slug: model0,
+                turns: report0.turns,
                 fell_back: false,
             };
         }
@@ -365,6 +361,7 @@ fn failure_result(agent: AgentKind, code: ErrorCode, detail: String) -> Executio
         usage: TokenUsage::default(),
         quota: None,
         permission_denials: Vec::new(),
+        denied_tool_rules: Vec::new(),
         list_price_equivalent_usd: None,
         duration_ms: 0,
         stderr_tail: String::new(),

@@ -42,7 +42,7 @@ impl HttpTransport for UreqTransport {
             Err(ureq::Error::Status(code, _)) => Ok(code),
             Err(ureq::Error::Transport(err)) => Err(MaestroError::new(
                 ErrorCode::Network,
-                format!("ntfy HTTP transport error: {err}"),
+                format!("ntfy HTTP transport error: {:?}", err.kind()),
             )),
         }
     }

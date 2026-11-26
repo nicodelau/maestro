@@ -193,6 +193,9 @@ pub trait IdempotencyLedger: Send + Sync {
     ) -> Result<IdempotencyState>;
     fn restart(&self, project: &ProjectId, key: &str, job: &JobId, step: &StepId) -> Result<()>;
     fn complete(&self, project: &ProjectId, key: &str) -> Result<()>;
+    fn abort(&self, _project: &ProjectId, _key: &str, _job: &JobId) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<T: IdempotencyLedger + ?Sized> IdempotencyLedger for Arc<T> {
@@ -212,5 +215,9 @@ impl<T: IdempotencyLedger + ?Sized> IdempotencyLedger for Arc<T> {
 
     fn complete(&self, project: &ProjectId, key: &str) -> Result<()> {
         (**self).complete(project, key)
+    }
+
+    fn abort(&self, project: &ProjectId, key: &str, job: &JobId) -> Result<()> {
+        (**self).abort(project, key, job)
     }
 }

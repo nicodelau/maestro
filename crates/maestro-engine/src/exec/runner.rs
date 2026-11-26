@@ -22,7 +22,7 @@ use crate::exec::artifacts::{
 };
 use crate::exec::context::{build_context_bundle, role_slug, ContextRequest};
 use crate::exec::preflight::RunPlan;
-use crate::exec::retry::should_retry_on_fail;
+use crate::exec::retry::{is_non_retryable_result, should_retry_on_fail};
 use crate::exec::shell::build_segment_spec;
 use crate::exec::when_eval::{eval_when, StepEvalRecord};
 use crate::model::{ApprovalShow, BudgetSpec, NotifyMode, Step, StepKind};
@@ -79,6 +79,7 @@ enum StepOutcome {
     Failed {
         code: ErrorCode,
         from_waiting_approval: bool,
+        no_retry: bool,
     },
     Cancelled {
         from_waiting_approval: bool,
@@ -108,7 +109,7 @@ pub async fn run_job(
     vars.insert("profile".to_owned(), env.profile.as_str().to_owned());
     vars.insert("project".to_owned(), env.project.id.as_str().to_owned());
 
-    let _ = deps.sink.append(EventEnvelope {
+    if let Err(err) = deps.sink.append(EventEnvelope {
         seq: None,
         ts_ms: now_ms(),
         profile: env.profile,
@@ -118,7 +119,14 @@ pub async fn run_job(
         event: Event::JobCreated {
             workflow: plan.workflow.name.clone(),
         },
-    });
+    }) {
+        return JobReport {
+            status: JobStatus::Blocked,
+            failed_step: None,
+            code: Some(err.code),
+            usage: TokenUsage::default(),
+        };
+    }
 
     if let Err(err) = emit_job_status(
         &*deps.sink,
@@ -169,20 +177,28 @@ pub async fn run_job(
             StepOutcome::Failed {
                 code,
                 from_waiting_approval,
+                ..
             } => {
                 return finish_blocked(&mut ctx, Some(&step.id), code, from_waiting_approval);
             }
         }
     }
 
-    let _ = emit_job_status(
+    if let Err(err) = emit_job_status(
         &*deps.sink,
         env.profile,
         &env.project.id,
         &env.job,
         ctx.job_status,
         JobStatus::Done,
-    );
+    ) {
+        return JobReport {
+            status: JobStatus::Blocked,
+            failed_step: None,
+            code: Some(err.code),
+            usage: ctx.total_usage,
+        };
+    }
     ctx.job_status = JobStatus::Done;
 
     let ev = NotifyEvent {
@@ -217,6 +233,7 @@ async fn execute_step_with_retry(
     let StepOutcome::Failed {
         code,
         from_waiting_approval: false,
+        no_retry: false,
     } = first
     else {
         return first;
@@ -243,7 +260,7 @@ async fn execute_step_with_retry(
         .get(&target_id)
         .is_some_and(|r| r.status == Some(StepStatus::Done));
     if target_was_done {
-        let _ = emit_step_status(
+        if let Err(err) = emit_step_status(
             &*ctx.deps.sink,
             ctx.env.profile,
             &ctx.env.project.id,
@@ -251,7 +268,13 @@ async fn execute_step_with_retry(
             &target_id,
             StepStatus::Done,
             StepStatus::Queued,
-        );
+        ) {
+            return StepOutcome::Failed {
+                code: err.code,
+                from_waiting_approval: false,
+                no_retry: true,
+            };
+        }
     }
 
     let target_outcome =
@@ -261,7 +284,7 @@ async fn execute_step_with_retry(
         other => return other,
     }
 
-    let _ = emit_step_status(
+    if let Err(err) = emit_step_status(
         &*ctx.deps.sink,
         ctx.env.profile,
         &ctx.env.project.id,
@@ -269,7 +292,13 @@ async fn execute_step_with_retry(
         &step.id,
         StepStatus::Blocked,
         StepStatus::Queued,
-    );
+    ) {
+        return StepOutcome::Failed {
+            code: err.code,
+            from_waiting_approval: false,
+            no_retry: true,
+        };
+    }
 
     execute_single_step(ctx, idx, &[], false, false, cancel).await
 }
@@ -290,7 +319,7 @@ async fn execute_single_step(
             match eval_when(when_expr, &ctx.eval_records) {
                 Ok(true) => {}
                 Ok(false) => {
-                    let _ = ctx.deps.sink.append(EventEnvelope {
+                    if let Err(err) = ctx.deps.sink.append(EventEnvelope {
                         seq: None,
                         ts_ms: now_ms(),
                         profile: ctx.env.profile,
@@ -300,7 +329,13 @@ async fn execute_single_step(
                         event: Event::StepSkipped {
                             reason: maestro_core::SkipReason::WhenFalse,
                         },
-                    });
+                    }) {
+                        return StepOutcome::Failed {
+                            code: err.code,
+                            from_waiting_approval: false,
+                            no_retry: true,
+                        };
+                    }
                     ctx.eval_records.insert(
                         step.id.clone(),
                         StepEvalRecord {
@@ -312,7 +347,7 @@ async fn execute_single_step(
                     return StepOutcome::Skipped;
                 }
                 Err(err) => {
-                    let _ = emit_step_status(
+                    if let Err(store_err) = emit_step_status(
                         &*ctx.deps.sink,
                         ctx.env.profile,
                         &ctx.env.project.id,
@@ -320,8 +355,14 @@ async fn execute_single_step(
                         &step.id,
                         StepStatus::Queued,
                         StepStatus::Running,
-                    );
-                    let _ = emit_step_status(
+                    ) {
+                        return StepOutcome::Failed {
+                            code: store_err.code,
+                            from_waiting_approval: false,
+                            no_retry: true,
+                        };
+                    }
+                    if let Err(store_err) = emit_step_status(
                         &*ctx.deps.sink,
                         ctx.env.profile,
                         &ctx.env.project.id,
@@ -329,11 +370,18 @@ async fn execute_single_step(
                         &step.id,
                         StepStatus::Running,
                         StepStatus::Blocked,
-                    );
+                    ) {
+                        return StepOutcome::Failed {
+                            code: store_err.code,
+                            from_waiting_approval: false,
+                            no_retry: true,
+                        };
+                    }
                     emit_step_finished(ctx, &step.id, Outcome::Failure(err.code), None);
                     return StepOutcome::Failed {
                         code: err.code,
                         from_waiting_approval: false,
+                        no_retry: false,
                     };
                 }
             }
@@ -341,6 +389,7 @@ async fn execute_single_step(
     }
 
     let mut already_running = false;
+    let mut idempotency_started = false;
 
     if !skip_when_and_idempotency {
         if let Some(idem_key) = &step.idempotency {
@@ -349,9 +398,11 @@ async fn execute_single_step(
                 .idempotency
                 .begin(&ctx.env.project.id, idem_key, &ctx.env.job, &step.id)
             {
-                Ok(IdempotencyState::Fresh) => {}
+                Ok(IdempotencyState::Fresh) => {
+                    idempotency_started = true;
+                }
                 Ok(IdempotencyState::AlreadyDone) => {
-                    let _ = ctx.deps.sink.append(EventEnvelope {
+                    if let Err(err) = ctx.deps.sink.append(EventEnvelope {
                         seq: None,
                         ts_ms: now_ms(),
                         profile: ctx.env.profile,
@@ -361,7 +412,13 @@ async fn execute_single_step(
                         event: Event::StepSkipped {
                             reason: maestro_core::SkipReason::Idempotent,
                         },
-                    });
+                    }) {
+                        return StepOutcome::Failed {
+                            code: err.code,
+                            from_waiting_approval: false,
+                            no_retry: true,
+                        };
+                    }
                     ctx.eval_records.insert(
                         step.id.clone(),
                         StepEvalRecord {
@@ -373,7 +430,7 @@ async fn execute_single_step(
                     return StepOutcome::Skipped;
                 }
                 Ok(IdempotencyState::Uncertain) => {
-                    let _ = emit_step_status(
+                    if let Err(err) = emit_step_status(
                         &*ctx.deps.sink,
                         ctx.env.profile,
                         &ctx.env.project.id,
@@ -381,7 +438,13 @@ async fn execute_single_step(
                         &step.id,
                         StepStatus::Queued,
                         StepStatus::Running,
-                    );
+                    ) {
+                        return StepOutcome::Failed {
+                            code: err.code,
+                            from_waiting_approval: false,
+                            no_retry: true,
+                        };
+                    }
                     already_running = true;
                     ctx.approval_seq += 1;
                     let aid = approval_id(&ctx.env.job, &step.id, ctx.approval_seq);
@@ -413,11 +476,12 @@ async fn execute_single_step(
                                 &ctx.env.job,
                                 &step.id,
                             ) {
-                                return fail_running_step(ctx, &step.id, err.code, None);
+                                return fail_running_step(ctx, &step.id, err.code, None, true);
                             }
+                            idempotency_started = true;
                         }
                         Ok(ApprovalOutcome::Rejected) => {
-                            let _ = emit_step_status(
+                            if let Err(err) = emit_step_status(
                                 &*ctx.deps.sink,
                                 ctx.env.profile,
                                 &ctx.env.project.id,
@@ -425,7 +489,13 @@ async fn execute_single_step(
                                 &step.id,
                                 StepStatus::WaitingApproval,
                                 StepStatus::Blocked,
-                            );
+                            ) {
+                                return StepOutcome::Failed {
+                                    code: err.code,
+                                    from_waiting_approval: true,
+                                    no_retry: true,
+                                };
+                            }
                             emit_step_finished(
                                 ctx,
                                 &step.id,
@@ -435,6 +505,7 @@ async fn execute_single_step(
                             return StepOutcome::Failed {
                                 code: ErrorCode::PolicyDenied,
                                 from_waiting_approval: true,
+                                no_retry: true,
                             };
                         }
                         Ok(ApprovalOutcome::Cancelled) => {
@@ -446,12 +517,13 @@ async fn execute_single_step(
                             return StepOutcome::Failed {
                                 code: err.code,
                                 from_waiting_approval: true,
+                                no_retry: true,
                             };
                         }
                     }
                 }
                 Err(err) => {
-                    let _ = emit_step_status(
+                    if let Err(store_err) = emit_step_status(
                         &*ctx.deps.sink,
                         ctx.env.profile,
                         &ctx.env.project.id,
@@ -459,15 +531,21 @@ async fn execute_single_step(
                         &step.id,
                         StepStatus::Queued,
                         StepStatus::Running,
-                    );
-                    return fail_running_step(ctx, &step.id, err.code, None);
+                    ) {
+                        return StepOutcome::Failed {
+                            code: store_err.code,
+                            from_waiting_approval: false,
+                            no_retry: true,
+                        };
+                    }
+                    return fail_running_step(ctx, &step.id, err.code, None, true);
                 }
             }
         }
     }
 
     if !already_running {
-        let _ = emit_step_status(
+        if let Err(err) = emit_step_status(
             &*ctx.deps.sink,
             ctx.env.profile,
             &ctx.env.project.id,
@@ -475,19 +553,42 @@ async fn execute_single_step(
             &step.id,
             StepStatus::Queued,
             StepStatus::Running,
-        );
+        ) {
+            if let (true, Some(idem_key)) = (idempotency_started, step.idempotency.as_deref()) {
+                let _ = ctx
+                    .deps
+                    .idempotency
+                    .abort(&ctx.env.project.id, idem_key, &ctx.env.job);
+            }
+            return StepOutcome::Failed {
+                code: err.code,
+                from_waiting_approval: false,
+                no_retry: true,
+            };
+        }
     }
 
-    match step.kind() {
+    let outcome = match step.kind() {
         Some(StepKind::Fanout) | None => {
-            fail_running_step(ctx, &step.id, ErrorCode::AdapterUnsupported, None)
+            fail_running_step(ctx, &step.id, ErrorCode::AdapterUnsupported, None, false)
         }
         Some(StepKind::Run) => execute_run_step(ctx, step, cancel).await,
         Some(StepKind::Role) => {
             execute_role_step(ctx, step, extra_context, prefer_resume, cancel).await
         }
         Some(StepKind::Approval) => execute_approval_step(ctx, step, cancel).await,
+    };
+
+    if let (true, StepOutcome::Failed { .. }, Some(idem_key)) =
+        (idempotency_started, &outcome, step.idempotency.as_deref())
+    {
+        let _ = ctx
+            .deps
+            .idempotency
+            .abort(&ctx.env.project.id, idem_key, &ctx.env.job);
     }
+
+    outcome
 }
 
 async fn execute_run_step(
@@ -496,7 +597,7 @@ async fn execute_run_step(
     cancel: &CancellationToken,
 ) -> StepOutcome {
     let Some(segments) = ctx.plan.parsed_runs.get(&step.id) else {
-        return fail_running_step(ctx, &step.id, ErrorCode::WorkflowInvalid, None);
+        return fail_running_step(ctx, &step.id, ErrorCode::WorkflowInvalid, None, false);
     };
 
     let budget = resolve_step_budget(
@@ -522,7 +623,7 @@ async fn execute_run_step(
             timeout,
         ) {
             Ok(spec) => specs.push(spec),
-            Err(err) => return fail_running_step(ctx, &step.id, err.code, None),
+            Err(err) => return fail_running_step(ctx, &step.id, err.code, None, false),
         }
     }
 
@@ -539,7 +640,7 @@ async fn execute_run_step(
 
         let mut proc = match ctx.deps.shell.spawn(&spec).await {
             Ok(p) => p,
-            Err(err) => return fail_running_step(ctx, &step.id, err.code, None),
+            Err(err) => return fail_running_step(ctx, &step.id, err.code, None, false),
         };
 
         let deadline = tokio::time::Instant::now() + timeout;
@@ -553,7 +654,7 @@ async fn execute_run_step(
                 }
                 () = tokio::time::sleep_until(deadline) => {
                     let _ = proc.terminate(TERMINATE_GRACE).await;
-                    return fail_running_step(ctx, &step.id, ErrorCode::Timeout, None);
+                    return fail_running_step(ctx, &step.id, ErrorCode::Timeout, None, false);
                 }
                 () = tokio::time::sleep(CONTROL_POLL_INTERVAL) => {
                     if check_cancel_control(&*ctx.deps.controls, &ctx.env.job).unwrap_or(false) {
@@ -582,7 +683,7 @@ async fn execute_run_step(
                             seg_stdout.push_str(&line);
                             if combined_stdout.len() + seg_stdout.len() > RUN_STDOUT_MAX_BYTES {
                                 let _ = proc.terminate(TERMINATE_GRACE).await;
-                                return fail_running_step(ctx, &step.id, ErrorCode::OutputInvalid, None);
+                                return fail_running_step(ctx, &step.id, ErrorCode::OutputInvalid, None, false);
                             }
                         }
                         None => break,
@@ -617,7 +718,7 @@ async fn execute_run_step(
             };
         }
         if exit.timed_out {
-            return fail_running_step(ctx, &step.id, ErrorCode::Timeout, exit.code);
+            return fail_running_step(ctx, &step.id, ErrorCode::Timeout, exit.code, false);
         }
         if exit.code != Some(0) || exit.signal.is_some() {
             let stderr = proc.stderr_tail();
@@ -629,7 +730,7 @@ async fn execute_run_step(
                 format!("{combined_stdout}\n{stderr}")
             };
             ctx.last_run_failure = Some(combined);
-            return fail_running_step(ctx, &step.id, ErrorCode::Unknown, exit.code);
+            return fail_running_step(ctx, &step.id, ErrorCode::Unknown, exit.code, false);
         }
     }
 
@@ -641,7 +742,7 @@ async fn execute_run_step(
             step.output_schema.as_deref(),
             &ctx.env.repo_root,
         ) {
-            return fail_running_step(ctx, &step.id, err.code, last_exit_code);
+            return fail_running_step(ctx, &step.id, err.code, last_exit_code, false);
         }
         if out_name.ends_with(".json") {
             json_out = serde_json::from_str(&combined_stdout).ok();
@@ -656,18 +757,18 @@ async fn execute_run_step(
             content: combined_stdout.as_bytes(),
             sink: &*ctx.deps.sink,
         }) {
-            return fail_running_step(ctx, &step.id, err.code, last_exit_code);
+            return fail_running_step(ctx, &step.id, err.code, last_exit_code, false);
         }
         ctx.prior_outputs.insert(out_name.clone());
     }
 
     if let Some(idem_key) = &step.idempotency {
         if let Err(err) = ctx.deps.idempotency.complete(&ctx.env.project.id, idem_key) {
-            return fail_running_step(ctx, &step.id, err.code, last_exit_code);
+            return fail_running_step(ctx, &step.id, err.code, last_exit_code, false);
         }
     }
 
-    let _ = emit_step_status(
+    if let Err(err) = emit_step_status(
         &*ctx.deps.sink,
         ctx.env.profile,
         &ctx.env.project.id,
@@ -675,7 +776,13 @@ async fn execute_run_step(
         &step.id,
         StepStatus::Running,
         StepStatus::Done,
-    );
+    ) {
+        return StepOutcome::Failed {
+            code: err.code,
+            from_waiting_approval: false,
+            no_retry: true,
+        };
+    }
     emit_step_finished(ctx, &step.id, Outcome::Success, last_exit_code);
 
     ctx.eval_records.insert(
@@ -700,7 +807,7 @@ async fn execute_role_step(
     cancel: &CancellationToken,
 ) -> StepOutcome {
     let Some(role) = step.role else {
-        return fail_running_step(ctx, &step.id, ErrorCode::WorkflowInvalid, None);
+        return fail_running_step(ctx, &step.id, ErrorCode::WorkflowInvalid, None, false);
     };
 
     let attempt = {
@@ -733,7 +840,7 @@ async fn execute_role_step(
     .await
     {
         Ok(b) => b,
-        Err(err) => return fail_running_step(ctx, &step.id, err.code, None),
+        Err(err) => return fail_running_step(ctx, &step.id, err.code, None, false),
     };
 
     for msg in &bundle.warnings {
@@ -772,7 +879,7 @@ async fn execute_role_step(
         &*ctx.deps.sink,
     ) {
         Ok(p) => p,
-        Err(err) => return fail_running_step(ctx, &step.id, err.code, None),
+        Err(err) => return fail_running_step(ctx, &step.id, err.code, None, false),
     };
 
     let resume = if prefer_resume {
@@ -868,10 +975,21 @@ async fn execute_role_step(
                             external_id: sid.clone(),
                         });
                     let extra_tools = if report.agent == AgentKind::Claude {
-                        denials
+                        if !report.result.denied_tool_rules.is_empty() {
+                            report.result.denied_tool_rules.clone()
+                        } else {
+                            denials.clone()
+                        }
                     } else {
                         Vec::new()
                     };
+                    let granted_label = if !extra_tools.is_empty() {
+                        extra_tools.join(", ")
+                    } else {
+                        denials.join(", ")
+                    };
+                    let continue_prompt =
+                        format!("permission granted for {granted_label}; continue");
                     let retry_req = RoleRequest {
                         project: ctx.env.project.id.clone(),
                         workflow: ctx.plan.workflow.name.clone(),
@@ -879,7 +997,7 @@ async fn execute_role_step(
                         step: step.id.clone(),
                         role: role_slug(role).to_owned(),
                         attempt: attempt + 1,
-                        prompt: String::new(),
+                        prompt: continue_prompt,
                         mcp: step.mcp.clone().unwrap_or_default(),
                         budget,
                         cwd: ctx.env.repo_root.clone(),
@@ -900,12 +1018,20 @@ async fn execute_role_step(
                             from_waiting_approval: false,
                         },
                         Outcome::Failure(code) => {
-                            fail_running_step(ctx, &step.id, code, retry_report.result.exit.code)
+                            let no_retry = retry_report.fell_back
+                                || is_non_retryable_result(&retry_report.result);
+                            fail_running_step(
+                                ctx,
+                                &step.id,
+                                code,
+                                retry_report.result.exit.code,
+                                no_retry,
+                            )
                         }
                     }
                 }
                 Ok(ApprovalOutcome::Rejected) => {
-                    let _ = emit_step_status(
+                    if let Err(err) = emit_step_status(
                         &*ctx.deps.sink,
                         ctx.env.profile,
                         &ctx.env.project.id,
@@ -913,7 +1039,13 @@ async fn execute_role_step(
                         &step.id,
                         StepStatus::WaitingApproval,
                         StepStatus::Blocked,
-                    );
+                    ) {
+                        return StepOutcome::Failed {
+                            code: err.code,
+                            from_waiting_approval: true,
+                            no_retry: true,
+                        };
+                    }
                     emit_step_finished(
                         ctx,
                         &step.id,
@@ -923,6 +1055,7 @@ async fn execute_role_step(
                     StepOutcome::Failed {
                         code: ErrorCode::PolicyDenied,
                         from_waiting_approval: true,
+                        no_retry: true,
                     }
                 }
                 Ok(ApprovalOutcome::Cancelled) => StepOutcome::Cancelled {
@@ -931,10 +1064,14 @@ async fn execute_role_step(
                 Err(err) => StepOutcome::Failed {
                     code: err.code,
                     from_waiting_approval: true,
+                    no_retry: true,
                 },
             }
         }
-        Outcome::Failure(code) => fail_running_step(ctx, &step.id, code, report.result.exit.code),
+        Outcome::Failure(code) => {
+            let no_retry = report.fell_back || is_non_retryable_result(&report.result);
+            fail_running_step(ctx, &step.id, code, report.result.exit.code, no_retry)
+        }
     }
 }
 
@@ -944,7 +1081,7 @@ fn finalize_role_success(
     response_text: &Option<String>,
     exit_code: Option<i32>,
 ) -> StepOutcome {
-    let _ = emit_step_status(
+    if let Err(err) = emit_step_status(
         &*ctx.deps.sink,
         ctx.env.profile,
         &ctx.env.project.id,
@@ -952,7 +1089,13 @@ fn finalize_role_success(
         &step.id,
         StepStatus::Running,
         StepStatus::Verifying,
-    );
+    ) {
+        return StepOutcome::Failed {
+            code: err.code,
+            from_waiting_approval: false,
+            no_retry: true,
+        };
+    }
 
     let mut json_out = None;
     if let Some(out_name) = &step.out {
@@ -963,7 +1106,7 @@ fn finalize_role_success(
             step.output_schema.as_deref(),
             &ctx.env.repo_root,
         ) {
-            let _ = emit_step_status(
+            if let Err(store_err) = emit_step_status(
                 &*ctx.deps.sink,
                 ctx.env.profile,
                 &ctx.env.project.id,
@@ -971,11 +1114,18 @@ fn finalize_role_success(
                 &step.id,
                 StepStatus::Verifying,
                 StepStatus::Blocked,
-            );
+            ) {
+                return StepOutcome::Failed {
+                    code: store_err.code,
+                    from_waiting_approval: false,
+                    no_retry: true,
+                };
+            }
             emit_step_finished(ctx, &step.id, Outcome::Failure(err.code), exit_code);
             return StepOutcome::Failed {
                 code: err.code,
                 from_waiting_approval: false,
+                no_retry: false,
             };
         }
         if out_name.ends_with(".json") {
@@ -991,7 +1141,7 @@ fn finalize_role_success(
             content: content.as_bytes(),
             sink: &*ctx.deps.sink,
         }) {
-            let _ = emit_step_status(
+            if let Err(store_err) = emit_step_status(
                 &*ctx.deps.sink,
                 ctx.env.profile,
                 &ctx.env.project.id,
@@ -999,17 +1149,24 @@ fn finalize_role_success(
                 &step.id,
                 StepStatus::Verifying,
                 StepStatus::Blocked,
-            );
+            ) {
+                return StepOutcome::Failed {
+                    code: store_err.code,
+                    from_waiting_approval: false,
+                    no_retry: true,
+                };
+            }
             emit_step_finished(ctx, &step.id, Outcome::Failure(err.code), exit_code);
             return StepOutcome::Failed {
                 code: err.code,
                 from_waiting_approval: false,
+                no_retry: false,
             };
         }
         ctx.prior_outputs.insert(out_name.clone());
     }
 
-    let _ = emit_step_status(
+    if let Err(err) = emit_step_status(
         &*ctx.deps.sink,
         ctx.env.profile,
         &ctx.env.project.id,
@@ -1017,7 +1174,13 @@ fn finalize_role_success(
         &step.id,
         StepStatus::Verifying,
         StepStatus::Done,
-    );
+    ) {
+        return StepOutcome::Failed {
+            code: err.code,
+            from_waiting_approval: false,
+            no_retry: true,
+        };
+    }
     emit_step_finished(ctx, &step.id, Outcome::Success, exit_code);
 
     ctx.eval_records.insert(
@@ -1040,7 +1203,7 @@ async fn execute_approval_step(
     cancel: &CancellationToken,
 ) -> StepOutcome {
     let Some(spec) = &step.approval else {
-        return fail_running_step(ctx, &step.id, ErrorCode::WorkflowInvalid, None);
+        return fail_running_step(ctx, &step.id, ErrorCode::WorkflowInvalid, None, false);
     };
 
     ctx.approval_seq += 1;
@@ -1073,7 +1236,7 @@ async fn execute_approval_step(
     match outcome {
         Ok(ApprovalOutcome::Approved) => {
             ctx.job_status = JobStatus::Running;
-            let _ = emit_step_status(
+            if let Err(err) = emit_step_status(
                 &*ctx.deps.sink,
                 ctx.env.profile,
                 &ctx.env.project.id,
@@ -1081,7 +1244,13 @@ async fn execute_approval_step(
                 &step.id,
                 StepStatus::Running,
                 StepStatus::Done,
-            );
+            ) {
+                return StepOutcome::Failed {
+                    code: err.code,
+                    from_waiting_approval: false,
+                    no_retry: true,
+                };
+            }
             emit_step_finished(ctx, &step.id, Outcome::Success, None);
             ctx.eval_records.insert(
                 step.id.clone(),
@@ -1096,7 +1265,7 @@ async fn execute_approval_step(
             StepOutcome::Done
         }
         Ok(ApprovalOutcome::Rejected) => {
-            let _ = emit_step_status(
+            if let Err(err) = emit_step_status(
                 &*ctx.deps.sink,
                 ctx.env.profile,
                 &ctx.env.project.id,
@@ -1104,7 +1273,13 @@ async fn execute_approval_step(
                 &step.id,
                 StepStatus::WaitingApproval,
                 StepStatus::Blocked,
-            );
+            ) {
+                return StepOutcome::Failed {
+                    code: err.code,
+                    from_waiting_approval: true,
+                    no_retry: true,
+                };
+            }
             emit_step_finished(
                 ctx,
                 &step.id,
@@ -1114,6 +1289,7 @@ async fn execute_approval_step(
             StepOutcome::Failed {
                 code: ErrorCode::PolicyDenied,
                 from_waiting_approval: true,
+                no_retry: true,
             }
         }
         Ok(ApprovalOutcome::Cancelled) => StepOutcome::Cancelled {
@@ -1122,6 +1298,7 @@ async fn execute_approval_step(
         Err(err) => StepOutcome::Failed {
             code: err.code,
             from_waiting_approval: true,
+            no_retry: true,
         },
     }
 }
@@ -1201,8 +1378,9 @@ fn fail_running_step(
     step_id: &StepId,
     code: ErrorCode,
     exit_code: Option<i32>,
+    no_retry: bool,
 ) -> StepOutcome {
-    let _ = emit_step_status(
+    if let Err(err) = emit_step_status(
         &*ctx.deps.sink,
         ctx.env.profile,
         &ctx.env.project.id,
@@ -1210,7 +1388,13 @@ fn fail_running_step(
         step_id,
         StepStatus::Running,
         StepStatus::Blocked,
-    );
+    ) {
+        return StepOutcome::Failed {
+            code: err.code,
+            from_waiting_approval: false,
+            no_retry: true,
+        };
+    }
     emit_step_finished(ctx, step_id, Outcome::Failure(code), exit_code);
     ctx.eval_records.insert(
         step_id.clone(),
@@ -1225,6 +1409,7 @@ fn fail_running_step(
     StepOutcome::Failed {
         code,
         from_waiting_approval: false,
+        no_retry,
     }
 }
 

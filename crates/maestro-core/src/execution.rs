@@ -156,10 +156,34 @@ pub struct ExecutionResult {
     pub usage: TokenUsage,
     pub quota: Option<QuotaSnapshot>,
     pub permission_denials: Vec<String>,
+    #[serde(skip)]
+    pub denied_tool_rules: Vec<String>,
     pub list_price_equivalent_usd: Option<f64>,
     pub duration_ms: u64,
     pub stderr_tail: String,
     pub error_detail: Option<String>,
+}
+
+impl Default for ExecutionResult {
+    fn default() -> Self {
+        Self {
+            agent: AgentKind::Claude,
+            outcome: Outcome::Success,
+            exit: ExitStatusInfo::default(),
+            model_reported: None,
+            external_session_id: None,
+            permission_mode: None,
+            response_text: None,
+            usage: TokenUsage::default(),
+            quota: None,
+            permission_denials: Vec::new(),
+            denied_tool_rules: Vec::new(),
+            list_price_equivalent_usd: None,
+            duration_ms: 0,
+            stderr_tail: String::new(),
+            error_detail: None,
+        }
+    }
 }
 
 impl ExecutionResult {

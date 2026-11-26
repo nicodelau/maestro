@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use maestro_adapters::{Adapter, AgentEvent, Invocation};
 use maestro_core::{
-    now_ms, AgentKind, ErrorCode, Event, EventEnvelope, EventSink, ExecutionResult, ExitStatusInfo,
-    JobId, MaestroError, Outcome, ProfileGuard, ProjectId, SessionRegistry, StepId, TokenUsage,
+    countable_tokens, now_ms, sha256_hex, AgentKind, ErrorCode, Event, EventEnvelope, EventSink,
+    ExecutionResult, ExitStatusInfo, JobId, MaestroError, Outcome, ProfileGuard, ProjectId,
+    SessionRegistry, StepId, TokenUsage,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -13,7 +14,7 @@ use crate::executor::Executor;
 use crate::guard::pre_spawn_check;
 use crate::mcp::{write_step_mcp_config, McpCatalog};
 use crate::permits::{AgyPermit, AgyPermits, ClaudePermit, ClaudePermits};
-use crate::policy::{billable_tokens, LlmPolicy, StepReport};
+use crate::policy::{LlmPolicy, StepReport};
 use crate::slots::{ProcessSlots, SlotGuard};
 
 const MAX_ACTIVITY_LOG_LINES: usize = 200;
@@ -245,8 +246,9 @@ impl Supervisor {
         let pid = proc.pid();
         let pgid = proc.pgid();
 
+        let logged_args = redact_allowed_tools_args(&spec.args);
         let argv = maestro_core::RedactedArgv::new(
-            &spec.args,
+            &logged_args,
             spec.prompt_arg_index,
             spec.stdin.as_deref(),
         );
@@ -282,6 +284,7 @@ impl Supervisor {
                     usage: TokenUsage::default(),
                     quota: None,
                     permission_denials: Vec::new(),
+                    denied_tool_rules: Vec::new(),
                     list_price_equivalent_usd: None,
                     duration_ms,
                     stderr_tail,
@@ -366,7 +369,7 @@ impl Supervisor {
                                             &mut append_error,
                                         );
                                         billable_used =
-                                            billable_used.saturating_add(billable_tokens(&usage));
+                                            billable_used.saturating_add(countable_tokens(&usage));
                                         if policy
                                             .budget_tokens
                                             .is_some_and(|limit| billable_used > limit)
@@ -465,7 +468,10 @@ impl Supervisor {
             apply_store_error(&mut result, err);
         }
 
-        if result.is_success() && !budget_exceeded {
+        let recordable_outcome = result.is_success()
+            || (result.error_code() == Some(ErrorCode::PolicyDenied)
+                && !result.permission_denials.is_empty());
+        if recordable_outcome && !budget_exceeded {
             let record_err = result.external_session_id.as_deref().and_then(|ext_id| {
                 let model = result.model_reported.as_deref().unwrap_or(&req.model_slug);
                 self.sessions
@@ -571,6 +577,7 @@ impl Supervisor {
             usage: TokenUsage::default(),
             quota: None,
             permission_denials: Vec::new(),
+            denied_tool_rules: Vec::new(),
             list_price_equivalent_usd: None,
             duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
             stderr_tail: String::new(),
@@ -601,6 +608,43 @@ impl Supervisor {
             append_error.get_or_insert(err);
         }
     }
+}
+
+fn redact_allowed_tools_args(args: &[String]) -> Vec<String> {
+    let mut out = args.to_vec();
+    let mut i = 0;
+    while i < out.len() {
+        if out[i] == "--allowedTools" {
+            if let Some(val) = out.get_mut(i + 1) {
+                *val = redact_allowed_tools_list(val);
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = out[i].strip_prefix("--allowedTools=") {
+            let redacted = format!("--allowedTools={}", redact_allowed_tools_list(val));
+            out[i] = redacted;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn redact_allowed_tools_list(raw: &str) -> String {
+    raw.split(',')
+        .map(redact_allowed_tool_entry)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn redact_allowed_tool_entry(entry: &str) -> String {
+    if let Some((name, rest)) = entry.split_once('(') {
+        if let Some(spec) = rest.strip_suffix(')') {
+            let digest = sha256_hex(spec);
+            let short = digest.get(..8).unwrap_or(&digest);
+            return format!("{name}(<sha256:{short}>)");
+        }
+    }
+    entry.to_owned()
 }
 
 fn apply_store_error(result: &mut ExecutionResult, err: MaestroError) {
