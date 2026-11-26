@@ -1,0 +1,347 @@
+use std::sync::Arc;
+use std::thread;
+
+use maestro_core::{
+    now_ms, AgentKind, ErrorCode, Event, EventEnvelope, EventSink, JobId, JobStatus, Profile,
+    ProjectId, SessionRegistry, StepId,
+};
+use rusqlite::Connection;
+use tempfile::tempdir;
+
+use maestro_store::Store;
+
+fn proj(name: &str) -> ProjectId {
+    ProjectId::new(name).unwrap()
+}
+
+fn job(name: &str) -> JobId {
+    JobId::new(name).unwrap()
+}
+
+fn step(name: &str) -> StepId {
+    StepId::new(name).unwrap()
+}
+
+fn env(profile: Profile, project: &ProjectId, job_id: Option<&JobId>, event: Event) -> EventEnvelope {
+    EventEnvelope {
+        seq: None,
+        ts_ms: now_ms(),
+        profile,
+        project: project.clone(),
+        job: job_id.cloned(),
+        step: None,
+        event,
+    }
+}
+
+#[test]
+fn open_creates_schema_v1_and_meta_profile() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("maestro.sqlite");
+    let store = Store::open(&db_path, Profile::Personal).unwrap();
+    assert_eq!(store.profile(), Profile::Personal);
+    drop(store);
+
+    let conn = Connection::open(&db_path).unwrap();
+    let version: String = conn
+        .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
+        .unwrap();
+    let profile: String = conn
+        .query_row("SELECT value FROM meta WHERE key = 'profile'", [], |r| r.get(0))
+        .unwrap();
+
+    assert_eq!(version, "1");
+    assert_eq!(profile, "personal");
+
+    for table in ["meta", "events", "jobs", "agent_sessions"] {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1, "missing table {table}");
+    }
+}
+
+#[test]
+fn open_rejects_db_of_other_profile() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("maestro.sqlite");
+    let _work = Store::open(&db_path, Profile::Work).unwrap();
+
+    let err = match Store::open(&db_path, Profile::Personal) {
+        Ok(_) => panic!("expected ProfileMismatch error"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code, ErrorCode::ProfileMismatch);
+}
+
+#[test]
+fn append_assigns_monotonic_seq() {
+    let store = Store::open_in_memory(Profile::Personal).unwrap();
+    let p = proj("maestro");
+
+    let s1 = store
+        .append(env(
+            Profile::Personal,
+            &p,
+            None,
+            Event::log_line(None, "first"),
+        ))
+        .unwrap();
+    let s2 = store
+        .append(env(
+            Profile::Personal,
+            &p,
+            None,
+            Event::log_line(None, "second"),
+        ))
+        .unwrap();
+    let s3 = store
+        .append(env(
+            Profile::Personal,
+            &p,
+            None,
+            Event::log_line(None, "third"),
+        ))
+        .unwrap();
+
+    assert!(s1 >= 1);
+    assert_eq!(s2, s1 + 1);
+    assert_eq!(s3, s2 + 1);
+}
+
+#[test]
+fn update_on_events_is_rejected() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("maestro.sqlite");
+    let store = Store::open(&db_path, Profile::Work).unwrap();
+    let p = proj("repo-a");
+    let seq = store
+        .append(env(Profile::Work, &p, None, Event::log_line(None, "hello")))
+        .unwrap();
+    drop(store);
+
+    let conn = Connection::open(&db_path).unwrap();
+    let res = conn.execute(
+        "UPDATE events SET kind = 'tampered' WHERE seq = ?1",
+        [seq],
+    );
+    assert!(res.is_err());
+    let msg = res.unwrap_err().to_string();
+    assert!(msg.contains("append-only"), "unexpected error: {msg}");
+}
+
+#[test]
+fn delete_on_events_is_rejected() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("maestro.sqlite");
+    let store = Store::open(&db_path, Profile::Work).unwrap();
+    let p = proj("repo-a");
+    let seq = store
+        .append(env(Profile::Work, &p, None, Event::log_line(None, "hello")))
+        .unwrap();
+    drop(store);
+
+    let conn = Connection::open(&db_path).unwrap();
+    let res = conn.execute("DELETE FROM events WHERE seq = ?1", [seq]);
+    assert!(res.is_err());
+    let msg = res.unwrap_err().to_string();
+    assert!(msg.contains("append-only"), "unexpected error: {msg}");
+}
+
+#[test]
+fn append_rejects_envelope_of_other_profile() {
+    let store = Store::open_in_memory(Profile::Personal).unwrap();
+    let p = proj("maestro");
+
+    let err = store
+        .append(env(
+            Profile::Work,
+            &p,
+            None,
+            Event::log_line(None, "cross-profile"),
+        ))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ProfileMismatch);
+
+    let events = store.events_for_project(&p, 0, 100).unwrap();
+    assert!(events.is_empty());
+}
+
+#[test]
+fn job_status_projection_follows_events_in_same_tx() {
+    let store = Store::open_in_memory(Profile::Personal).unwrap();
+    let p = proj("maestro");
+    let j = job("job-1");
+
+    store.create_job(&p, &j, "minimal").unwrap();
+    assert_eq!(store.job(&j).unwrap().unwrap().status, JobStatus::Queued);
+
+    store
+        .append(env(
+            Profile::Personal,
+            &p,
+            Some(&j),
+            Event::JobStatusChanged {
+                from: JobStatus::Queued,
+                to: JobStatus::Running,
+            },
+        ))
+        .unwrap();
+    assert_eq!(store.job(&j).unwrap().unwrap().status, JobStatus::Running);
+
+    store
+        .append(env(
+            Profile::Personal,
+            &p,
+            Some(&j),
+            Event::JobStatusChanged {
+                from: JobStatus::Running,
+                to: JobStatus::Verifying,
+            },
+        ))
+        .unwrap();
+    assert_eq!(store.job(&j).unwrap().unwrap().status, JobStatus::Verifying);
+
+    store
+        .append(env(
+            Profile::Personal,
+            &p,
+            Some(&j),
+            Event::JobStatusChanged {
+                from: JobStatus::Verifying,
+                to: JobStatus::Done,
+            },
+        ))
+        .unwrap();
+    assert_eq!(store.job(&j).unwrap().unwrap().status, JobStatus::Done);
+}
+
+#[test]
+fn job_invalid_transition_is_rejected_and_not_appended() {
+    let store = Store::open_in_memory(Profile::Personal).unwrap();
+    let p = proj("maestro");
+    let j = job("job-invalid");
+
+    store.create_job(&p, &j, "minimal").unwrap();
+    let before = store.events_for_project(&p, 0, 100).unwrap();
+
+    // queued -> done is not in the transition table
+    let err = store
+        .append(env(
+            Profile::Personal,
+            &p,
+            Some(&j),
+            Event::JobStatusChanged {
+                from: JobStatus::Queued,
+                to: JobStatus::Done,
+            },
+        ))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::WorkflowInvalid);
+
+    assert_eq!(store.job(&j).unwrap().unwrap().status, JobStatus::Queued);
+    let after = store.events_for_project(&p, 0, 100).unwrap();
+    assert_eq!(after.len(), before.len());
+}
+
+#[test]
+fn events_for_project_filters_project_and_after_seq() {
+    let store = Store::open_in_memory(Profile::Work).unwrap();
+    let p1 = proj("proj-one");
+    let p2 = proj("proj-two");
+
+    let s1 = store
+        .append(env(Profile::Work, &p1, None, Event::log_line(None, "p1-a")))
+        .unwrap();
+    let _s2 = store
+        .append(env(Profile::Work, &p2, None, Event::log_line(None, "p2-a")))
+        .unwrap();
+    let s3 = store
+        .append(env(Profile::Work, &p1, None, Event::log_line(None, "p1-b")))
+        .unwrap();
+    let s4 = store
+        .append(env(Profile::Work, &p1, None, Event::log_line(None, "p1-c")))
+        .unwrap();
+
+    let all_p1 = store.events_for_project(&p1, 0, 10).unwrap();
+    assert_eq!(all_p1.len(), 3);
+    assert_eq!(all_p1[0].seq, Some(s1));
+    assert_eq!(all_p1[1].seq, Some(s3));
+    assert_eq!(all_p1[2].seq, Some(s4));
+
+    let after_s1 = store.events_for_project(&p1, s1, 10).unwrap();
+    assert_eq!(after_s1.len(), 2);
+    assert_eq!(after_s1[0].seq, Some(s3));
+    assert_eq!(after_s1[1].seq, Some(s4));
+
+    let limited = store.events_for_project(&p1, 0, 2).unwrap();
+    assert_eq!(limited.len(), 2);
+    assert_eq!(limited[1].seq, Some(s3));
+}
+
+#[test]
+fn recorded_session_true_only_for_recorded_and_same_agent() {
+    let store = Store::open_in_memory(Profile::Personal).unwrap();
+    let p = proj("maestro");
+    let j = job("job-sess");
+    let st = step("spec");
+
+    assert!(!store.is_recorded(AgentKind::Claude, "ext-123").unwrap());
+    assert!(!store.is_recorded(AgentKind::Agy, "ext-123").unwrap());
+
+    store
+        .record(
+            AgentKind::Claude,
+            "ext-123",
+            &p,
+            &j,
+            &st,
+            "claude-opus-4-6",
+        )
+        .unwrap();
+
+    assert!(store.is_recorded(AgentKind::Claude, "ext-123").unwrap());
+    assert!(!store.is_recorded(AgentKind::Agy, "ext-123").unwrap());
+    assert!(!store.is_recorded(AgentKind::Claude, "other-id").unwrap());
+}
+
+#[test]
+fn appends_from_threads_are_serialized_without_gaps() {
+    let store = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
+    let p = proj("concurrent");
+    let threads = 6;
+    let per_thread = 20;
+
+    let mut handles = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let store = Arc::clone(&store);
+        let p = p.clone();
+        handles.push(thread::spawn(move || {
+            for i in 0..per_thread {
+                store
+                    .append(env(
+                        Profile::Personal,
+                        &p,
+                        None,
+                        Event::log_line(None, format!("t{t}-{i}")),
+                    ))
+                    .unwrap();
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let events = store.events_for_project(&p, 0, threads * per_thread + 10).unwrap();
+    assert_eq!(events.len(), threads * per_thread);
+    for (idx, item) in events.iter().enumerate() {
+        let expected_seq = i64::try_from(idx + 1).unwrap();
+        assert_eq!(item.seq, Some(expected_seq));
+    }
+}
