@@ -11,9 +11,10 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use maestro_core::{
-    now_ms, sha256_hex, truncate_log_line, AgentKind, Control, ControlOrigin, ControlQueue,
-    ControlRow, ErrorCode, Event, EventEnvelope, EventSink, IdempotencyLedger, IdempotencyState,
-    JobId, MaestroError, Profile, ProjectId, Result, SessionRegistry, StepId, LOG_LINE_MAX_CHARS,
+    now_ms, sanitize_step_detail, sha256_hex, truncate_log_line, AgentKind, Control, ControlOrigin,
+    ControlQueue, ControlRow, ErrorCode, Event, EventEnvelope, EventSink, IdempotencyLedger,
+    IdempotencyState, JobId, MaestroError, Profile, ProjectId, Result, SessionRegistry, StepId,
+    LOG_LINE_MAX_CHARS,
 };
 use rusqlite::Connection;
 
@@ -164,6 +165,12 @@ impl Store {
         let conn = self.lock_conn()?;
         events::query_events_for_project(&conn, project, after_seq, limit)
     }
+
+    /// Returns the last non-cancelled `Event::StepFinished` failure `(code, detail)` for `job`.
+    pub fn last_step_failure(&self, job: &JobId) -> Result<Option<(ErrorCode, Option<String>)>> {
+        let conn = self.lock_conn()?;
+        events::query_last_step_failure(&conn, job)
+    }
 }
 
 fn require_job_id<'a>(job: Option<&'a JobId>, kind: &str) -> Result<&'a JobId> {
@@ -233,6 +240,9 @@ impl EventSink for Store {
             if text.chars().count() > LOG_LINE_MAX_CHARS {
                 *text = truncate_log_line(text);
             }
+        }
+        if let Event::StepFinished { detail, .. } = &mut e.event {
+            *detail = detail.as_deref().and_then(sanitize_step_detail);
         }
 
         let mut conn = self.lock_conn()?;

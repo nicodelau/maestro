@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use maestro_core::{ProjectId, Result};
+use maestro_core::{block_reason_es, JobStatus, ProjectId, Result};
 use maestro_store::Store;
 
 /// Rendered output for `maestro --profile <p> jobs [--project <id>]` (§4.9).
@@ -27,10 +27,20 @@ pub fn run_jobs(store: &Store, project: Option<&ProjectId>, limit: usize) -> Res
                 .iter()
                 .map(|s| s.tokens_total)
                 .sum();
+            let reason_suffix = if job.status == JobStatus::Blocked {
+                store
+                    .last_step_failure(&job.job)
+                    .ok()
+                    .flatten()
+                    .map(|(code, detail)| format!("\t{}", block_reason_es(code, detail.as_deref())))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 stdout,
-                "  {}\t{}\t{}\t{}\ttokens={}",
-                job.job, job.project, job.workflow, job.status, tokens
+                "  {}\t{}\t{}\t{}\ttokens={}{}",
+                job.job, job.project, job.workflow, job.status, tokens, reason_suffix
             );
         }
     }

@@ -195,7 +195,7 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
             (popup, " SALIR ", lines)
         }
         ModalState::Help => {
-            let popup = centered_rect(area, 68, 21);
+            let popup = centered_rect(area, 68, 22);
             let section_style = Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD);
@@ -223,6 +223,7 @@ pub fn render_modal(f: &mut Frame, area: Rect, modal: &ModalState, theme: &Resol
                 Line::from("  ↑ / ↓         mover foco entre aprobaciones"),
                 Line::from("  a / r         aprobar / rechazar (confirma y/n)"),
                 Line::from("  c             cancelar job activo (confirma y/n)"),
+                Line::from("  R             reintentar job bloqueado"),
                 Line::from("  q             salir con confirmación (s/y)"),
                 Line::from(Span::styled(
                     "  ? / Esc       abrir / cerrar esta ayuda",

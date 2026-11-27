@@ -14,6 +14,9 @@ pub enum UiCommand {
     CancelJob {
         job: JobId,
     },
+    RetryJob {
+        job: JobId,
+    },
     CreateProject {
         id: String,
         repo: String,
@@ -37,6 +40,7 @@ impl fmt::Debug for UiCommand {
                 .field("approval_id", approval_id)
                 .finish(),
             Self::CancelJob { job } => f.debug_struct("CancelJob").field("job", job).finish(),
+            Self::RetryJob { job } => f.debug_struct("RetryJob").field("job", job).finish(),
             Self::CreateProject { id, repo, check } => f
                 .debug_struct("CreateProject")
                 .field("id", id)

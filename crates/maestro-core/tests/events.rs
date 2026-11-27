@@ -1,7 +1,7 @@
 use maestro_core::{
-    sha256_hex, AgentKind, ErrorCode, Event, EventEnvelope, ExitStatusInfo, JobId, JobStatus,
-    Outcome, Profile, ProjectId, QuotaSnapshot, RedactedArgv, StepId, TokenUsage,
-    LOG_LINE_MAX_CHARS,
+    block_reason_es, countable_tokens, sanitize_step_detail, sha256_hex, AgentKind, ErrorCode,
+    Event, EventEnvelope, ExitStatusInfo, JobId, JobStatus, Outcome, Profile, ProjectId,
+    QuotaSnapshot, RedactedArgv, StepBudget, StepId, TokenUsage, LOG_LINE_MAX_CHARS,
 };
 
 #[test]
@@ -125,10 +125,12 @@ fn event_envelope_json_roundtrip_all_kinds() {
         Event::StepFinished {
             outcome: Outcome::Success,
             exit_code: Some(0),
+            detail: None,
         },
         Event::StepFinished {
             outcome: Outcome::Failure(ErrorCode::QuotaExhausted),
             exit_code: Some(1),
+            detail: Some("rate limit exceeded".to_owned()),
         },
         Event::Warning {
             code: ErrorCode::PolicyDenied,
@@ -157,4 +159,158 @@ fn event_envelope_json_roundtrip_all_kinds() {
             serde_json::from_str(&json).expect("deserialize EventEnvelope");
         assert_eq!(decoded, envelope);
     }
+}
+
+#[test]
+fn step_finished_detail_serde_compat_and_sanitization() {
+    // Legacy events stored before hotfix 0003b have no `detail` field and must still parse.
+    let old_ok = r#"{"kind":"step_finished","outcome":"success","exit_code":0}"#;
+    let decoded_ok: Event = serde_json::from_str(old_ok).expect("parse legacy ok StepFinished");
+    assert_eq!(
+        decoded_ok,
+        Event::StepFinished {
+            outcome: Outcome::Success,
+            exit_code: Some(0),
+            detail: None,
+        }
+    );
+
+    let old_fail =
+        r#"{"kind":"step_finished","outcome":{"failure":"BUDGET_EXCEEDED"},"exit_code":1}"#;
+    let decoded_fail: Event =
+        serde_json::from_str(old_fail).expect("parse legacy fail StepFinished");
+    assert_eq!(
+        decoded_fail,
+        Event::StepFinished {
+            outcome: Outcome::Failure(ErrorCode::BudgetExceeded),
+            exit_code: Some(1),
+            detail: None,
+        }
+    );
+
+    // `detail: None` is omitted from serialized JSON.
+    let serialized_none = serde_json::to_string(&decoded_ok).expect("serialize none detail");
+    assert!(!serialized_none.contains("detail"));
+
+    // Sanitizer enforces single line, control chars stripped, max 200 chars.
+    assert_eq!(
+        sanitize_step_detail("step exceeded turns budget: 11 > 10\n\x00\x07extra\tline"),
+        Some("step exceeded turns budget: 11 > 10 extra line".to_owned())
+    );
+    assert_eq!(sanitize_step_detail("   \n\r\t\x00  "), None);
+    let long = "é".repeat(LOG_LINE_MAX_CHARS + 50);
+    let bounded = sanitize_step_detail(&long).expect("non-empty bounded detail");
+    assert_eq!(bounded.chars().count(), LOG_LINE_MAX_CHARS);
+}
+
+#[test]
+fn countable_tokens_d4_incident_27_11_excludes_cache_read() {
+    // Real 27/11 incident (profile work, app-link, ask plan):
+    // per-event sums total=568157, cache_read=509744 -> countable=58413 < 60000.
+    let turn_usages = [
+        TokenUsage {
+            input: 1_200,
+            output: 2_200,
+            cache_read: 200_000,
+            cache_creation: 30_000,
+            thinking: 1_000,
+            total: 234_400,
+        },
+        TokenUsage {
+            input: 1_213,
+            output: 2_800,
+            cache_read: 309_744,
+            cache_creation: 19_000,
+            thinking: 1_000,
+            total: 333_757,
+        },
+    ];
+
+    let mut sum = TokenUsage::default();
+    let mut per_event_countable: u64 = 0;
+    for u in turn_usages {
+        sum += u;
+        per_event_countable = per_event_countable.saturating_add(countable_tokens(&u));
+    }
+
+    assert_eq!(sum.total, 568_157);
+    assert_eq!(sum.cache_read, 509_744);
+    assert_eq!(countable_tokens(&sum), 58_413);
+    assert_eq!(per_event_countable, 58_413);
+    assert_eq!(
+        sum.input + sum.output + sum.cache_creation + sum.thinking,
+        58_413
+    );
+
+    let old_plan_budget = StepBudget {
+        tokens: Some(60_000),
+        turns: Some(10),
+        minutes: 15,
+    };
+    assert!(
+        !old_plan_budget.exceeds_tokens(&sum),
+        "58413 countable tokens must stay under 60000 token budget"
+    );
+    assert!(
+        old_plan_budget.exceeds_turns(11),
+        "11 turns must exceed the old 10-turn budget"
+    );
+}
+
+#[test]
+fn block_reason_es_maps_codes_and_never_leaks_free_text() {
+    assert_eq!(
+        block_reason_es(
+            ErrorCode::BudgetExceeded,
+            Some("step exceeded turns budget: 11 > 10")
+        ),
+        "presupuesto excedido (turnos 11 > 10)"
+    );
+    assert_eq!(
+        block_reason_es(
+            ErrorCode::BudgetExceeded,
+            Some("step exceeded token budget: 61234 > 60000")
+        ),
+        "presupuesto excedido (tokens 61234 > 60000)"
+    );
+    assert_eq!(
+        block_reason_es(ErrorCode::BudgetExceeded, Some("FREE_SECRET_TEXT")),
+        "presupuesto excedido"
+    );
+    assert_eq!(
+        block_reason_es(ErrorCode::BudgetExceeded, None),
+        "presupuesto excedido"
+    );
+    assert_eq!(block_reason_es(ErrorCode::Timeout, None), "tiempo agotado");
+    assert_eq!(
+        block_reason_es(ErrorCode::Timeout, Some("step timed out after 900000ms")),
+        "tiempo agotado (15m)"
+    );
+    assert_eq!(
+        block_reason_es(ErrorCode::Timeout, Some("FREE_SECRET_TEXT")),
+        "tiempo agotado"
+    );
+    assert_eq!(
+        block_reason_es(
+            ErrorCode::PolicyDenied,
+            Some("claude permission denied: Bash(cat /etc/secret)")
+        ),
+        "permiso denegado"
+    );
+    assert_eq!(
+        block_reason_es(ErrorCode::QuotaExhausted, Some("rate limit SECRET")),
+        "sin cupo del agente"
+    );
+    assert_eq!(
+        block_reason_es(ErrorCode::AuthRequired, Some("token SECRET_123")),
+        "auth_required"
+    );
+    assert_eq!(
+        block_reason_es(ErrorCode::AdapterUnsupported, Some("model foo")),
+        "adapter_unsupported"
+    );
+    assert_eq!(
+        block_reason_es(ErrorCode::Unknown, Some("raw agent output SECRET")),
+        "unknown"
+    );
 }

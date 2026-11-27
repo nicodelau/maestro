@@ -32,7 +32,7 @@ use ratatui::Terminal;
 use tempfile::tempdir;
 
 use crate::config_loader::load_profile;
-use crate::paths::ConfigPaths;
+use crate::paths::{write_request_ref, ConfigPaths, REQUEST_GONE_MSG};
 use crate::project_cmd::create_project;
 use crate::tui_runner::{
     build_app, dispatch_ui_commands_with, prepare_log_file, refresh_views_and_launches,
@@ -1186,4 +1186,168 @@ fn background_spawn_inherits_custom_repo_flag() {
         calls[0].args.get(repo_flag_pos + 1).map(String::as_str),
         custom_repo.to_str()
     );
+}
+
+#[test]
+fn key_r_dispatches_retry_spawn_and_enforces_guards() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let paths = isolated_paths(dir.path(), Profile::Personal);
+    let alpha_repo = home.join("Projects/alpha");
+    fs::create_dir_all(alpha_repo.join(".git")).unwrap();
+
+    let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
+    loaded.guard = loaded.guard.with_home(&home);
+    let alpha_id = ProjectId::new("alpha").unwrap();
+    create_project(
+        &loaded,
+        &paths,
+        alpha_id.clone(),
+        alpha_repo.to_str().unwrap(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
+    let blocked_job = JobId::new("j20261127-121014-e25d").unwrap();
+    let step = StepId::new("plan").unwrap();
+    let ts = now_ms();
+
+    store
+        .create_job_with_runner(&alpha_id, &blocked_job, "ask", 4242)
+        .unwrap();
+    for ev in [
+        EventEnvelope {
+            seq: None,
+            ts_ms: ts,
+            profile: Profile::Personal,
+            project: alpha_id.clone(),
+            job: Some(blocked_job.clone()),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Queued,
+                to: JobStatus::Running,
+            },
+        },
+        EventEnvelope {
+            seq: None,
+            ts_ms: ts + 10,
+            profile: Profile::Personal,
+            project: alpha_id.clone(),
+            job: Some(blocked_job.clone()),
+            step: Some(step),
+            event: Event::StepFinished {
+                outcome: maestro_core::Outcome::Failure(maestro_core::ErrorCode::BudgetExceeded),
+                exit_code: Some(1),
+                detail: Some("step exceeded turns budget: 11 > 10".to_owned()),
+            },
+        },
+        EventEnvelope {
+            seq: None,
+            ts_ms: ts + 20,
+            profile: Profile::Personal,
+            project: alpha_id.clone(),
+            job: Some(blocked_job.clone()),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Running,
+                to: JobStatus::Blocked,
+            },
+        },
+    ] {
+        store.append(ev).unwrap();
+    }
+
+    let secret_text = "TUI_RETRY_SECRET_9911";
+    let req_file = write_request_file(&paths.state_root, &alpha_id, ts, secret_text).unwrap();
+    write_request_ref(&paths, &blocked_job, &req_file).unwrap();
+
+    let spawner = RecordingSpawner::default();
+    let tracker = LaunchTracker::new();
+    let ctx = DispatchContext {
+        store: &store,
+        loaded: &loaded,
+        paths: &paths,
+        spawner: &spawner,
+        tracker: &tracker,
+    };
+
+    let mut app = build_app(&loaded, &paths, None, false).unwrap();
+    let mut km = Keymap::default();
+
+    // 1. Pressing `R` on a blocked job spawns `current_exe --profile personal --repo <repo> retry <job>`.
+    app.handle_key(
+        &mut km,
+        KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+    );
+    let errs = dispatch_ui_commands_with(&mut app, &ctx);
+    assert!(
+        errs.is_empty(),
+        "unexpected retry dispatch errors: {errs:?}"
+    );
+
+    let calls = spawner.recorded();
+    assert_eq!(calls.len(), 1);
+    let expected_repo = repo_root().to_string_lossy().into_owned();
+    assert_eq!(
+        calls[0].args,
+        vec![
+            "--profile",
+            "personal",
+            "--repo",
+            expected_repo.as_str(),
+            "retry",
+            blocked_job.as_str(),
+        ]
+    );
+    for arg in &calls[0].args {
+        assert!(!arg.contains(secret_text));
+    }
+    assert!(calls[0].log_path.starts_with(paths.state_root.join("logs")));
+    assert_eq!(
+        fs::metadata(&calls[0].log_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(app.has_pending_launch(&alpha_id));
+    assert_eq!(app.status_notice.as_deref(), Some("job reintentado"));
+
+    // 2. If the saved request file is gone, pressing `R` spawns nothing and surfaces REQUEST_GONE_MSG.
+    app.clear_pending_launch(&alpha_id);
+    fs::remove_file(&req_file).unwrap();
+    app.handle_key(
+        &mut km,
+        KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+    );
+    let missing_errs = dispatch_ui_commands_with(&mut app, &ctx);
+    assert_eq!(missing_errs.len(), 1);
+    assert_eq!(app.status_notice.as_deref(), Some(REQUEST_GONE_MSG));
+    assert!(!app.has_pending_launch(&alpha_id));
+    assert_eq!(spawner.recorded().len(), 1);
+
+    // 3. One-live-ask-per-project rule: if another live `ask` job appears in store before refresh,
+    //    dispatching `R` rejects with "ya hay un pedido corriendo en alpha" and spawns nothing.
+    let req_file2 = write_request_file(&paths.state_root, &alpha_id, ts + 1, secret_text).unwrap();
+    write_request_ref(&paths, &blocked_job, &req_file2).unwrap();
+    let live_job = JobId::new("j20261127-121500-live").unwrap();
+    store
+        .create_job_with_runner(&alpha_id, &live_job, "ask", 5151)
+        .unwrap();
+
+    app.handle_key(
+        &mut km,
+        KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+    );
+    let live_errs = dispatch_ui_commands_with(&mut app, &ctx);
+    assert_eq!(live_errs.len(), 1);
+    assert_eq!(
+        app.status_notice.as_deref(),
+        Some("ya hay un pedido corriendo en alpha")
+    );
+    assert!(!app.has_pending_launch(&alpha_id));
+    assert_eq!(spawner.recorded().len(), 1);
 }

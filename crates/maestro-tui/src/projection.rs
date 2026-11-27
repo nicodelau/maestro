@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use maestro_core::{
-    AgentKind, Event, EventEnvelope, JobId, JobStatus, NotifyKind, ProjectId, QuotaSnapshot,
-    SkipReason, StepId, StepStatus, ThemeIcons, TokenUsage,
+    block_reason_es, AgentKind, ErrorCode, Event, EventEnvelope, JobId, JobStatus, NotifyKind,
+    Outcome, ProjectId, QuotaSnapshot, SkipReason, StepId, StepStatus, ThemeIcons, TokenUsage,
 };
 
 const MAX_LOG_LINES: usize = 200;
@@ -26,6 +26,7 @@ pub struct WorkflowRow {
     pub name: String,
     pub status: JobStatus,
     pub current_step: Option<StepId>,
+    pub block_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +262,7 @@ impl ProjectView {
                     name: workflow.clone(),
                     status: JobStatus::Queued,
                     current_step: None,
+                    block_reason: None,
                 });
                 self.steps.clear();
                 self.artifacts.clear();
@@ -274,6 +276,9 @@ impl ProjectView {
             Event::JobStatusChanged { from: _, to } => {
                 if let Some(wf) = &mut self.workflow {
                     wf.status = *to;
+                    if *to != JobStatus::Blocked {
+                        wf.block_reason = None;
+                    }
                 }
                 self.latest_job_status = Some(*to);
                 if *to == JobStatus::Blocked {
@@ -453,6 +458,9 @@ impl ProjectView {
                     row.agent = Some(*to);
                     row.model = Some(to_model.clone());
                 }
+                if let Some(wf) = &mut self.workflow {
+                    wf.block_reason = None;
+                }
             }
             Event::ApprovalRequested { id, summary } => {
                 let denied = self.pending_denied_tools.remove(&env.step);
@@ -499,9 +507,22 @@ impl ProjectView {
             Event::StepFinished {
                 outcome,
                 exit_code: _,
+                detail,
             } => {
-                if !outcome.is_success() {
+                if let Outcome::Failure(code) = outcome {
                     self.has_failure = true;
+                    if *code != ErrorCode::Cancelled {
+                        let reason = block_reason_es(*code, detail.as_deref());
+                        let line = format!("bloqueado: {reason}");
+                        if self.log.back().map(String::as_str) != Some(line.as_str()) {
+                            self.push_log_line(line);
+                        }
+                        if let Some(wf) = &mut self.workflow {
+                            if env.job.is_none() || wf.job_id == env.job {
+                                wf.block_reason = Some(reason);
+                            }
+                        }
+                    }
                 }
             }
             Event::Warning { code, message } => {

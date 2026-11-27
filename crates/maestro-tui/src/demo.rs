@@ -274,6 +274,7 @@ pub fn fake_events(profile: Profile, projects: &[ProjectId]) -> Vec<EventEnvelop
             Event::StepFinished {
                 outcome: Outcome::Success,
                 exit_code: Some(0),
+                detail: None,
             },
         ));
     }

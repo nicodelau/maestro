@@ -21,6 +21,7 @@ fn sample_event(kind: NotifyKind) -> NotifyEvent {
         code: Some(ErrorCode::QuotaExhausted),
         approval_id: None,
         tokens_total: Some(4200),
+        reason: None,
     }
 }
 

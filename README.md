@@ -17,6 +17,7 @@ con workflows YAML que gastan pocos tokens.
     maestro --profile work                                 # TUI
     maestro --profile work run ticket-to-pr ticket=PROJ-52 # correr workflow
     maestro --profile work jobs                            # listar jobs y aprobaciones
+    maestro --profile work retry <job-id>                  # reintentar job bloqueado (tecla R en la TUI)
 
 ## Cómo usarlo hoy
 
@@ -68,6 +69,7 @@ Atajos clave en la TUI:
 - `q` pide confirmación para salir (`¿Salir de maestro? [s/N]`).
 - `Ctrl-a q` sale directo y guarda `session.json`.
 - `↑`/`↓` mueven entre aprobaciones; `a` aprueba, `r` rechaza y `c` cancela el job (todos con confirmación `y`/`n`).
+- `R`: reintenta el job bloqueado del proyecto activo (equivalente a `maestro retry <job-id>`).
 
 Ver el paso a paso completo de prueba manual en [docs/e2e-manual.md](docs/e2e-manual.md).
 

@@ -43,8 +43,13 @@ pub fn render(ev: &NotifyEvent, detail: Detail) -> Rendered {
         }
         NotifyKind::JobBlocked => {
             let step = ev.step.as_ref().map(|s| s.as_str()).unwrap_or("-");
-            let code = ev.code.map(|c| c.as_str()).unwrap_or("UNKNOWN");
-            format!("job {} bloqueado en {step}: {code}", ev.job)
+            let suffix = ev
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ev.code.map(|c| c.as_str()).unwrap_or("UNKNOWN"));
+            format!("job {} bloqueado en {step}: {suffix}", ev.job)
         }
         NotifyKind::JobDone => {
             let tokens = ev.tokens_total.unwrap_or(0);

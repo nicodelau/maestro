@@ -80,6 +80,31 @@ pub fn truncate_log_line(text: &str) -> String {
     text.chars().take(LOG_LINE_MAX_CHARS).collect()
 }
 
+/// Sanitizes a failure detail for `Event::StepFinished`: single line, control chars stripped,
+/// bounded to [`LOG_LINE_MAX_CHARS`] characters.
+pub fn sanitize_step_detail(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len().min(LOG_LINE_MAX_CHARS));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else if !ch.is_control() {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    let bounded = truncate_log_line(&cleaned);
+    let trimmed = bounded.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -162,6 +187,8 @@ pub enum Event {
     StepFinished {
         outcome: Outcome,
         exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     Warning {
         code: ErrorCode,

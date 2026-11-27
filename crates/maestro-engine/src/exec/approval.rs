@@ -126,6 +126,7 @@ pub async fn wait_for_approval(
             code: None,
             approval_id: Some(params.approval_id.to_owned()),
             tokens_total: None,
+            reason: None,
         };
         send_notification(params.notifier, params.sink, &ev)?;
     }

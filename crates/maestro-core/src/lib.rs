@@ -16,10 +16,10 @@ pub use config::{
     AgyLimits, Allowlist, ClaudeLimits, ProfileConfig, ProjectBudget, ProjectConfig, ProjectMemory,
     ProjectNotify, Theme, ThemeIcons, MAX_AGY_PROCS_HARD_CAP,
 };
-pub use error::{ErrorCode, MaestroError, Result};
+pub use error::{block_reason_es, ErrorCode, MaestroError, Result};
 pub use event::{
-    now_ms, truncate_log_line, Event, EventEnvelope, EventSink, JobStatus, SessionRegistry,
-    SkipReason, StepStatus, LOG_LINE_MAX_CHARS,
+    now_ms, sanitize_step_detail, truncate_log_line, Event, EventEnvelope, EventSink, JobStatus,
+    SessionRegistry, SkipReason, StepStatus, LOG_LINE_MAX_CHARS,
 };
 pub use execution::{
     truncate_stderr_tail, AgentKind, ExecutionResult, ExitStatusInfo, Outcome, QuotaSnapshot,

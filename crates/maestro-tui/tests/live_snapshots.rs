@@ -458,6 +458,7 @@ fn snapshot_fallback_badge_on_agent_row() {
             Event::StepFinished {
                 outcome: Outcome::Failure(ErrorCode::QuotaExhausted),
                 exit_code: Some(1),
+                detail: None,
             },
         ),
         make_env(

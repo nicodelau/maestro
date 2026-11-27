@@ -960,6 +960,7 @@ async fn ntfy_transport_error_never_contains_topic() {
             code: None,
             approval_id: None,
             tokens_total: None,
+            reason: None,
         })
         .expect_err("closed loopback port must return a network transport error");
     assert_eq!(direct_err.code, ErrorCode::Network);

@@ -61,4 +61,6 @@ pub struct NotifyEvent {
     pub code: Option<ErrorCode>,
     pub approval_id: Option<String>,
     pub tokens_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }

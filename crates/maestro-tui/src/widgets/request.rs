@@ -37,6 +37,7 @@ pub fn render_request(
         let color = if notice.starts_with("error")
             || notice.starts_with("WARN")
             || notice.starts_with("falló")
+            || notice.starts_with("el pedido original")
         {
             theme.err
         } else if notice.starts_with("ya hay un pedido") {

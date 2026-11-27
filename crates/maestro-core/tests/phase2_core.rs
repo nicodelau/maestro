@@ -138,6 +138,7 @@ fn event_kinds_unique_snake_case() {
         Event::StepFinished {
             outcome: Outcome::Success,
             exit_code: Some(0),
+            detail: None,
         },
         Event::Warning {
             code: ErrorCode::Network,
@@ -343,6 +344,7 @@ fn notify_kind_priority_mapping() {
         code: None,
         approval_id: Some("j20261126-081500-3fa9.approve-pr.1".to_owned()),
         tokens_total: None,
+        reason: None,
     };
     let json = serde_json::to_string(&ev).expect("serialize NotifyEvent");
     let decoded: NotifyEvent = serde_json::from_str(&json).expect("deserialize NotifyEvent");

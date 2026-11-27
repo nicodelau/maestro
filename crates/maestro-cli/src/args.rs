@@ -125,6 +125,13 @@ pub enum Command {
         job_id: JobId,
     },
 
+    /// Relaunch a blocked job with the same workflow, project, and saved request.
+    Retry {
+        /// Blocked job identifier to retry.
+        #[arg(value_parser = parse_job_id)]
+        job_id: JobId,
+    },
+
     /// List recent jobs and pending approvals for the active profile.
     Jobs {
         /// Filter jobs and pending approvals to a single project.

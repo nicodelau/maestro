@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use maestro_adapters::{Adapter, AgentEvent, Invocation};
 use maestro_core::{
-    countable_tokens, now_ms, sha256_hex, AgentKind, ErrorCode, Event, EventEnvelope, EventSink,
-    ExecutionResult, ExitStatusInfo, JobId, MaestroError, Outcome, ProfileGuard, ProjectId,
-    SessionRegistry, StepId, TokenUsage,
+    countable_tokens, now_ms, sanitize_step_detail, sha256_hex, AgentKind, ErrorCode, Event,
+    EventEnvelope, EventSink, ExecutionResult, ExitStatusInfo, JobId, MaestroError, Outcome,
+    ProfileGuard, ProjectId, SessionRegistry, StepId, TokenUsage,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -265,11 +265,13 @@ impl Supervisor {
             let stderr_tail = proc.stderr_tail();
             let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let outcome = Outcome::Failure(ErrorCode::StoreError);
+            let error_msg = format!("failed to append ProcessSpawned event: {err}");
             let _ = self.emit(
                 &req,
                 Event::StepFinished {
                     outcome,
                     exit_code: exit.code,
+                    detail: sanitize_step_detail(&error_msg),
                 },
             );
             return StepReport {
@@ -288,7 +290,7 @@ impl Supervisor {
                     list_price_equivalent_usd: None,
                     duration_ms,
                     stderr_tail,
-                    error_detail: Some(format!("failed to append ProcessSpawned event: {err}")),
+                    error_detail: Some(error_msg),
                 },
                 turns: None,
                 budget_exceeded: false,
@@ -463,11 +465,20 @@ impl Supervisor {
         } else {
             result.outcome
         };
+        let step_finished_detail = if step_finished_outcome.is_success() {
+            None
+        } else {
+            result
+                .error_detail
+                .as_deref()
+                .and_then(sanitize_step_detail)
+        };
         if let Err(err) = self.emit(
             &req,
             Event::StepFinished {
                 outcome: step_finished_outcome,
                 exit_code: result.exit.code,
+                detail: step_finished_detail,
             },
         ) {
             apply_store_error(&mut result, err);
@@ -567,6 +578,7 @@ impl Supervisor {
             Event::StepFinished {
                 outcome,
                 exit_code: exit.code,
+                detail: sanitize_step_detail(&error_detail),
             },
         ) {
             error_detail = format!("{error_detail}; event store append failed: {append_err}");

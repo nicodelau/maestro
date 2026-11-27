@@ -1,6 +1,8 @@
 use std::str::FromStr;
 
-use maestro_core::{Event, EventEnvelope, JobId, Profile, ProjectId, Result, StepId};
+use maestro_core::{
+    ErrorCode, Event, EventEnvelope, JobId, Outcome, Profile, ProjectId, Result, StepId,
+};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::migrate::store_err;
@@ -91,4 +93,40 @@ pub(crate) fn query_events_for_project(
     }
 
     Ok(out)
+}
+
+pub(crate) fn query_last_step_failure(
+    conn: &Connection,
+    job: &JobId,
+) -> Result<Option<(ErrorCode, Option<String>)>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT payload
+             FROM events
+             WHERE job_id = ?1 AND kind = 'step_finished'
+             ORDER BY seq DESC
+             LIMIT 50",
+        )
+        .map_err(store_err)?;
+
+    let rows = stmt
+        .query_map(params![job.as_str()], |row| row.get::<_, String>(0))
+        .map_err(store_err)?;
+
+    for item in rows {
+        let payload_raw = item.map_err(store_err)?;
+        let event: Event = serde_json::from_str(&payload_raw).map_err(store_err)?;
+        if let Event::StepFinished {
+            outcome: Outcome::Failure(code),
+            detail,
+            ..
+        } = event
+        {
+            if code != ErrorCode::Cancelled {
+                return Ok(Some((code, detail)));
+            }
+        }
+    }
+
+    Ok(None)
 }

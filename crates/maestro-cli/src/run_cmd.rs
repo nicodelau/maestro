@@ -16,7 +16,9 @@ use maestro_store::Store;
 use tokio_util::sync::CancellationToken;
 
 use crate::config_loader::{self, LoadedProfile};
-use crate::paths::{resolve_workflow_path_from, ConfigPaths};
+use crate::paths::{
+    remove_request_ref, resolve_workflow_path_from, write_request_ref, ConfigPaths,
+};
 use crate::signals::spawn_signal_watcher;
 use crate::validate_cmd::validate_workflow;
 use crate::wiring::{
@@ -141,13 +143,67 @@ pub async fn execute_run_with_request_file<F>(
 where
     F: FnOnce(&JobId, &Path) -> JobBackends,
 {
+    execute_run_inner(
+        opts,
+        request_file,
+        false,
+        None,
+        loaded,
+        paths,
+        cancel,
+        make_backends,
+    )
+    .await
+}
+
+/// Executes a workflow as a retry of `retry_of`: preserves the saved request file on early exits
+/// or if the retried job blocks again, and removes both the request file and refs on `Done`/`Cancelled`.
+pub async fn execute_run_for_retry<F>(
+    opts: RunOptions<'_>,
+    request_file: Option<&Path>,
+    retry_of: &JobId,
+    loaded: &LoadedProfile,
+    paths: &ConfigPaths,
+    cancel: CancellationToken,
+    make_backends: F,
+) -> Result<RunOutcome>
+where
+    F: FnOnce(&JobId, &Path) -> JobBackends,
+{
+    execute_run_inner(
+        opts,
+        request_file,
+        true,
+        Some(retry_of),
+        loaded,
+        paths,
+        cancel,
+        make_backends,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_run_inner<F>(
+    opts: RunOptions<'_>,
+    request_file: Option<&Path>,
+    preserve_request_on_early_exit: bool,
+    retry_of: Option<&JobId>,
+    loaded: &LoadedProfile,
+    paths: &ConfigPaths,
+    cancel: CancellationToken,
+    make_backends: F,
+) -> Result<RunOutcome>
+where
+    F: FnOnce(&JobId, &Path) -> JobBackends,
+{
     let mut stderr = String::new();
 
     let mut request_short_sha: Option<String> = None;
     let mut request_file_guard: Option<RequestFileGuard> = None;
     let mut request_body: Option<String> = None;
     if let Some(req_path) = request_file {
-        let (guard, trimmed) = match load_and_validate_request_file(req_path, paths) {
+        let (mut guard, trimmed) = match load_and_validate_request_file(req_path, paths) {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = writeln!(stderr, "error: {err}");
@@ -160,6 +216,9 @@ where
                 });
             }
         };
+        if preserve_request_on_early_exit {
+            guard.disarm();
+        }
         let digest = sha256_hex(&trimmed);
         let short = digest.get(..12).unwrap_or(&digest).to_owned();
         request_short_sha = Some(short);
@@ -319,6 +378,9 @@ where
     let job_id = JobId::generate(now_ms());
     let workflow_name = plan.workflow().name.clone();
     store.create_job_with_runner(&project_cfg.id, &job_id, &workflow_name, std::process::id())?;
+    if let Some(ref guard) = request_file_guard {
+        write_request_ref(paths, &job_id, guard.path())?;
+    }
     if let Some(short_sha) = request_short_sha {
         let _ = store.append(EventEnvelope {
             seq: None,
@@ -414,12 +476,17 @@ where
 
     let report = run_job(plan, job_env, job_deps, cancel).await;
 
-    if matches!(
-        report.status,
-        JobStatus::Done | JobStatus::Blocked | JobStatus::Cancelled
-    ) {
-        drop(request_file_guard.take());
+    if matches!(report.status, JobStatus::Done | JobStatus::Cancelled) {
+        if let Some(mut guard) = request_file_guard.take() {
+            guard.set_delete_on_drop(true);
+            drop(guard);
+        }
+        remove_request_ref(paths, &job_id);
+        if let Some(source_job) = retry_of {
+            remove_request_ref(paths, source_job);
+        }
     } else if let Some(ref mut guard) = request_file_guard {
+        // Hotfix 0003b: keep the 0600 request file and private `<job>.ref` for blocked jobs.
         guard.disarm();
     }
 
@@ -467,25 +534,37 @@ fn status_to_exit_code(status: JobStatus) -> u8 {
     }
 }
 
-/// RAII guard that deletes a validated `--request-file` on drop unless explicitly disarmed.
+/// RAII guard that deletes a validated `--request-file` on drop unless disarmed.
 struct RequestFileGuard {
-    path: Option<PathBuf>,
+    path: PathBuf,
+    delete_on_drop: bool,
 }
 
 impl RequestFileGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self {
+            path,
+            delete_on_drop: true,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn set_delete_on_drop(&mut self, delete: bool) {
+        self.delete_on_drop = delete;
     }
 
     fn disarm(&mut self) {
-        self.path = None;
+        self.delete_on_drop = false;
     }
 }
 
 impl Drop for RequestFileGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+        if self.delete_on_drop {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -593,7 +672,7 @@ fn load_and_validate_request_file(
                 "--request-file cambió durante la validación",
             ));
         }
-        let Some(euid) = current_effective_uid() else {
+        let Some(euid) = crate::paths::current_effective_uid() else {
             return Err(MaestroError::new(
                 ErrorCode::PolicyDenied,
                 "no se pudo verificar el propietario de --request-file",
@@ -670,21 +749,6 @@ fn load_and_validate_request_file(
     }
 
     Ok((RequestFileGuard::new(canon_file), trimmed.to_owned()))
-}
-
-#[cfg(unix)]
-fn current_effective_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(status) = fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                if let Some(euid) = rest.split_whitespace().nth(1).and_then(|s| s.parse().ok()) {
-                    return Some(euid);
-                }
-            }
-        }
-    }
-    fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 
 fn with_effective_guard(
