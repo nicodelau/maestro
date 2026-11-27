@@ -25,7 +25,14 @@ use crate::paths::ConfigPaths;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
+    let profile = match cli.resolve_profile() {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(cli, profile) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
@@ -37,8 +44,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<ExitCode> {
-    let profile = cli.resolve_profile()?;
+fn run(cli: Cli, profile: maestro_core::Profile) -> Result<ExitCode> {
     let home = paths::resolve_maestro_home(cli.repo.as_deref())?;
     let paths = ConfigPaths::from_env(profile)?.with_maestro_home(home);
     let loaded = config_loader::load_profile(profile, &paths)?;
@@ -66,14 +72,30 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
                 Ok(ExitCode::SUCCESS)
             }
-            ProjectCommand::New { id, repo, name }
+            ProjectCommand::New {
+                id,
+                repo,
+                name,
+                check,
+            }
             | ProjectCommand::Add {
                 id,
                 path: repo,
                 name,
+                check,
             } => {
-                let created =
-                    project_cmd::create_project(&loaded, &paths, id, &repo, name.as_deref())?;
+                let check_argv = check.and_then(|raw| {
+                    let tokens: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+                    (!tokens.is_empty()).then_some(tokens)
+                });
+                let created = project_cmd::create_project(
+                    &loaded,
+                    &paths,
+                    id,
+                    &repo,
+                    name.as_deref(),
+                    check_argv,
+                )?;
                 println!("created {}", created.display());
                 Ok(ExitCode::SUCCESS)
             }

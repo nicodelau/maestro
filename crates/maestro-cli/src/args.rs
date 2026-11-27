@@ -161,6 +161,10 @@ pub enum ProjectCommand {
         /// Optional display name (defaults to `<id>`).
         #[arg(long)]
         name: Option<String>,
+
+        /// Optional check command (space-separated argv, validated against profile allowlist).
+        #[arg(long)]
+        check: Option<String>,
     },
 
     /// Positional alias for `project new <id> --repo <path>`.
@@ -175,6 +179,10 @@ pub enum ProjectCommand {
         /// Optional display name (defaults to `<id>`).
         #[arg(long)]
         name: Option<String>,
+
+        /// Optional check command (space-separated argv, validated against profile allowlist).
+        #[arg(long)]
+        check: Option<String>,
     },
 }
 

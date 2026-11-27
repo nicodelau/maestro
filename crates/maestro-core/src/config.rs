@@ -282,7 +282,27 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub notify: Option<ProjectNotify>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check: Option<String>,
+    pub check: Option<Vec<String>>,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            id: ProjectId::placeholder(),
+            name: String::new(),
+            profile: Profile::Personal,
+            repo: String::new(),
+            default_branch: default_branch(),
+            workflows: Vec::new(),
+            router: None,
+            mcp: Vec::new(),
+            budget: None,
+            layout: default_layout(),
+            memory: None,
+            notify: None,
+            check: None,
+        }
+    }
 }
 
 impl ProjectConfig {
@@ -385,6 +405,29 @@ impl ProjectConfig {
                         "project.router.limits.max_agy_per_project ({max_per_project}) \
                          must be between 1 and {MAX_AGY_PROCS_HARD_CAP}"
                     ),
+                ));
+            }
+        }
+        if let Some(check_argv) = &self.check {
+            if check_argv.is_empty() {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    "project.check must not be empty when specified",
+                ));
+            }
+            if check_argv[0].trim().is_empty() {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    "project.check[0] (binary) must not be empty",
+                ));
+            }
+            if check_argv
+                .iter()
+                .any(|tok| tok.contains('\0') || tok.contains('\n') || tok.contains('\r'))
+            {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    "project.check tokens must not contain newlines or NUL bytes",
                 ));
             }
         }

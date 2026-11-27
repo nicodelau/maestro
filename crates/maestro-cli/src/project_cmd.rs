@@ -1,8 +1,11 @@
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use maestro_core::{ErrorCode, MaestroError, ProjectConfig, ProjectId, Result};
+use maestro_core::{
+    is_sensitive_repo_path, ErrorCode, MaestroError, ProjectConfig, ProjectId, Result,
+};
 
 use crate::config_loader::{self, LoadedProfile};
 use crate::paths::ConfigPaths;
@@ -39,13 +42,14 @@ pub fn list_projects(loaded: &LoadedProfile, paths: &ConfigPaths) -> ListOutput 
     ListOutput { stdout, stderr }
 }
 
-/// Validates and writes a new project YAML under `<config_root>/projects/<id>.yaml`.
+/// Validates and writes a new project YAML under `<config_root>/projects/<id>.yaml` (mode `0600`).
 pub fn create_project(
     loaded: &LoadedProfile,
     paths: &ConfigPaths,
     id: ProjectId,
     repo: &str,
     name: Option<&str>,
+    check: Option<Vec<String>>,
 ) -> Result<PathBuf> {
     let repo_trimmed = repo.trim();
     if repo_trimmed.is_empty() {
@@ -72,6 +76,16 @@ pub fn create_project(
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     let expanded = expand_repo_tilde(repo_trimmed, home.as_deref())?;
 
+    if is_sensitive_repo_path(&expanded, home.as_deref()) {
+        return Err(MaestroError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "la ruta '{}' apunta a un directorio sensible y está bloqueada",
+                expanded.display()
+            ),
+        ));
+    }
+
     if !expanded.exists() {
         return Err(MaestroError::new(
             ErrorCode::ConfigInvalid,
@@ -84,7 +98,24 @@ pub fn create_project(
             format!("la ruta '{}' no es un directorio", expanded.display()),
         ));
     }
-    if !expanded.join(".git").exists() {
+
+    let canon_expanded = fs::canonicalize(&expanded).map_err(|err| {
+        MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!("no se pudo resolver la ruta '{}': {err}", expanded.display()),
+        )
+    })?;
+    if is_sensitive_repo_path(&canon_expanded, home.as_deref()) {
+        return Err(MaestroError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "la ruta '{}' resuelve a un directorio sensible y está bloqueada",
+                expanded.display()
+            ),
+        ));
+    }
+
+    if !canon_expanded.join(".git").exists() {
         return Err(MaestroError::new(
             ErrorCode::ConfigInvalid,
             format!(
@@ -97,10 +128,7 @@ pub fn create_project(
     let stored_repo = if repo_trimmed.starts_with('~') || Path::new(repo_trimmed).is_absolute() {
         repo_trimmed.to_owned()
     } else {
-        fs::canonicalize(&expanded)
-            .unwrap_or(expanded)
-            .to_string_lossy()
-            .into_owned()
+        canon_expanded.to_string_lossy().into_owned()
     };
 
     let display_name = name
@@ -108,6 +136,8 @@ pub fn create_project(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| id.as_str())
         .to_owned();
+
+    let normalized_check = check.filter(|argv| !argv.is_empty());
 
     let project = ProjectConfig {
         id: id.clone(),
@@ -122,7 +152,7 @@ pub fn create_project(
         layout: "default".to_owned(),
         memory: None,
         notify: None,
-        check: None,
+        check: normalized_check,
     };
 
     project.validate_against_profile(&loaded.profile)?;
@@ -143,7 +173,27 @@ pub fn create_project(
         )
     })?;
 
-    fs::write(&target, yaml).map_err(|err| {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&target).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!("el proyecto '{id}' ya existe"),
+            )
+        } else {
+            MaestroError::new(
+                ErrorCode::StoreError,
+                format!("failed to create project '{}': {err}", target.display()),
+            )
+        }
+    })?;
+    file.write_all(yaml.as_bytes()).map_err(|err| {
         MaestroError::new(
             ErrorCode::StoreError,
             format!("failed to write project '{}': {err}", target.display()),

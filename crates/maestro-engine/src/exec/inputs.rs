@@ -6,11 +6,17 @@ use crate::exec::preflight::PreflightIssue;
 use crate::model::InputSpec;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RunInputs(BTreeMap<String, String>);
+pub struct RunInputs {
+    values: BTreeMap<String, String>,
+    argv: BTreeMap<String, Vec<String>>,
+}
 
 impl RunInputs {
     pub fn new(map: BTreeMap<String, String>) -> Self {
-        Self(map)
+        Self {
+            values: map,
+            argv: BTreeMap::new(),
+        }
     }
 
     pub fn parse_kv(args: &[String]) -> Result<Self> {
@@ -36,32 +42,67 @@ impl RunInputs {
                 ));
             }
         }
-        Ok(Self(map))
+        Ok(Self {
+            values: map,
+            argv: BTreeMap::new(),
+        })
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key).map(String::as_str)
+        self.values.get(key).map(String::as_str)
     }
 
     pub fn insert(&mut self, key: impl Into<String>, val: impl Into<String>) -> Option<String> {
-        self.0.insert(key.into(), val.into())
+        self.values.insert(key.into(), val.into())
+    }
+
+    pub fn insert_argv(
+        &mut self,
+        key: impl Into<String>,
+        argv: Vec<String>,
+    ) -> Option<Vec<String>> {
+        let key = key.into();
+        if let Some(first) = argv.first() {
+            self.values.insert(key.clone(), first.clone());
+        } else {
+            self.values.insert(key.clone(), String::new());
+        }
+        self.argv.insert(key, argv)
+    }
+
+    pub fn get_argv(&self, key: &str) -> Option<&[String]> {
+        self.argv.get(key).map(Vec::as_slice)
+    }
+
+    pub fn argv_map(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.argv
     }
 
     pub fn as_map(&self) -> &BTreeMap<String, String> {
-        &self.0
+        &self.values
     }
 
     pub fn into_map(self) -> BTreeMap<String, String> {
-        self.0
+        self.values
     }
 }
+
+pub type ResolvedInputMaps = (BTreeMap<String, String>, BTreeMap<String, Vec<String>>);
 
 pub fn resolve_inputs(
     specs: &BTreeMap<String, InputSpec>,
     provided: &RunInputs,
 ) -> std::result::Result<BTreeMap<String, String>, Vec<PreflightIssue>> {
+    resolve_all_inputs(specs, provided).map(|(strings, _)| strings)
+}
+
+pub fn resolve_all_inputs(
+    specs: &BTreeMap<String, InputSpec>,
+    provided: &RunInputs,
+) -> std::result::Result<ResolvedInputMaps, Vec<PreflightIssue>> {
     let mut issues = Vec::new();
     let mut resolved = BTreeMap::new();
+    let mut resolved_argv = BTreeMap::new();
 
     for (name, spec) in specs {
         if spec.input_type.eq_ignore_ascii_case("secret") {
@@ -70,6 +111,63 @@ pub fn resolve_inputs(
                 pointer: format!("/inputs/{name}/type"),
                 message: format!("input '{name}' uses forbidden type 'secret'"),
             });
+            continue;
+        }
+        if spec.input_type.eq_ignore_ascii_case("argv") {
+            if let Some(argv) = provided.get_argv(name) {
+                if argv.is_empty() {
+                    resolved.insert(name.clone(), String::new());
+                } else {
+                    resolved.insert(name.clone(), argv[0].clone());
+                    resolved_argv.insert(name.clone(), argv.to_vec());
+                }
+            } else if let Some(raw) = provided.get(name) {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    resolved.insert(name.clone(), String::new());
+                } else if let Ok(argv) = serde_json::from_str::<Vec<String>>(trimmed) {
+                    if argv.is_empty() {
+                        resolved.insert(name.clone(), String::new());
+                    } else {
+                        resolved.insert(name.clone(), argv[0].clone());
+                        resolved_argv.insert(name.clone(), argv);
+                    }
+                } else {
+                    issues.push(PreflightIssue {
+                        code: ErrorCode::WorkflowInvalid,
+                        pointer: format!("/inputs/{name}"),
+                        message: format!(
+                            "input '{name}' has type 'argv' and must be provided as an argv list"
+                        ),
+                    });
+                }
+            } else if let Some(def) = &spec.default {
+                let trimmed = def.trim();
+                if trimmed.is_empty() {
+                    resolved.insert(name.clone(), String::new());
+                } else if let Ok(argv) = serde_json::from_str::<Vec<String>>(trimmed) {
+                    if argv.is_empty() {
+                        resolved.insert(name.clone(), String::new());
+                    } else {
+                        resolved.insert(name.clone(), argv[0].clone());
+                        resolved_argv.insert(name.clone(), argv);
+                    }
+                } else {
+                    issues.push(PreflightIssue {
+                        code: ErrorCode::WorkflowInvalid,
+                        pointer: format!("/inputs/{name}/default"),
+                        message: format!(
+                            "default for argv input '{name}' must be empty or a JSON string array"
+                        ),
+                    });
+                }
+            } else if spec.required {
+                issues.push(PreflightIssue {
+                    code: ErrorCode::WorkflowInvalid,
+                    pointer: format!("/inputs/{name}"),
+                    message: format!("missing required input '{name}'"),
+                });
+            }
             continue;
         }
         if let Some(val) = provided.get(name) {
@@ -86,7 +184,7 @@ pub fn resolve_inputs(
     }
 
     if issues.is_empty() {
-        Ok(resolved)
+        Ok((resolved, resolved_argv))
     } else {
         Err(issues)
     }

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use maestro_core::{ErrorCode, ProfileGuard, StepId};
 
-use crate::exec::inputs::{resolve_inputs, validate_var_refs, RunInputs};
+use crate::exec::inputs::{resolve_all_inputs, validate_var_refs, RunInputs};
 use crate::exec::shell::{parse_run_command, ParsedCommandSegment};
 use crate::model::Workflow;
 use crate::plan::{Plan, ValidatedWorkflow};
@@ -55,11 +55,11 @@ pub fn preflight(
         });
     }
 
-    let resolved_inputs = match resolve_inputs(&workflow.inputs, &inputs) {
-        Ok(map) => map,
+    let (resolved_inputs, resolved_argv) = match resolve_all_inputs(&workflow.inputs, &inputs) {
+        Ok(maps) => maps,
         Err(mut input_issues) => {
             errors.append(&mut input_issues);
-            BTreeMap::new()
+            (BTreeMap::new(), BTreeMap::new())
         }
     };
 
@@ -93,37 +93,38 @@ pub fn preflight(
         }
 
         if let Some(raw_run) = &step.run {
-            let effective_run: Option<&str> =
-                if let Some(input_name) = extract_whole_input_ref(raw_run) {
-                    if workflow.inputs.contains_key(input_name) {
-                        let val = resolved_inputs
-                            .get(input_name)
-                            .map(String::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        if val.is_empty() {
-                            if step.when.is_none() {
-                                errors.push(PreflightIssue {
-                                    code: ErrorCode::WorkflowInvalid,
-                                    pointer: format!("/steps/{idx}/run"),
-                                    message: format!(
-                                        "run command resolved from input '{input_name}' is empty"
-                                    ),
-                                });
-                            }
-                            None
-                        } else {
-                            Some(val)
-                        }
-                    } else {
-                        Some(raw_run.as_str())
-                    }
-                } else {
-                    Some(raw_run.as_str())
-                };
+            let is_argv_ref = extract_whole_input_ref(raw_run).filter(|input_name| {
+                workflow
+                    .inputs
+                    .get(*input_name)
+                    .is_some_and(|spec| spec.input_type.eq_ignore_ascii_case("argv"))
+            });
 
-            if let Some(cmd_to_parse) = effective_run {
-                match parse_run_command(cmd_to_parse, guard) {
+            if let Some(input_name) = is_argv_ref {
+                if let Some(argv) = resolved_argv.get(input_name) {
+                    match ParsedCommandSegment::from_argv(argv, guard) {
+                        Ok(seg) => {
+                            parsed_runs.insert(step.id.clone(), vec![seg]);
+                        }
+                        Err((code, message)) => {
+                            errors.push(PreflightIssue {
+                                code,
+                                pointer: format!("/steps/{idx}/run"),
+                                message,
+                            });
+                        }
+                    }
+                } else if step.when.is_none() {
+                    errors.push(PreflightIssue {
+                        code: ErrorCode::WorkflowInvalid,
+                        pointer: format!("/steps/{idx}/run"),
+                        message: format!(
+                            "run command resolved from argv input '{input_name}' is empty"
+                        ),
+                    });
+                }
+            } else {
+                match parse_run_command(raw_run, guard) {
                     Ok(segments) => {
                         for seg in &segments {
                             for arg in &seg.args {

@@ -131,7 +131,7 @@ fn register_personal_project(
     let mut loaded = load_profile(Profile::Personal, paths).expect("load personal profile");
     loaded.guard = loaded.guard.with_home(home);
     let project_id = ProjectId::new(id).expect("valid project id");
-    create_project(&loaded, paths, project_id.clone(), repo_spec, None)
+    create_project(&loaded, paths, project_id.clone(), repo_spec, None, None)
         .expect("create project yaml");
     project_id
 }

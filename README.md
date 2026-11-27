@@ -45,8 +45,8 @@ maestro --profile personal notify test
 maestro --profile personal project add scratch ~/Projects/maestro-scratch
 # (o la forma explícita: maestro --profile personal project new scratch --repo ~/Projects/maestro-scratch)
 
-# Pedirle algo a un proyecto con el workflow `ask` (el texto viaja por archivo, nunca por argv/events)
-maestro --profile personal run ask --project scratch --request-file /tmp/pedido.md
+# Pedirle algo a un proyecto con el workflow `ask` (el archivo debe vivir en <state_root>/requests/ en 0600, <= 128 KiB; se borra al terminar el job)
+maestro --profile personal run ask --project scratch --request-file ~/.local/state/maestro/personal/requests/pedido.md
 
 # Correr hello-e2e en primer plano
 maestro --profile personal run hello-e2e --project scratch

@@ -25,7 +25,7 @@ pub use execution::{
     truncate_stderr_tail, AgentKind, ExecutionResult, ExitStatusInfo, Outcome, QuotaSnapshot,
     TokenUsage, STDERR_TAIL_MAX_BYTES,
 };
-pub use guard::ProfileGuard;
+pub use guard::{is_sensitive_repo_path, ProfileGuard};
 pub use ids::{approval_id, JobId, ProjectId, StepId};
 pub use notify::{NotifyEvent, NotifyKind};
 pub use ports::{

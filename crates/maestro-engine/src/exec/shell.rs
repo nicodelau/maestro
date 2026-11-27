@@ -13,6 +13,24 @@ use crate::exec::inputs::substitute_vars;
 pub struct ParsedCommandSegment {
     pub program: String,
     pub args: Vec<String>,
+    pub literal_args: bool,
+}
+
+impl ParsedCommandSegment {
+    /// Validates and wraps a pre-split argv list without re-splitting or variable interpolation.
+    pub fn from_argv(
+        argv: &[String],
+        guard: &ProfileGuard,
+    ) -> std::result::Result<Self, (ErrorCode, String)> {
+        guard
+            .check_argv(argv)
+            .map_err(|err| (err.code, err.message))?;
+        Ok(Self {
+            program: argv[0].clone(),
+            args: argv[1..].to_vec(),
+            literal_args: true,
+        })
+    }
 }
 
 /// Splits a `run:` string on unquoted `&&` while rejecting forbidden shell metacharacters,
@@ -75,6 +93,7 @@ pub fn parse_run_command(
         parsed.push(ParsedCommandSegment {
             program: first.clone(),
             args: tokens[1..].to_vec(),
+            literal_args: false,
         });
     }
 
@@ -357,9 +376,13 @@ pub fn build_segment_spec(
     let resolved_bin = resolve_binary_in_path(&segment.program, path_env, repo_root)?;
     let mut args = Vec::with_capacity(segment.args.len());
     for raw_arg in &segment.args {
-        let sub = substitute_vars(raw_arg, vars)?;
-        check_arg_path_in_repo(&sub, repo_root, home)?;
-        args.push(sub);
+        let arg = if segment.literal_args {
+            raw_arg.clone()
+        } else {
+            substitute_vars(raw_arg, vars)?
+        };
+        check_arg_path_in_repo(&arg, repo_root, home)?;
+        args.push(arg);
     }
 
     Ok(CommandSpec {

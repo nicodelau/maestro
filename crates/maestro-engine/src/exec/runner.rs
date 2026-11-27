@@ -927,7 +927,8 @@ async fn execute_role_step(
             from_waiting_approval: false,
         },
         Outcome::Failure(ErrorCode::PolicyDenied)
-            if is_agy_success_with_only_command_denials(&report.result) =>
+            if is_agy_success_with_only_command_denials(&report.result)
+                && has_later_active_checks_step(ctx, step) =>
         {
             let count = report.result.permission_denials.len();
             let _ = ctx.deps.sink.append(EventEnvelope {
@@ -1393,6 +1394,29 @@ fn is_agy_success_with_only_command_denials(result: &ExecutionResult) -> bool {
         .permission_denials
         .iter()
         .all(|d| is_agy_command_denial(d))
+}
+
+/// Decision D8: agy command-only denials may continue with a Warning only when the workflow
+/// contains a later `checks` `run:` step whose check command is non-empty (present in `parsed_runs`).
+fn has_later_active_checks_step(ctx: &ExecCtx<'_>, current_step: &Step) -> bool {
+    let Some(cur_idx) = ctx
+        .plan
+        .workflow
+        .steps
+        .iter()
+        .position(|s| s.id == current_step.id)
+    else {
+        return false;
+    };
+    ctx.plan.workflow.steps[cur_idx + 1..].iter().any(|later| {
+        later.id.as_str() == "checks"
+            && later.run.is_some()
+            && ctx
+                .plan
+                .parsed_runs
+                .get(&later.id)
+                .is_some_and(|segs| !segs.is_empty())
+    })
 }
 
 fn find_recorded_session(

@@ -2,7 +2,7 @@ name: ask
 profile: personal
 inputs:
   request: { type: string, required: true, description: "Pedido para el proyecto" }
-  check: { type: string, default: "", description: "Comando opcional de verificación del proyecto" }
+  check: { type: argv, default: "", description: "Comando opcional de verificación del proyecto (lista argv)" }
 defaults:
   budget: { minutes: 15 }
 acceptance:
@@ -32,9 +32,14 @@ steps:
     budget: { minutes: 10 }
     out: checks.txt
 
+  - id: diff
+    run: git diff HEAD
+    budget: { minutes: 2 }
+    out: diff.patch
+
   - id: review
     role: review
-    context: [plan.md, handoff.md, diff]
+    context: [plan.md, handoff.md, diff.patch]
     mcp: []
     budget: { tokens: 80000, turns: 10, minutes: 5 }
     out: review.md

@@ -323,7 +323,11 @@ fn validate_step_run(
         return;
     };
     if let Some(input_name) = extract_whole_input_ref(cmd) {
-        if workflow.inputs.contains_key(input_name) {
+        if workflow
+            .inputs
+            .get(input_name)
+            .is_some_and(|spec| spec.input_type.eq_ignore_ascii_case("argv"))
+        {
             return;
         }
     }
