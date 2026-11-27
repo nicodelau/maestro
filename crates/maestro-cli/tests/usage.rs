@@ -703,15 +703,17 @@ fn ask_workflow_validates_in_both_profiles() {
         );
         assert_eq!(
             wf.steps[0].budget.as_ref().and_then(|b| b.tokens),
-            Some(60_000)
+            Some(300_000)
         );
+        // 0003b: opus needs more than 10 turns on real repos (app-link, 27/11).
+        assert_eq!(wf.steps[0].budget.as_ref().and_then(|b| b.turns), Some(40));
         assert_eq!(
             wf.steps[2].budget.as_ref().and_then(|b| b.tokens),
             Some(300_000)
         );
         assert_eq!(
             wf.steps[6].budget.as_ref().and_then(|b| b.tokens),
-            Some(80_000)
+            Some(200_000)
         );
 
         // Preflight succeeds with empty check (skipped) and with allowlisted check argv list.
