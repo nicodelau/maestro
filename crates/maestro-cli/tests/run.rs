@@ -131,7 +131,7 @@ fn register_personal_project(
     let mut loaded = load_profile(Profile::Personal, paths).expect("load personal profile");
     loaded.guard = loaded.guard.with_home(home);
     let project_id = ProjectId::new(id).expect("valid project id");
-    create_project(&loaded, paths, project_id.clone(), repo_spec, None)
+    create_project(&loaded, paths, project_id.clone(), repo_spec, None, None)
         .expect("create project yaml");
     project_id
 }
@@ -214,15 +214,17 @@ async fn run_parses_kv_inputs_rejects_duplicates() {
         "env=dev",
     ])
     .unwrap();
-    assert_eq!(parsed.profile, Profile::Personal);
+    assert_eq!(parsed.profile, Some(Profile::Personal));
     match parsed.command {
         Some(CliCommand::Run {
             workflow,
             project,
+            request_file,
             inputs,
         }) => {
             assert_eq!(workflow, "hello-e2e");
             assert_eq!(project.as_ref().map(ProjectId::as_str), Some("scratch"));
+            assert!(request_file.is_none());
             assert_eq!(inputs, vec!["task=create hello.txt with a=b", "env=dev"]);
         }
         other => panic!("expected Run subcommand, got {other:?}"),

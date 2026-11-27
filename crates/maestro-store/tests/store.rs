@@ -374,3 +374,82 @@ fn append_truncates_manual_log_line_to_200_chars() {
         other => panic!("expected LogLine, got {other:?}"),
     }
 }
+
+#[test]
+fn approval_command_summary_kept_in_approvals_table_and_redacted_in_events() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("maestro.sqlite");
+    let store = Store::open(&db_path, Profile::Personal).unwrap();
+    let p = proj("maestro");
+    let j = job("job-apr-redact");
+    let st = step("implement");
+
+    store.create_job(&p, &j, "ask").unwrap();
+    store
+        .append(EventEnvelope {
+            seq: None,
+            ts_ms: now_ms(),
+            profile: Profile::Personal,
+            project: p.clone(),
+            job: Some(j.clone()),
+            step: Some(st.clone()),
+            event: Event::ApprovalRequested {
+                id: "job-apr-redact.implement.1".to_owned(),
+                summary: "comando: cargo --version".to_owned(),
+            },
+        })
+        .unwrap();
+    store
+        .append(EventEnvelope {
+            seq: None,
+            ts_ms: now_ms(),
+            profile: Profile::Personal,
+            project: p.clone(),
+            job: Some(j),
+            step: Some(st),
+            event: Event::ApprovalRequested {
+                id: "job-apr-redact.implement.2".to_owned(),
+                summary: "permiso: Bash(cargo test --workspace), Write(src/x.rs)".to_owned(),
+            },
+        })
+        .unwrap();
+
+    let row1 = store
+        .approval("job-apr-redact.implement.1")
+        .unwrap()
+        .expect("approval 1");
+    assert_eq!(row1.summary, "comando: cargo --version");
+    let row2 = store
+        .approval("job-apr-redact.implement.2")
+        .unwrap()
+        .expect("approval 2");
+    assert_eq!(
+        row2.summary,
+        "permiso: Bash(cargo test --workspace), Write(src/x.rs)"
+    );
+
+    drop(store);
+
+    let conn = Connection::open(&db_path).unwrap();
+    let mut stmt = conn.prepare("SELECT payload FROM events").unwrap();
+    let payloads: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(!payloads.is_empty());
+    for payload in &payloads {
+        assert!(
+            !payload.contains("cargo --version"),
+            "command leaked into events table: {payload}"
+        );
+        assert!(
+            !payload.contains("cargo test --workspace"),
+            "bash rule leaked into events table: {payload}"
+        );
+        assert!(
+            !payload.contains("src/x.rs"),
+            "write path leaked into events table: {payload}"
+        );
+    }
+}

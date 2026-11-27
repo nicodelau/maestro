@@ -30,17 +30,29 @@ Cada paso debe tener un `id` (`^[a-z][a-z0-9-]{0,62}$`) y exactamente uno de:
 
 ## Inputs, preflight y artefactos
 
-- Los `inputs` se pasan por CLI como `k=v` (`RunInputs::parse_kv`). **No deben contener secretos**: `type: secret` se rechaza con `WORKFLOW_INVALID`.
+- Los `inputs` se pasan por CLI como `k=v` (`RunInputs::parse_kv`) o con `--request-file <archivo>` para cargar el input `request` desde disco sin escribir su contenido en argv ni en el event log (solo se registra su sha256 corto). Por seguridad (spec 0003 §4), `--request-file` solo se acepta dentro de `<state_root>/requests/`, regular (no symlink), propiedad del usuario actual, modo `0600` y ≤ 128 KiB (en caso contrario sale con código `2`), y se borra al terminar el job (`done`/`blocked`/`cancelled`). **No deben contener secretos**: `type: secret` se rechaza con `WORKFLOW_INVALID`.
+- **Inputs de tipo `argv`:** un input declarado con `type: argv` recibe una lista de argumentos pre-separada (por ejemplo, desde el campo opcional `check: ["cargo", "test"]` del YAML del proyecto). Un paso `run: ${<input>}` diferido **solo** se habilita para inputs `type: argv`: `preflight` valida `argv[0]` contra `allowlist.binaries` (mismas reglas que `run:`, sin rutas, sin `${...}` ni `tmux`) y ejecuta `argv` tal cual sin re-partir ni interpolar variables (manteniendo el chequeo de rutas dentro del repo). Si el argv está vacío y el paso tiene `when`, se omite en `preflight` y se saltea en ejecución.
 - `preflight` verifica inputs requeridos, referencias `${var}` (inputs + `job`, `profile`, `project`), nombres de `out` (sin `/`, `..` ni vacíos) y sintaxis de `run:`.
 - Los artefactos de cada job se guardan en `<repo>/.maestro/<job>/` (con `.maestro/.gitignore` propio). Antes de cada paso `role:` se escribe `checkpoints/<step>-<attempt>.json`.
 - Si `out` termina en `.json`, se valida como JSON (y contra `output_schema` si está definido).
 
 ## Condiciones (`when`), contexto (`context`) y `on_fail`
 
-- `when`: `${<step>.<campo>} (==|!=) (true|false|<int>|"<str>")`, donde `<step>` debe ser un paso declarado anteriormente. Si referencia un campo inexistente, falla cerrado (`WORKFLOW_INVALID`).
+- `when`: `${<step>.<campo>} (==|!=) (true|false|<int>|"<str>")` o `${inputs.<nombre>} (==|!=) "<str>"`, donde `<step>` debe ser un paso declarado anteriormente y `<nombre>` un input declarado. Si referencia un campo inexistente, falla cerrado (`WORKFLOW_INVALID`).
 - `context`: artefacto `out` de un paso previo, una clave de `inputs`, o un builtin (`diff`, `repo:<path>`, `test_failures:trim(<n>)`). Topes: 32 KiB por ítem (se trunca con warning) y 128 KiB en total (`BUDGET_EXCEEDED`). `repo:` bloquea `.git/` y archivos sensibles (`.env*`, `*.pem`, `*.key`, `id_*`, `*secret*`).
 - `on_fail`: `{ retry_with: <step>, max: 1, context?: [...] }`. El máximo efectivo es 1 y nunca reintenta `BUDGET_EXCEEDED`, `CANCELLED` ni `POLICY_DENIED`.
 - `acceptance` (top-level y por paso): cada criterio debe ser no vacío y terminar en `?` (regla SÍ/NO).
+
+## Workflow `ask` (uso diario)
+
+Disponible en `workflows/work/ask.yaml` y `workflows/personal/ask.yaml` para lanzar pedidos desde la TUI (`i`/`Enter`) o por CLI (`maestro run ask --project <id> --request-file <state_root>/requests/<archivo>.md`):
+
+1. `plan` (`role: spec`, 60k tokens) → `plan.md` corto (≤ 60 líneas).
+2. `approve-plan` (aprobación humana mostrando `plan.md`, `notify: ntfy`).
+3. `implement` (`role: implement`, 300k tokens) con `plan.md` + `request` → `handoff.md`. Bajo D8, si `agy` termina `SUCCESS` y solo se denegaron acciones `command`, continúa con `Warning` únicamente si el workflow tiene un paso posterior `checks` con `check` no vacío; en cualquier otro caso (sin `check`, denegación mixta o no-`SUCCESS`) sigue el camino de 0002 (`waiting_approval` → reintento único → `blocked`).
+4. `checks` (`run: ${check}`, `when: ${inputs.check} != ""`) auto-completado desde el campo opcional `check: [...]` (lista argv) del YAML del proyecto; se saltea si está vacío y se ejecuta sin re-partir respetando la allowlist.
+5. `diff` (`run: git diff HEAD`) → `diff.patch` (respetando los topes de contexto de 0002 §5.6).
+6. `review` (`role: review`, 80k tokens) sobre `plan.md`, `handoff.md` y `diff.patch` → `review.md`.
 
 ## Validación por CLI
 

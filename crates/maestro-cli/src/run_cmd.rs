@@ -1,11 +1,15 @@
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Maximum allowed size of a `--request-file` payload (128 KiB, spec 0003 §4).
+pub const REQUEST_FILE_MAX_BYTES: u64 = 128 * 1024;
+
 use maestro_core::{
-    now_ms, Control, ControlQueue, ErrorCode, Event, EventEnvelope, EventSink, JobId, JobStatus,
-    MaestroError, ProjectConfig, ProjectId, Result,
+    now_ms, sha256_hex, Control, ControlQueue, ErrorCode, Event, EventEnvelope, EventSink, JobId,
+    JobStatus, MaestroError, ProjectConfig, ProjectId, Result,
 };
 use maestro_engine::{preflight, run_job, JobEnv, JobReport, RunInputs};
 use maestro_store::Store;
@@ -65,10 +69,12 @@ impl RunOutcome {
     }
 }
 
-/// Runs `maestro --profile <p> run <workflow> [--project <id>] [k=v ...]` in the foreground (D3).
+/// Runs `maestro --profile <p> run <workflow> [--project <id>] [--request-file <path>] [k=v ...]`
+/// in the foreground (D3).
 pub async fn run_foreground(
     workflow: &str,
     project: Option<&ProjectId>,
+    request_file: Option<&Path>,
     inputs: &[String],
     loaded: &LoadedProfile,
     paths: &ConfigPaths,
@@ -91,8 +97,9 @@ pub async fn run_foreground(
         exit_on_second_signal: true,
     };
 
-    let mut outcome = execute_run_with(
+    let mut outcome = execute_run_with_request_file(
         opts,
+        request_file,
         loaded,
         paths,
         CancellationToken::new(),
@@ -117,9 +124,25 @@ pub async fn execute_run_with<F>(
 where
     F: FnOnce(&JobId, &Path) -> JobBackends,
 {
+    execute_run_with_request_file(opts, None, loaded, paths, cancel, make_backends).await
+}
+
+/// Executes a workflow with an optional `--request-file <path>` that populates input `request`
+/// without ever logging or passing its contents in argv or events (only a short sha256 is logged).
+pub async fn execute_run_with_request_file<F>(
+    opts: RunOptions<'_>,
+    request_file: Option<&Path>,
+    loaded: &LoadedProfile,
+    paths: &ConfigPaths,
+    cancel: CancellationToken,
+    make_backends: F,
+) -> Result<RunOutcome>
+where
+    F: FnOnce(&JobId, &Path) -> JobBackends,
+{
     let mut stderr = String::new();
 
-    let parsed_inputs = match RunInputs::parse_kv(opts.inputs) {
+    let mut parsed_inputs = match RunInputs::parse_kv(opts.inputs) {
         Ok(parsed) => parsed,
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
@@ -132,6 +155,42 @@ where
             });
         }
     };
+
+    let mut request_short_sha: Option<String> = None;
+    let mut validated_request_file: Option<PathBuf> = None;
+    if let Some(req_path) = request_file {
+        if parsed_inputs.get("request").is_some() {
+            let _ = writeln!(
+                stderr,
+                "error: duplicate input key 'request' (provided both via --request-file and inputs)"
+            );
+            return Ok(RunOutcome {
+                exit_code: 2,
+                job_id: None,
+                report: None,
+                stdout: String::new(),
+                stderr,
+            });
+        }
+        let (canon_req, trimmed) = match load_and_validate_request_file(req_path, paths) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: {err}");
+                return Ok(RunOutcome {
+                    exit_code: 2,
+                    job_id: None,
+                    report: None,
+                    stdout: String::new(),
+                    stderr,
+                });
+            }
+        };
+        let digest = sha256_hex(&trimmed);
+        let short = digest.get(..12).unwrap_or(&digest).to_owned();
+        request_short_sha = Some(short);
+        validated_request_file = Some(canon_req);
+        parsed_inputs.insert("request", trimmed);
+    }
 
     let effective_loaded = with_effective_guard(loaded, paths, opts.home);
 
@@ -178,6 +237,23 @@ where
         let _ = writeln!(stderr, "warning: router: {warn}");
     }
 
+    let project_res =
+        resolve_project_with_home(opts.project, opts.cwd, opts.home, &effective_loaded, paths);
+    if let Ok((ref project_cfg, _)) = project_res {
+        if validated
+            .workflow()
+            .inputs
+            .get("check")
+            .is_some_and(|spec| spec.input_type.eq_ignore_ascii_case("argv"))
+            && parsed_inputs.get_argv("check").is_none()
+            && parsed_inputs.get("check").is_none()
+        {
+            if let Some(check_argv) = project_cfg.check.as_ref().filter(|v| !v.is_empty()) {
+                parsed_inputs.insert_argv("check", check_argv.clone());
+            }
+        }
+    }
+
     let (plan, pf_warnings) = match preflight(&validated, parsed_inputs, &effective_loaded.guard) {
         Ok(pair) => pair,
         Err(issues) => {
@@ -206,13 +282,7 @@ where
         );
     }
 
-    let (project_cfg, repo_root) = match resolve_project_with_home(
-        opts.project,
-        opts.cwd,
-        opts.home,
-        &effective_loaded,
-        paths,
-    ) {
+    let (project_cfg, repo_root) = match project_res {
         Ok(pair) => pair,
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
@@ -243,6 +313,17 @@ where
     let job_id = JobId::generate(now_ms());
     let workflow_name = plan.workflow().name.clone();
     store.create_job_with_runner(&project_cfg.id, &job_id, &workflow_name, std::process::id())?;
+    if let Some(short_sha) = request_short_sha {
+        let _ = store.append(EventEnvelope {
+            seq: None,
+            ts_ms: now_ms(),
+            profile: effective_loaded.profile.name,
+            project: project_cfg.id.clone(),
+            job: Some(job_id.clone()),
+            step: None,
+            event: Event::log_line(None, format!("request sha256:{short_sha}")),
+        });
+    }
     let _ = std::io::Write::write_all(
         &mut std::io::stderr(),
         format!("job {job_id} started\n").as_bytes(),
@@ -327,6 +408,15 @@ where
 
     let report = run_job(plan, job_env, job_deps, cancel).await;
 
+    if matches!(
+        report.status,
+        JobStatus::Done | JobStatus::Blocked | JobStatus::Cancelled
+    ) {
+        if let Some(ref req_path) = validated_request_file {
+            let _ = fs::remove_file(req_path);
+        }
+    }
+
     bg_shutdown.cancel();
     let _ = hb_task.await;
     if let Some(handle) = sig_task {
@@ -369,6 +459,203 @@ fn status_to_exit_code(status: JobStatus) -> u8 {
         JobStatus::Cancelled => 4,
         _ => 1,
     }
+}
+
+/// Validates and reads `--request-file` under spec 0003 §4:
+/// - must be a regular, non-symlink file inside `<state_root>/requests/`;
+/// - on Unix, must be owned by the current effective UID and have exact mode `0600`;
+/// - must be non-empty and at most 128 KiB (`REQUEST_FILE_MAX_BYTES`).
+fn load_and_validate_request_file(
+    req_path: &Path,
+    paths: &ConfigPaths,
+) -> Result<(PathBuf, String)> {
+    let lmeta = fs::symlink_metadata(req_path).map_err(|err| {
+        MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "no se pudo inspeccionar --request-file '{}': {err}",
+                req_path.display()
+            ),
+        )
+    })?;
+    if lmeta.file_type().is_symlink() {
+        return Err(MaestroError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "--request-file '{}' no puede ser un symlink",
+                req_path.display()
+            ),
+        ));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "--request-file '{}' debe ser un archivo regular",
+                req_path.display()
+            ),
+        ));
+    }
+
+    let requests_dir = paths.state_root.join("requests");
+    let canon_dir = fs::canonicalize(&requests_dir).map_err(|_| {
+        MaestroError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "--request-file debe estar dentro de '{}'",
+                requests_dir.display()
+            ),
+        )
+    })?;
+    let canon_file = fs::canonicalize(req_path).map_err(|err| {
+        MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "no se pudo resolver --request-file '{}': {err}",
+                req_path.display()
+            ),
+        )
+    })?;
+    if !canon_file.starts_with(&canon_dir) || canon_file == canon_dir {
+        return Err(MaestroError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "--request-file '{}' está fuera de '{}'",
+                req_path.display(),
+                requests_dir.display()
+            ),
+        ));
+    }
+
+    let file = fs::File::open(&canon_file).map_err(|err| {
+        MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "no se pudo abrir --request-file '{}': {err}",
+                req_path.display()
+            ),
+        )
+    })?;
+    let fmeta = file.metadata().map_err(|err| {
+        MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "no se pudo leer metadatos de --request-file '{}': {err}",
+                req_path.display()
+            ),
+        )
+    })?;
+    if !fmeta.is_file() {
+        return Err(MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "--request-file '{}' debe ser un archivo regular",
+                req_path.display()
+            ),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                "--request-file cambió durante la validación",
+            ));
+        }
+        let Some(euid) = current_effective_uid() else {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                "no se pudo verificar el propietario de --request-file",
+            ));
+        };
+        if fmeta.uid() != euid {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "--request-file '{}' no pertenece al usuario actual",
+                    req_path.display()
+                ),
+            ));
+        }
+        let mode = fmeta.mode() & 0o777;
+        if mode != 0o600 {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "--request-file '{}' debe tener modo 0600 (actual: {mode:04o})",
+                    req_path.display()
+                ),
+            ));
+        }
+    }
+
+    if fmeta.len() > REQUEST_FILE_MAX_BYTES {
+        return Err(MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "--request-file '{}' excede el tope de 128 KiB",
+                req_path.display()
+            ),
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    file.take(REQUEST_FILE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "no se pudo leer --request-file '{}': {err}",
+                    req_path.display()
+                ),
+            )
+        })?;
+    if bytes.len() as u64 > REQUEST_FILE_MAX_BYTES {
+        return Err(MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "--request-file '{}' excede el tope de 128 KiB",
+                req_path.display()
+            ),
+        ));
+    }
+
+    let raw = String::from_utf8(bytes).map_err(|err| {
+        MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "--request-file '{}' no es UTF-8 válido: {err}",
+                req_path.display()
+            ),
+        )
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!("--request-file '{}' está vacío", req_path.display()),
+        ));
+    }
+
+    Ok((canon_file, trimmed.to_owned()))
+}
+
+#[cfg(unix)]
+fn current_effective_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(euid) = rest.split_whitespace().nth(1).and_then(|s| s.parse().ok()) {
+                    return Some(euid);
+                }
+            }
+        }
+    }
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 
 fn with_effective_guard(

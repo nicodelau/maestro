@@ -14,7 +14,26 @@ pub struct StepEvalRecord {
 }
 
 pub fn eval_when(expr: &WhenExpr, records: &BTreeMap<StepId, StepEvalRecord>) -> Result<bool> {
+    eval_when_with_inputs(expr, records, &BTreeMap::new())
+}
+
+pub fn eval_when_with_inputs(
+    expr: &WhenExpr,
+    records: &BTreeMap<StepId, StepEvalRecord>,
+    inputs: &BTreeMap<String, String>,
+) -> Result<bool> {
     let WhenExpr::Cmp { path, op, literal } = expr;
+    if path.len() == 2 && path[0] == "inputs" {
+        let input_name = &path[1];
+        let raw = inputs
+            .get(input_name)
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        return compare_value(&EvalValue::Str(raw), *op, literal);
+    }
+
     let Some(step_name) = path.first() else {
         return Err(MaestroError::new(
             ErrorCode::WorkflowInvalid,

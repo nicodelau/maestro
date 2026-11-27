@@ -741,6 +741,7 @@ fn engine_env(repo_root: &Path, project_str: &str, job_str: &str) -> JobEnv {
         layout: "default".to_owned(),
         memory: None,
         notify: None,
+        ..Default::default()
     };
     JobEnv {
         profile: Profile::Personal,
@@ -818,8 +819,11 @@ steps:
         for _ in 0..200 {
             let pending = store_bg.pending_approvals(None).unwrap();
             if let Some(row) = pending.into_iter().find(|r| r.job == job_bg) {
-                assert!(row.summary.contains("Bash"));
-                assert!(!row.summary.contains("NEVER_LEAK_INPUT"));
+                assert!(row
+                    .summary
+                    .contains("Bash(cargo test --workspace --arg=NEVER_LEAK_INPUT_1)"));
+                assert!(!row.summary.contains("NEVER_LEAK_INPUT_2"));
+                assert!(!row.summary.contains("/tmp/never-leak-path.txt"));
                 store_bg
                     .enqueue(
                         &job_bg,

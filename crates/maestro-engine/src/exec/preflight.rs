@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use maestro_core::{ErrorCode, ProfileGuard, StepId};
 
-use crate::exec::inputs::{resolve_inputs, validate_var_refs, RunInputs};
+use crate::exec::inputs::{resolve_all_inputs, validate_var_refs, RunInputs};
 use crate::exec::shell::{parse_run_command, ParsedCommandSegment};
 use crate::model::Workflow;
 use crate::plan::{Plan, ValidatedWorkflow};
+use crate::validate::extract_whole_input_ref;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreflightIssue {
@@ -54,11 +55,11 @@ pub fn preflight(
         });
     }
 
-    let resolved_inputs = match resolve_inputs(&workflow.inputs, &inputs) {
-        Ok(map) => map,
+    let (resolved_inputs, resolved_argv) = match resolve_all_inputs(&workflow.inputs, &inputs) {
+        Ok(maps) => maps,
         Err(mut input_issues) => {
             errors.append(&mut input_issues);
-            BTreeMap::new()
+            (BTreeMap::new(), BTreeMap::new())
         }
     };
 
@@ -92,27 +93,59 @@ pub fn preflight(
         }
 
         if let Some(raw_run) = &step.run {
-            match parse_run_command(raw_run, guard) {
-                Ok(segments) => {
-                    for seg in &segments {
-                        for arg in &seg.args {
-                            if let Err(msg) = validate_var_refs(arg, &allowed_vars) {
-                                errors.push(PreflightIssue {
-                                    code: ErrorCode::WorkflowInvalid,
-                                    pointer: format!("/steps/{idx}/run"),
-                                    message: msg,
-                                });
-                            }
+            let is_argv_ref = extract_whole_input_ref(raw_run).filter(|input_name| {
+                workflow
+                    .inputs
+                    .get(*input_name)
+                    .is_some_and(|spec| spec.input_type.eq_ignore_ascii_case("argv"))
+            });
+
+            if let Some(input_name) = is_argv_ref {
+                if let Some(argv) = resolved_argv.get(input_name) {
+                    match ParsedCommandSegment::from_argv(argv, guard) {
+                        Ok(seg) => {
+                            parsed_runs.insert(step.id.clone(), vec![seg]);
+                        }
+                        Err((code, message)) => {
+                            errors.push(PreflightIssue {
+                                code,
+                                pointer: format!("/steps/{idx}/run"),
+                                message,
+                            });
                         }
                     }
-                    parsed_runs.insert(step.id.clone(), segments);
-                }
-                Err((code, message)) => {
+                } else if step.when.is_none() {
                     errors.push(PreflightIssue {
-                        code,
+                        code: ErrorCode::WorkflowInvalid,
                         pointer: format!("/steps/{idx}/run"),
-                        message,
+                        message: format!(
+                            "run command resolved from argv input '{input_name}' is empty"
+                        ),
                     });
+                }
+            } else {
+                match parse_run_command(raw_run, guard) {
+                    Ok(segments) => {
+                        for seg in &segments {
+                            for arg in &seg.args {
+                                if let Err(msg) = validate_var_refs(arg, &allowed_vars) {
+                                    errors.push(PreflightIssue {
+                                        code: ErrorCode::WorkflowInvalid,
+                                        pointer: format!("/steps/{idx}/run"),
+                                        message: msg,
+                                    });
+                                }
+                            }
+                        }
+                        parsed_runs.insert(step.id.clone(), segments);
+                    }
+                    Err((code, message)) => {
+                        errors.push(PreflightIssue {
+                            code,
+                            pointer: format!("/steps/{idx}/run"),
+                            message,
+                        });
+                    }
                 }
             }
         }

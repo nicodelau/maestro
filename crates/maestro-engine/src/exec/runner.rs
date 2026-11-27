@@ -5,16 +5,17 @@ use std::time::Duration;
 
 use maestro_core::{
     approval_id, now_ms, AgentKind, BudgetParts, ControlQueue, ErrorCode, Event, EventEnvelope,
-    EventSink, IdempotencyLedger, IdempotencyState, JobId, JobStatus, Notifier, NotifyEvent,
-    NotifyKind, Outcome, Profile, ProfileGuard, ProjectConfig, ResumeRequest, RoleBackend,
-    RoleRequest, StepBudget, StepId, StepStatus, TokenUsage,
+    EventSink, ExecutionResult, IdempotencyLedger, IdempotencyState, JobId, JobStatus, Notifier,
+    NotifyEvent, NotifyKind, Outcome, Profile, ProfileGuard, ProjectConfig, ResumeRequest,
+    RoleBackend, RoleRequest, StepBudget, StepId, StepStatus, TokenUsage,
 };
 use maestro_supervisor::Executor;
 use tokio_util::sync::CancellationToken;
 
 use crate::exec::approval::{
-    check_cancel_control, emit_job_status, emit_step_status, send_notification, wait_for_approval,
-    ApprovalOutcome, WaitApprovalParams, CONTROL_POLL_INTERVAL,
+    check_cancel_control, emit_job_status, emit_step_status, format_permission_approval_summary,
+    is_agy_command_denial, send_notification, wait_for_approval, ApprovalOutcome,
+    WaitApprovalParams, CONTROL_POLL_INTERVAL,
 };
 use crate::exec::artifacts::{
     ensure_job_dir, validate_json_output, write_artifact, write_checkpoint, Checkpoint,
@@ -24,7 +25,7 @@ use crate::exec::context::{build_context_bundle, role_slug, ContextRequest};
 use crate::exec::preflight::RunPlan;
 use crate::exec::retry::{is_non_retryable_result, should_retry_on_fail};
 use crate::exec::shell::build_segment_spec;
-use crate::exec::when_eval::{eval_when, StepEvalRecord};
+use crate::exec::when_eval::{eval_when_with_inputs, StepEvalRecord};
 use crate::model::{ApprovalShow, BudgetSpec, NotifyMode, Step, StepKind};
 
 const MAX_LOG_LINES_PER_STEP: usize = 200;
@@ -316,7 +317,7 @@ async fn execute_single_step(
 
     if !skip_when_and_idempotency {
         if let Some(when_expr) = &planned.when {
-            match eval_when(when_expr, &ctx.eval_records) {
+            match eval_when_with_inputs(when_expr, &ctx.eval_records, &ctx.vars) {
                 Ok(true) => {}
                 Ok(false) => {
                     if let Err(err) = ctx.deps.sink.append(EventEnvelope {
@@ -926,6 +927,32 @@ async fn execute_role_step(
             from_waiting_approval: false,
         },
         Outcome::Failure(ErrorCode::PolicyDenied)
+            if is_agy_success_with_only_command_denials(&report.result)
+                && has_later_active_checks_step(ctx, step) =>
+        {
+            let count = report.result.permission_denials.len();
+            let _ = ctx.deps.sink.append(EventEnvelope {
+                seq: None,
+                ts_ms: now_ms(),
+                profile: ctx.env.profile,
+                project: ctx.env.project.id.clone(),
+                job: Some(ctx.env.job.clone()),
+                step: Some(step.id.clone()),
+                event: Event::Warning {
+                    code: ErrorCode::PolicyDenied,
+                    message: format!(
+                        "agy pidió correr {count} comando(s); no se ejecutaron (los checks los corre maestro)"
+                    ),
+                },
+            });
+            finalize_role_success(
+                ctx,
+                step,
+                &report.result.response_text,
+                report.result.exit.code,
+            )
+        }
+        Outcome::Failure(ErrorCode::PolicyDenied)
             if !report.result.permission_denials.is_empty() =>
         {
             let denials = report.result.permission_denials.clone();
@@ -944,7 +971,11 @@ async fn execute_role_step(
 
             ctx.approval_seq += 1;
             let aid = approval_id(&ctx.env.job, &step.id, ctx.approval_seq);
-            let summary = format!("permiso: {}", denials.join(", "));
+            let summary = format_permission_approval_summary(
+                report.agent,
+                &denials,
+                &report.result.denied_tool_rules,
+            );
             ctx.job_status = JobStatus::WaitingApproval;
             let approval_res = wait_for_approval(
                 WaitApprovalParams {
@@ -1340,6 +1371,52 @@ async fn run_role_with_cancel_poll(
             }
         }
     }
+}
+
+fn is_agy_success_with_only_command_denials(result: &ExecutionResult) -> bool {
+    if result.agent != AgentKind::Agy
+        || result.outcome != Outcome::Failure(ErrorCode::PolicyDenied)
+        || result.permission_denials.is_empty()
+        || result.exit.code != Some(0)
+        || result.exit.timed_out
+        || result.exit.cancelled
+    {
+        return false;
+    }
+    if !result
+        .error_detail
+        .as_deref()
+        .is_some_and(|d| d.contains("(SUCCESS)"))
+    {
+        return false;
+    }
+    result
+        .permission_denials
+        .iter()
+        .all(|d| is_agy_command_denial(d))
+}
+
+/// Decision D8: agy command-only denials may continue with a Warning only when the workflow
+/// contains a later `checks` `run:` step whose check command is non-empty (present in `parsed_runs`).
+fn has_later_active_checks_step(ctx: &ExecCtx<'_>, current_step: &Step) -> bool {
+    let Some(cur_idx) = ctx
+        .plan
+        .workflow
+        .steps
+        .iter()
+        .position(|s| s.id == current_step.id)
+    else {
+        return false;
+    };
+    ctx.plan.workflow.steps[cur_idx + 1..].iter().any(|later| {
+        later.id.as_str() == "checks"
+            && later.run.is_some()
+            && ctx
+                .plan
+                .parsed_runs
+                .get(&later.id)
+                .is_some_and(|segs| !segs.is_empty())
+    })
 }
 
 fn find_recorded_session(

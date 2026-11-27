@@ -340,6 +340,7 @@ fn test_env(repo_root: &Path, job_str: &str) -> JobEnv {
         layout: "default".to_owned(),
         memory: None,
         notify: None,
+        check: None,
     };
     JobEnv {
         profile: Profile::Personal,

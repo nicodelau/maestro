@@ -51,6 +51,10 @@ impl ProfileGuard {
         &self.allowlist
     }
 
+    pub fn home_dir(&self) -> Option<&Path> {
+        self.home_dir.as_deref()
+    }
+
     pub fn check_project(&self, p: &ProjectConfig) -> Result<()> {
         if p.profile != self.profile {
             return Err(MaestroError::new(
@@ -62,7 +66,36 @@ impl ProfileGuard {
             ));
         }
 
-        let repo_norm = normalize_lexical(&expand_tilde(&p.repo, self.home_dir.as_deref()));
+        let repo_expanded = expand_tilde(&p.repo, self.home_dir.as_deref());
+        let repo_norm = normalize_lexical(&repo_expanded);
+        let canon_home = self
+            .home_dir
+            .as_deref()
+            .map(|h| fs::canonicalize(h).unwrap_or_else(|_| normalize_lexical(h)));
+
+        if is_sensitive_repo_path(&repo_norm, self.home_dir.as_deref()) {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "project '{}' repo '{}' apunta a un directorio sensible y está bloqueado por política",
+                    p.id, p.repo
+                ),
+            ));
+        }
+
+        let repo_canon = fs::canonicalize(&repo_expanded).ok();
+        if let Some(ref canon) = repo_canon {
+            if is_sensitive_repo_path(canon, canon_home.as_deref().or(self.home_dir.as_deref())) {
+                return Err(MaestroError::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "project '{}' repo '{}' resuelve a un directorio sensible y está bloqueado por política",
+                        p.id, p.repo
+                    ),
+                ));
+            }
+        }
+
         let repo_str = repo_norm.to_string_lossy();
         let repo_allowed = self.allowlist.repos.iter().any(|pattern| {
             if pattern.trim().is_empty() {
@@ -82,10 +115,91 @@ impl ProfileGuard {
             ));
         }
 
+        if let Some(ref canon) = repo_canon {
+            let canon_str = canon.to_string_lossy();
+            let canon_allowed = self.allowlist.repos.iter().any(|pattern| {
+                if pattern.trim().is_empty() {
+                    return false;
+                }
+                let pat_norm = normalize_lexical(&expand_tilde(
+                    pattern,
+                    canon_home.as_deref().or(self.home_dir.as_deref()),
+                ));
+                let pat_str = pat_norm.to_string_lossy();
+                glob_match(&pat_str, &canon_str)
+            });
+            if !canon_allowed {
+                return Err(MaestroError::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "project '{}' repo '{}' resolves outside allowlist.repos for profile '{}'",
+                        p.id, p.repo, self.profile
+                    ),
+                ));
+            }
+        }
+
+        if let Some(check_argv) = &p.check {
+            self.check_argv(check_argv)?;
+        }
+
         for mcp_name in &p.mcp {
             self.check_mcp(mcp_name)?;
         }
 
+        Ok(())
+    }
+
+    /// Validates an argv command list against the same binary allowlist rules as `run:`.
+    pub fn check_argv(&self, argv: &[String]) -> Result<()> {
+        let Some(first) = argv.first() else {
+            return Err(MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                "check argv must not be empty",
+            ));
+        };
+        if first.is_empty()
+            || first.chars().any(char::is_whitespace)
+            || first.contains('\0')
+            || first.contains('\n')
+            || first.contains('\r')
+        {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                format!("binary token '{first}' must be a single non-empty word"),
+            ));
+        }
+        if first.contains("${") {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                format!("variable interpolation is not allowed in binary token '{first}'"),
+            ));
+        }
+        if first.contains('/') || first.contains('\\') || first == "." || first == ".." {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                format!("binary '{first}' must be a simple name without path separators"),
+            ));
+        }
+        if first
+            .chars()
+            .any(|c| matches!(c, '|' | ';' | '&' | '>' | '<' | '`' | '$'))
+        {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                format!("forbidden shell metacharacter in binary token '{first}'"),
+            ));
+        }
+        self.check_binary(first)?;
+
+        for arg in &argv[1..] {
+            if arg.contains('\0') || arg.contains('\n') || arg.contains('\r') {
+                return Err(MaestroError::new(
+                    ErrorCode::PolicyDenied,
+                    "newlines and NUL bytes are not allowed in argv",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -184,6 +298,41 @@ impl ProfileGuard {
             ))
         }
     }
+}
+
+/// Returns `true` if `path` is or lies under a sensitive system/credential directory
+/// (`/`, `/etc`, `~/.ssh`, `~/.gnupg`, `~/.aws`).
+pub fn is_sensitive_repo_path(path: &Path, home: Option<&Path>) -> bool {
+    let norm = normalize_lexical(path);
+    if norm == Path::new("/") {
+        return true;
+    }
+    if norm == Path::new("/etc") || norm.starts_with("/etc") {
+        return true;
+    }
+    if let Ok(canon_etc) = fs::canonicalize("/etc") {
+        if norm == canon_etc || norm.starts_with(&canon_etc) {
+            return true;
+        }
+    }
+    if let Some(h) = home {
+        let h_norm = normalize_lexical(h);
+        for sub in [".ssh", ".gnupg", ".aws"] {
+            let sens = h_norm.join(sub);
+            if norm == sens || norm.starts_with(&sens) {
+                return true;
+            }
+        }
+        if let Ok(h_canon) = fs::canonicalize(h) {
+            for sub in [".ssh", ".gnupg", ".aws"] {
+                let sens = h_canon.join(sub);
+                if norm == sens || norm.starts_with(&sens) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
