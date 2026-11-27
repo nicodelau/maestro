@@ -1,6 +1,6 @@
 # Spec 0004 — Proyectos multi-repo, autocompletado de rutas y tickets de Jira
 
-- **Estado:** borrador para aprobación de Nico. **No implementar** hasta que Nico apruebe la spec y elija las decisiones abiertas (§9).
+- **Estado:** borrador para aprobación de Nico, revisado por Claude opus (27/11; enmiendas en §10, que **prevalecen** sobre §2–§9 donde difieran). **No implementar** hasta que Nico apruebe la spec y elija las decisiones abiertas (§9).
 - **Pedidos:**
   - t279u (27/11): "configurar más de un repositorio por proyecto, ya que puede tener front y back o puedo querer darle contexto de otro lado. También… autocompletar la ruta de donde está el repo".
   - t280u (27/11): "tener los tickets de Jira a mano, para poder… decir: quiero en un proyecto nuevo empezar a desarrollar este ticket de Jira".
@@ -62,12 +62,12 @@ Se reusa el código de 0003 (`create_project`) y de `Guard::check_project`, apli
 ### 2.3 Cómo ven los repos Claude y agy
 
 - **Bloque de contexto** que el runner inyecta en el prompt de todos los roles: una tabla `nombre | modo | ruta absoluta | rama | HEAD corto`, más la frase fija "Los repos `context` son SOLO LECTURA: no los modifiques".
-  - Para agy, los repos `context` figuran con la ruta del snapshot (ver abajo), no con la original.
+  - Los repos se nombran como `nombre:ruta/relativa`; el prompt nunca lleva rutas absolutas (§10, E1).
   - Los prompts `spec`/`review` piden que el plan y la review digan qué repo toca cada cambio.
 - **Claude** (`plan`, `review`, y `implement` si el router lo eligiera):
   - `cwd = primary`.
   - `--add-dir <ruta>` por cada otro repo `edit` y `context`.
-  - `--disallowedTools "Edit(<ctx>/**)" "Write(<ctx>/**)" "NotebookEdit(<ctx>/**)"` por cada repo `context`.
+  - `--disallowedTools "Edit(//<ctx>/**)" "Write(//<ctx>/**)" "MultiEdit(//<ctx>/**)" "NotebookEdit(//<ctx>/**)"` (en las reglas de Claude, `//` = ruta absoluta; §10, E3) por cada repo `context`.
   - Las reglas `allowedTools` derivadas de aprobaciones (0002) solo pueden apuntar a repos `edit`. Una regla de escritura sobre un `context` se rechaza al derivarla y el paso va a `blocked`.
 - **agy** (`implement`), que no tiene modo solo lectura:
   - `cwd = primary`.
@@ -103,8 +103,8 @@ Se reusa el código de 0003 (`create_project`) y de `Guard::check_project`, apli
   - Campos `id` y `name` (opcional).
   - Una lista de filas de repo; cada fila tiene `name`, `path`, `mode`, `primary` y `check`.
 - **Teclas:**
-  - `↑`/`↓` o `Shift-Tab` mueven entre campos (D15).
-  - `Tab` autocompleta en el campo `path` (§3) y avanza de campo en los demás.
+  - `↑`/`↓` mueven entre campos (y `Shift-Tab` fuera de `path`) (D15).
+  - `Tab` autocompleta en el campo `path` (§3) y avanza de campo en los demás. En `path`, `Shift-Tab` cicla los candidatos hacia atrás; para retroceder de campo desde `path` se usa `↑` (§10, E16).
   - `Ctrl-n` agrega una fila de repo; `Ctrl-d` quita la fila enfocada, pidiendo confirmación si tenía datos.
   - `Ctrl-e` alterna `edit`/`context`; `Ctrl-p` marca `primary`.
   - `Enter` guarda; `Esc` cancela.
@@ -159,7 +159,8 @@ Es una función pura en `maestro-tui/src/pathcomplete.rs`: `complete(input, stat
 
 - `~/.config/maestro/work/jira.toml`, en modo `0600`; se rechaza si tiene otro modo:
   ```toml
-  site = "example.atlassian.net"   # solo https://*.atlassian.net
+  site = "example.atlassian.net"   # solo el host, ^[a-z0-9-]+\.atlassian\.net$; https forzado
+  # cloud_id = "…"                 # solo si D17 = token con scopes (vía api.atlassian.com)
   email = "<email de Nico>"
   projects = ["PROJ", "DEMO", "TASK"]
   token_file = "~/.config/maestro/work/jira.token"   # 0600; nunca el token inline
@@ -168,7 +169,7 @@ Es una función pura en `maestro-tui/src/pathcomplete.rs`: `complete(input, stat
   # acceptance_field = "customfield_XXXXX"   # D19
   ```
 - `maestro --profile work jira login` pide el token por la tty **sin eco** y lo guarda en `token_file` con modo `0600` y `O_EXCL` (o `--force` para reemplazarlo). Así el token no pasa por el chat, ni por argv, ni por variables de entorno, ni por logs.
-  - Recomendación: un **API token con scopes de solo lectura** (`read:jira-work`, `read:jira-user`).
+  - Tipo de token y host: ver D17 actualizada en §10 (los tokens con scopes solo funcionan vía `api.atlassian.com/ex/jira/<cloudId>`).
 - **HTTP:** con `ureq` (ya está en el workspace), en un crate nuevo `maestro-jira`.
   - Basic auth `email:token` solo en el header, solo al host configurado, solo por https. No sigue redirects a otro host.
   - Timeout de 15 s.
@@ -183,7 +184,7 @@ Es una función pura en `maestro-tui/src/pathcomplete.rs`: `complete(input, stat
 
 - `Ctrl-a j` abre el panel JIRA con los tickets asignados (JQL por defecto): `key · tipo · estado · prioridad · resumen · actualizado`.
   - Escribir filtra (fuzzy sobre key y resumen); `r` refresca; `Esc` cierra.
-  - Hay una caché en memoria de 5 min. En disco no se guarda contenido de tickets.
+  - Hay una caché en memoria de 5 min. Fuera del request y de los artefactos del job, no se guarda contenido de tickets en disco (§10, E13).
 - `Enter` sobre un ticket abre su vista previa (resumen, descripción y criterios) y estas opciones:
   - `n` **proyecto nuevo:** abre el modal de §2.5 con el id sugerido (D22). Al guardarlo, sigue con el pedido.
   - `p` **proyecto existente:** un picker de los proyectos del perfil `work`.
@@ -255,13 +256,13 @@ Es una función pura en `maestro-tui/src/pathcomplete.rs`: `complete(input, stat
 21. ¿Una ruta dentro de un repo ofrece usar su raíz git?
 22. ¿Se sugieren `name`/rol e id desde el nombre de la carpeta sin pisar lo que ya escribió el usuario?
 23. ¿Con el campo vacío, `Tab` ofrece las bases de `allowlist.repos`?
-24. ¿Un directorio con más de 2000 entradas no congela la TUI y muestra "demasiados"?
+24. ¿`complete()` lee como mucho 2000 entradas (verificado con el `DirLister` simulado) y muestra "demasiados" si hay más?
 
 ### Jira
 25. ¿En el perfil `personal`, todo comando o tecla de Jira responde "Jira solo en perfil work" sin hacer requests?
 26. ¿`jira login` guarda el token sin eco, en un archivo `0600`, y el token nunca aparece en argv, el entorno de los hijos, el event log, los logs ni la salida?
 27. ¿Un `jira.toml` o un `token_file` con modo distinto de `0600`, o un `site` que no sea `https://*.atlassian.net`, se rechazan?
-28. ¿`Ctrl-a j` lista los tickets asignados de PROJ, DEMO y TASK que no están terminados?
+28. ¿`Ctrl-a j` envía la JQL por defecto (`assignee = currentUser() AND project in (PROJ, DEMO, TASK) AND statusCategory != Done …`, verificada contra un servidor de prueba) y lista lo que vuelve?
 29. ¿Desde un ticket se puede crear un proyecto nuevo y lanzar `ask` en él?
 30. ¿Desde un ticket se puede lanzar `ask` en un proyecto existente?
 31. ¿El request contiene el resumen, la descripción (de ADF a markdown) y los criterios del ticket, marcados como datos, y respeta las reglas de request-file de 0003?
@@ -334,3 +335,113 @@ Es una función pura en `maestro-tui/src/pathcomplete.rs`: `complete(input, stat
 - **D22 — id de proyecto nuevo desde un ticket.**
   - ★ (a) Se sugiere del repo elegido (§3), con el ticket como pedido.
   - (b) El id es la key en minúsculas (`proj-123`), un proyecto por ticket.
+
+## 10. Enmiendas tras la review de Claude opus (27/11)
+
+La review está en `~/maestro-tmp/review-0004/review.md` y encontró 4 BLOCKER, 11 IMPORTANT y 9 MINOR. Todo se incorpora acá. Lo que está escrito en esta sección prevalece sobre §2–§9.
+
+### Blockers
+- **E1 — Un solo montaje de repos para los dos agentes (B1).**
+  - El prompt se arma antes de que el router elija el agente (`runner.rs`), y el fallback agy↔Claude (`dispatch.rs`) puede cambiar de agente a mitad de camino. Por eso:
+    - el snapshot de cada `context` se arma **una vez por job**, antes del primer paso de agente, y lo usan **los dos** agentes;
+    - Claude también recibe `--add-dir <snapshot>`, no la ruta original;
+    - los prompts nombran los archivos como `nombre:ruta/relativa`.
+  - `RoleRequest` e `Invocation` ganan `repos: Vec<RepoMount { name, mode, path }>`; cada adapter arma sus flags desde ahí.
+  - El snapshot se conserva mientras el job esté `waiting_approval` (los reintentos lo reusan) y se borra al terminar.
+- **E2 — Symlinks y submódulos en el snapshot (B2).**
+  - La copia usa `symlink_metadata` y **nunca** sigue symlinks. Un symlink se copia como symlink solo si su destino canónico está dentro del mismo repo; si no, se omite.
+  - Los gitlinks (submódulos, modo 160000) se omiten. Nunca se copia nada de `.git/`.
+  - La huella del snapshot usa sha256 del contenido, no mtimes.
+- **E3 — Reglas de Claude con ruta absoluta (B3).**
+  - Las reglas usan `//` absoluto e incluyen `MultiEdit`.
+  - Antes de implementar, se captura un fixture real de Claude intentando `Write` en un `context` y se verifica que queda denegado. Si la sintaxis no funcionara, Claude tampoco recibe la ruta del `context`: solo el snapshot, que es de solo lectura por permisos del sistema de archivos.
+- **E4 — Tokens de Jira con scopes (B4).**
+  - Está verificado en la doc de Atlassian: un token **con scopes** solo funciona con Basic auth contra `https://api.atlassian.com/ex/jira/<cloudId>/…`. Un token **clásico** (sin scopes) funciona contra `https://<site>.atlassian.net/…`.
+  - El cliente admite **exactamente un** host según el tipo:
+    - `api.atlassian.com`, con el path forzado a `/ex/jira/<cloud_id>/`;
+    - o el `site`.
+  - `cloud_id` se obtiene una vez en `jira login`, desde `https://<site>/_edge/tenant_info`, y se guarda en `jira.toml`. Ver D17.
+
+### Importantes
+- **E5 — Escrituras de Claude en un `edit` no primary.**
+  - `validate_allowed_tool` se extiende para aceptar `Write(//<raíz canónica de un edit>/<rel>)`, sin `*` ni `..`, verificando el prefijo canónico contra los repos `edit` del proyecto.
+  - Se rechaza para `context`, para el snapshot y para cualquier ruta fuera de los repos.
+- **E6 — Aprobaciones de agy fuera del workspace.**
+  - Aprobar a agy no otorga nada: solo reintenta.
+  - Hay que agregar un fixture real y saneado de agy con una escritura denegada fuera del workspace.
+  - Si no se puede extraer la ruta de la escritura denegada, esa denegación va a `blocked` sin ofrecer `a`.
+- **E7 — Huella de integridad más completa.**
+  - `HEAD`, `git status --porcelain=v1 -z --untracked-files=all` y el sha256 de `.git/config`, `.git/hooks/**`, `.git/packed-refs` y `.git/refs/**`.
+  - Los archivos ignorados quedan fuera; se suma a R1.
+- **E8 — Lock de repos entre jobs.**
+  - Un repo `edit` tomado por un job vivo excluye a otros jobs que lo usen como `edit` o `context`; se rechaza "repo <x> en uso por <job>".
+  - Si la guardia salta, el mensaje sugiere la causa probable, por ejemplo "¿lo editaste a mano?".
+- **E9 — Lo que Claude no puede leer.**
+  - Todo agente recibe `--disallowedTools "Read(//<home>/.config/maestro/**)" "Read(//<state_root>/**)"`, salvo los artefactos del propio job, que viajan en el prompt. También se le niega leer archivos sensibles (`.env*`, `*.pem`, `*.key`, `id_*`, `*secret*`) en todos los montajes.
+  - `token_file` tiene que vivir en `~/.config/maestro/work/`. Se abre con `O_NOFOLLOW`, con dueño = uid y modo `0600`, y nunca se monta.
+  - Un test verifica que un agente no puede leer el token.
+- **E10 — Diff para la review.**
+  - El contexto por ítem tiene un tope de 32 KiB (`ITEM_MAX_BYTES`). Por eso hay **un artefacto por repo**: `diff-<repo>.patch` y `status-<repo>.txt`, cada uno de hasta 32 KiB (marcado `[truncado]` si se corta), con un total de 128 KiB en el contexto de `review`.
+  - El criterio 11 se lee con estos topes.
+- **E11 — Checks que fallan.**
+  - El paso `checks` multi-repo escribe `checks.txt` **también cuando falla** (hoy un `run` fallido no deja artefacto).
+  - `preflight` valida el argv de cada repo desde el proyecto, no desde inputs.
+  - El `when` del paso y la condición de D8 (`has_later_active_checks_step`) pasan a ser "algún repo `edit` tiene `check`".
+- **E12 — Ticket como datos.**
+  - El request lleva primero la instrucción de Nico y después el ticket.
+  - En el texto del ticket se escapan `<`, `>` y `&`, de modo que no puede cerrar `</ticket>`. El ticket tiene un tope de 24 KiB y el cierre del bloque queda garantizado.
+  - Antes de mostrar el ticket en la TUI o en `jira show` se sacan los caracteres de control y las secuencias ANSI.
+- **E13 — Retención.**
+  - El contenido del ticket queda en el request file (se borra al terminar el job), en el checkpoint y en `.maestro/<job>/` (`plan.md`/`review.md`), como cualquier pedido. Se documenta así; no se agrega borrado.
+- **E14 — `site`.**
+  - `site` es solo el host, validado con `^[a-z0-9-]+\.atlassian\.net$`. Se fuerza https y `redirects(0)`.
+  - El filtro de `projects` (PROJ/DEMO/TASK) también se aplica a `jira show` y a `--ticket`.
+- **E15 — Resúmenes exactos.**
+  - Si el resumen de una aprobación con prefijo `[repo]` supera los 200 caracteres, **no** se trunca: la aprobación muestra el texto completo en su `show` y el resumen dice "ver detalle".
+  - La lista de repos del job va en el `show` de la aprobación del plan, no en el resumen.
+
+### Menores
+- **E16 — Teclas.**
+  - `Shift-Tab` cicla los candidatos en `path`.
+  - `Ctrl-e`/`Ctrl-p` quedan definidos en el modal; si chocan con la edición de texto, se cambian por `Alt-m` (modo) y `Alt-p` (primary). Se resuelve en D15.
+- **E17 — Detección ambigua.** Si el repo de cwd pertenece a más de un proyecto, `run` sin `--project` responde "ambiguo, usá --project" (exit 2).
+- **E18 — Deserialización.**
+  - `ProjectConfig` mantiene `deny_unknown_fields`, con un deserializador propio (`repo: Option`, `repos: Option`). Que falten los dos es un error.
+  - `include` en un repo `edit` es un error.
+- **E19 — Borrado del snapshot.** Antes del `remove_dir_all` se devuelve `u+w`. Al arrancar se limpian los snapshots huérfanos de jobs que ya no están vivos.
+- **E20 — Store.**
+  - La migración se encadena v1→v2→v3.
+  - `JobCreated.ticket` va con `#[serde(default)]` y la proyección del store deriva `jobs.ticket_key` de ese evento.
+- **E21 — CLI de Jira.**
+  - `run ask --ticket K --request-file f`: `f` es la instrucción extra de Nico.
+  - `jira login` existe solo en la CLI; la TUI remite a ella.
+- **E22 — Bases para el autocompletado y bloqueos de `read_dir`.**
+  - La base de un glob de la allowlist es el prefijo antes del primer `*`.
+  - `read_dir` corre en un hilo aparte con un timeout de 300 ms; si se vence, muestra "directorio lento".
+- **E23 — Criterios.** Los criterios 24 y 28 ya quedaron reescritos para que se puedan verificar; se suman los criterios 36–45.
+- **E24 — Aislamiento entre perfiles y alcance de `include`.** Se agregan D23 y D24.
+
+### Criterios adicionales (SÍ/NO)
+36. ¿Claude y agy reciben el mismo snapshot por job, y un fallback agy→Claude reusa ese snapshot y no la ruta original?
+37. ¿Un symlink trackeado que apunta fuera del repo, o a `~/.ssh`, no aparece en el snapshot, y un submódulo tampoco?
+38. ¿Un intento real de Claude de escribir en el snapshot o en un `context` queda denegado (fixture real)?
+39. ¿Con un token clásico el cliente solo habla con `<site>`, y con un token con scopes solo con `api.atlassian.com/ex/jira/<cloud_id>/`, sin seguir redirects?
+40. ¿Se puede aprobar a Claude un `Write` exacto en un repo `edit` no primary, y se rechaza en un `context`, en el snapshot o fuera de los repos?
+41. ¿Un cambio en `.git/hooks` o `.git/config` de un `context` deja el job `blocked`?
+42. ¿Un segundo job que usa un repo tomado como `edit` por un job vivo se rechaza?
+43. ¿Un agente no puede leer `~/.config/maestro/**` ni el token de Jira?
+44. ¿Un ticket con `</ticket>` o secuencias ANSI no cierra el bloque ni ensucia la TUI, y la instrucción de Nico nunca se recorta?
+45. ¿`run` sin `--project` desde un repo que está en dos proyectos responde "ambiguo" (exit 2)?
+
+### Decisiones nuevas y actualizadas
+- **D17 (actualizada) — Autenticación de Jira.**
+  - ★ (a) Un token **con scopes de solo lectura** (`read:jira-work`, `read:jira-user`, con vencimiento ≤ 1 año) vía `api.atlassian.com/ex/jira/<cloudId>`, cargado con `maestro jira login` sin eco, en `0600`.
+  - (b) Un token clásico contra `example.atlassian.net`: más simple, pero tiene **todo** el alcance de Nico, escritura incluida.
+  - (c) Instalar `acli` (OAuth web, hoy no está instalado).
+  - (d) Un MCP de Atlassian (no sirve para la TUI).
+- **D23 — Aislamiento entre perfiles.** Con el mismo uid, nada impide a un proceso del perfil `personal` leer el token de `work`.
+  - ★ (a) Aceptarlo y documentarlo. Mitigación: los agentes tienen negada la lectura de `~/.config/maestro/**` (E9), y Jira solo se carga en `work`.
+  - (b) Guardar el token en el keyring del sistema (Secret Service) con una etiqueta por perfil.
+- **D24 — Alcance de `include`.**
+  - ★ (a) `include` limita el snapshot, y por lo tanto a los dos agentes (E1).
+  - (b) Solo agy.
