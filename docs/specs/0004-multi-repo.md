@@ -1,6 +1,6 @@
 # Spec 0004 — Proyectos multi-repo, autocompletado de rutas y tickets de Jira
 
-- **Estado:** borrador para aprobación de Nico, revisado por Claude opus (27/11; enmiendas en §10, que **prevalecen** sobre §2–§9 donde difieran). **No implementar** hasta que Nico apruebe la spec y elija las decisiones abiertas (§9).
+- **Estado:** **aprobada por Nico (t281u, 27/11)** con un cambio: todos los repos son editables y cada job lleva su ticket. Las decisiones van con la ★, con D18 = solo lectura y D21 = sin rama por ticket. Orden de precedencia: **§11 > §10 > §2–§9**. **No implementar** hasta que Nico apruebe la spec y elija las decisiones abiertas (§9).
 - **Pedidos:**
   - t279u (27/11): "configurar más de un repositorio por proyecto, ya que puede tener front y back o puedo querer darle contexto de otro lado. También… autocompletar la ruta de donde está el repo".
   - t280u (27/11): "tener los tickets de Jira a mano, para poder… decir: quiero en un proyecto nuevo empezar a desarrollar este ticket de Jira".
@@ -445,3 +445,122 @@ La review está en `~/maestro-tmp/review-0004/review.md` y encontró 4 BLOCKER, 
 - **D24 — Alcance de `include`.**
   - ★ (a) `include` limita el snapshot, y por lo tanto a los dos agentes (E1).
   - (b) Solo agy.
+
+## 11. Cambio aprobado por Nico (t281u) — prevalece sobre todo lo anterior
+
+> "lo único que me gustaría cambiar es que sean de escritura también, de un proyecto se puede tener distintos cambios en distintos repos con distintos tickets. Cada sesión grande se le tiene que poder asignar un ticket."
+
+### 11.1 Qué se saca
+- **No hay repos `context`.** Todos los repos de un proyecto son editables, así que se eliminan:
+  - el campo `mode`;
+  - el snapshot de solo lectura;
+  - la guardia de integridad de `context` y `ContextRepoModified`;
+  - `include`: con agy no se puede imponer, así que se saca.
+- **Quedan obsoletos:**
+  - D10, D11, D12, D13 (en la parte de `context`) y D24;
+  - E1 (snapshot), E2, E7, E19 y E24;
+  - los criterios 6, 7, 8, 9, 10, 36, 37, 38 y 41, reemplazados por §11.7;
+  - `Ctrl-e` del modal.
+- `mode` o `include` en un YAML dan un error claro: "todos los repos son editables (0004 §11)".
+
+### 11.2 YAML final
+```yaml
+id: tienda
+name: Tienda
+profile: work
+repos:
+  - { name: back,  path: ~/code/tienda-api, primary: true, check: ["cargo", "test"] }
+  - { name: front, path: ~/code/tienda-web, check: ["make", "test"] }
+```
+- Sigue el repo `primary` (D9). Si ninguno está marcado, el primero es el primary.
+- El formato `repo:` + `check:` sigue valiendo (D14).
+- Siguen las validaciones de §2.2 por repo, sin anidados ni duplicados, con un máximo de 8 repos.
+
+### 11.3 Jobs con ticket y repos elegidos
+- **Repos del job:** cada `ask` lleva `repos` (los nombres que toca; **por defecto, todos los del proyecto**) y un `ticket` opcional (key de Jira).
+  - CLI: `run ask --project P [--ticket PROJ-123] [--repos back,front] --request-file f`.
+  - TUI: en PEDIDO, `Ctrl-t` edita el campo **ticket** y `Ctrl-r` abre el selector de repos (`Espacio` marca, `Enter` cierra).
+  - Desde `Ctrl-a j` el ticket ya viene cargado.
+- **Ticket:**
+  - Se valida con `^[A-Z][A-Z0-9]+-[0-9]+$`.
+  - En `work` con Jira configurado, además el proyecto Jira tiene que estar en `projects`, y el contenido se baja al request (§4.2/E12).
+  - Sin Jira configurado, o en `personal`: la key solo se **vincula**, con un `Warning` "ticket sin contenido: Jira no configurado"; el job no falla.
+- **Dónde se ve el ticket:** en la lista de jobs (`KEY` delante), en el título del job, en `jobs`/`jobs --ticket`, y en ntfy, solo la key.
+- **Dónde trabaja el agente:**
+  - `cwd` = `primary` si está en los repos del job; si no, el primero de los repos del job.
+  - `.maestro/<job>/` va en ese `cwd`.
+  - `--add-dir` para los otros repos del job.
+- `checks`, `status` y `diff` (E10/E11) corren solo sobre **los repos del job**.
+
+### 11.4 Concurrencia (D25) — se implementa la opción más segura
+- **D25 — Dos jobs del mismo proyecto que tocan el mismo repo.**
+  - ★ (a) **Lock por repo**, implementada:
+    - al lanzarse, el job toma atómicamente, en el store, el lock de **todos** sus repos (tabla `repo_locks(repo_path PRIMARY KEY, job_id, project_id, ticket_key, acquired_ms)`, con ruta canónica);
+    - si alguno está tomado, el lanzamiento se rechaza: "repo back en uso por j… (PROJ-12)", exit 2 o error en la TUI;
+    - se liberan al pasar a `done`, `blocked`, `cancelled` o `failed`, y en la recuperación por heartbeat (runner muerto);
+    - el lock es **global por ruta canónica**, así que también cubre el mismo repo en otro proyecto (E8).
+  - (b) **Worktree por job** (`git worktree add` por repo y job): permite cambios simultáneos en el mismo repo, pero necesita ramas y un merge posterior, lo que choca con D21 (sin rama por ticket) y deja los cambios fuera del checkout de Nico. Queda para una spec futura.
+- **Qué pasa con "un `ask` vivo por proyecto" (0003):** se **reemplaza** por el lock por repo. Dos jobs del mismo proyecto con repos disjuntos corren a la vez; con repos que se solapan, el segundo se rechaza.
+- **D26 — Ticket repetido:** un segundo job vivo con el **mismo ticket** se rechaza con "ya hay un job vivo para PROJ-12". ★ Aplicada.
+
+### 11.5 Resultados de los spikes (27/11, PC del trabajo; Claude Code 2.1.332, agy hydrogen)
+- **Claude, deny con ruta absoluta (cwd = A, `--add-dir B`, `--permission-mode acceptEdits`):** `--disallowedTools "Write(//B/**)" "Edit(//B/**)" "MultiEdit(//B/**)" "NotebookEdit(//B/**)"` **bloquea** Write y Edit sobre B. ✔
+- **Claude, allow:**
+  - `--allowedTools "Write(//B/f.txt)"` **no** habilita la escritura; tampoco `Write(w.txt)` relativo en cwd.
+  - `--allowedTools "Edit(//B/f.txt)"` **sí** habilita el `Write` a ese archivo. ✔
+  - Conclusión: las reglas de escritura de Claude se expresan **siempre como `Edit(...)`**, porque cubren a Write/Edit/MultiEdit. Hoy maestro deriva `Write(<rel>)` (`claude/parse.rs`), y esa regla no funciona: es un bug latente que se arregla en 0004.
+  - Regla nueva:
+    - `Edit(//<ruta canónica absoluta del archivo>)`, exacta, sin `*`;
+    - validada contra la raíz canónica de un repo **del job**;
+    - `validate_allowed_tool` acepta `Edit(//…)` solo con ese prefijo y sigue rechazando `*`, `..` y `~`.
+- **agy, escribir fuera de cwd:** con cwd = A, agy **escribió `B/agy1.txt` sin `--add-dir`** (`write_file DONE`, sin denegación); con `--add-dir B` también escribió.
+  - agy **no** limita las escrituras a su workspace. Por eso:
+    - **Guardia de alcance (agy y Claude):** antes y después de cada paso de agente, maestro toma la huella (`HEAD` + `git status --porcelain=v1 -z --untracked-files=all`, en sha256) de los **repos del proyecto que no son del job** y de los repos con lock de otros jobs. Si alguna cambió, el paso falla con `OutOfScopeWrite{repo}`, el job queda `blocked` sin reintento y avisa por ntfy. Maestro no revierte nada.
+    - Para Claude, además, se le niega Edit/Write/MultiEdit/NotebookEdit en `//<repo>/**` para cada repo del proyecto que no sea del job.
+    - El prompt de `implement` lista los repos del job y dice "no toques otros repos".
+  - **Aprobaciones de agy fuera de cwd:** no aparecen, porque no hay denegación (E6). Si aparece una denegación de escritura sin ruta extraíble, va a `blocked` sin ofrecer `a`.
+
+### 11.6 Contratos para implementar (los usan los dos grupos)
+- **core:**
+  - `RepoConfig { name: String, path: String, #[serde(default)] primary: bool, #[serde(default)] check: Option<Vec<String>> }`.
+  - `ProjectConfig { repo: Option<String>, repos: Option<Vec<RepoConfig>>, … }`, con `fn repos(&self) -> Vec<RepoConfig>` normalizado (legacy incluido) y `fn primary_repo(&self) -> RepoConfig`.
+  - `Guard::check_project` valida cada repo.
+- **cli:**
+  - `project_cmd::create_project(loaded, paths, id, name: Option<&str>, repos: Vec<RepoInput>)`, con `RepoInput { name: Option<String>, path: String, primary: bool, check: Option<Vec<String>> }`. Si falta `name`, sale del slug de la carpeta.
+  - `update_project_repos(loaded, paths, id, repos)`, con escritura atómica.
+- **tui** (`UiCommand`):
+  - `CreateProject { id, name: Option<String>, repos: Vec<RepoDraft> }`;
+  - `UpdateProjectRepos { project, repos: Vec<RepoDraft> }`;
+  - `SubmitRequest { project, text, ticket: Option<String>, repos: Vec<String> }`;
+  - `JiraList`;
+  - `JiraFetch { key }`.
+  - `RepoDraft { name, path, primary, check: Option<Vec<String>> }`.
+  - Lo que vuelve a la app:
+    - `App::set_jira_issues(Result<Vec<JiraIssueSummary>, String>)` y `App::set_jira_issue(Result<JiraIssue, String>)`;
+    - `JiraIssueSummary { key, kind, status, priority, summary, updated }`;
+    - `JiraIssue { key, summary, description_md, acceptance_md: Option<String> }`.
+- **tui/pathcomplete:** `trait DirLister { fn list(&self, dir: &Path) -> io::Result<Vec<DirEntryInfo>> }` y `fn complete(input: &str, state: &mut CompletionState, fs: &dyn DirLister, home: Option<&Path>, allow_bases: &[String]) -> Completion`.
+- **jira** (crate `maestro-jira`, sin dependencias de TUI):
+  - `JiraConfig::load(profile_paths)`;
+  - `JiraClient::new(cfg, token)`, con `trait HttpTransport` para el mock;
+  - `search(jql) -> Vec<JiraIssueSummary>` y `issue(key) -> JiraIssue`;
+  - `adf_to_markdown(&Value) -> String`;
+  - `build_ticket_request(extra: &str, issue: &JiraIssue) -> String` (E12);
+  - `login(cfg_dir, email, site, token_reader)`.
+- **store v3:** `jobs.ticket_key`, `jobs.repos` (JSON de nombres), tabla `repo_locks`, `acquire_repo_locks(job, project, ticket, &[PathBuf]) -> Result<(), LockConflict>` en una sola transacción, `release_repo_locks(job)` y `live_job_for_ticket(key)`.
+
+### 11.7 Criterios de aceptación de §11 (SÍ/NO)
+46. ¿Todos los repos de un proyecto son editables, y `mode` o `include` en el YAML dan el error "todos los repos son editables"?
+47. ¿Se puede asignar un ticket a un job desde `Ctrl-a j`, desde `Ctrl-t` en PEDIDO y con `--ticket`, y la key se ve en la lista de jobs, en `jobs --ticket` y en ntfy (solo la key)?
+48. ¿Dos jobs del mismo proyecto con repos disjuntos (y tickets distintos) pueden estar vivos a la vez?
+49. ¿Un job cuyo repo está tomado por otro job vivo (de cualquier proyecto) se rechaza nombrando ese job y su ticket?
+50. ¿Los locks se liberan en `done`, `blocked`, `cancelled` y `failed`, y al recuperar un runner muerto?
+51. ¿Un segundo job vivo con el mismo ticket se rechaza?
+52. ¿`--ticket` sin Jira configurado vincula la key, emite un `Warning` y el job corre?
+53. ¿`Ctrl-r` en PEDIDO permite elegir los repos del job, todos marcados por defecto?
+54. ¿`cwd` es el primary si está en el job, y si no, el primer repo del job, con `--add-dir` para el resto?
+55. ¿Una aprobación de escritura de Claude genera `Edit(//<ruta absoluta exacta>)` sobre un repo del job, y se rechaza fuera de los repos del job?
+56. ¿Claude recibe la denegación `//` de Edit/Write/MultiEdit/NotebookEdit para los repos del proyecto que no son del job?
+57. ¿Si un agente cambia un repo que no es del job (incluido uno con lock de otro job), el job queda `blocked` con `OutOfScopeWrite` y llega el ntfy?
+58. ¿`checks`, `status` y `diff` cubren solo los repos del job, con un artefacto por repo?
+59. ¿Un proyecto de un solo repo con YAML de 0003 se comporta igual que antes, salvo que el lock pasa a ser por repo?
