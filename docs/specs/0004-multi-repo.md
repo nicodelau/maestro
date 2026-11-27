@@ -564,3 +564,47 @@ repos:
 57. ¿Si un agente cambia un repo que no es del job (incluido uno con lock de otro job), el job queda `blocked` con `OutOfScopeWrite` y llega el ntfy?
 58. ¿`checks`, `status` y `diff` cubren solo los repos del job, con un artefacto por repo?
 59. ¿Un proyecto de un solo repo con YAML de 0003 se comporta igual que antes, salvo que el lock pasa a ser por repo?
+
+### 11.8 Enmiendas tras la review corta de opus sobre §11 (27/11) — prevalecen sobre §11.1–§11.7
+- **F1 — Guardia de alcance sin falsos positivos.**
+  - La huella cubre solo los repos del proyecto que **no** son del job **y no tienen un lock vivo** de otro job.
+  - **R1 actualizado:**
+    - Una escritura de agy en un repo con lock de otro job vivo no se detecta.
+    - agy puede escribir fuera de todos los repos (por ejemplo, en `$HOME`) y ahí no hay guardia.
+    - Lo mitigan los prompts (sin shell, "no toques otros repos"), la aprobación del plan y la review.
+- **F2 — Contratos compartidos** (se suman a §11.6):
+  - `Event::JobCreated { workflow, #[serde(default)] ticket: Option<String>, #[serde(default)] repos: Vec<String>, #[serde(default)] cwd_repo: Option<String> }`. La TUI muestra la key desde este evento, y la proyección del store deriva `jobs.ticket_key`/`jobs.repos` de acá.
+  - `RoleRequest` e `Invocation` ganan `repos: Vec<RepoMount>`, con `RepoMount { name: String, path: PathBuf, in_job: bool }` en `maestro-core`. Los adapters arman desde ahí:
+    - `--add-dir` para los repos `in_job` que no son el cwd;
+    - las denegaciones `//` de Claude para los repos `!in_job`.
+  - Errores nuevos:
+    - `ErrorCode::OutOfScopeWrite`;
+    - `ErrorCode::RepoLocked`, con el mensaje "repo <name> en uso por <job> (<ticket>)";
+    - `ErrorCode::TicketBusy`.
+  - El chequeo "un `ask` vivo por proyecto" se **borra** de `tui_runner.rs` y de `maestro-tui/src/app.rs`. El grupo **core** borra la parte de `tui_runner` y el grupo **tui**, la de `app.rs`.
+- **F3 — Atomicidad.** `Store::create_job_locked(project, job, workflow, runner_pid, ticket, repos: &[(name, canonical_path)], cwd_repo)` hace todo en **una** transacción:
+  - el INSERT del job;
+  - el chequeo de ticket vivo;
+  - el INSERT de `repo_locks`;
+  - el evento `JobCreated`.
+  - Criterio 60: ¿dos lanzamientos concurrentes sobre el mismo repo dejan exactamente uno vivo?
+- **F4 — Liberación de locks.**
+  - Los estados terminales son `done`, `blocked` y `cancelled`; `failed` no existe, se saca del criterio 50.
+  - La liberación está en la proyección de `JobStatusChanged` dentro de `Store::append`, así que cubre todas las rutas, incluida la recuperación.
+  - La recuperación también toma los jobs `queued` sin heartbeat con `created_ms` de más de 10 minutos.
+- **F5 — Editar repos con jobs vivos.**
+  - `project repo rm` y `Ctrl-a r` rechazan quitar o renombrar un repo con lock vivo.
+  - El job persiste las rutas canónicas y el `cwd_repo` (en `JobCreated`/`jobs`), y la vista previa de artefactos lee `.maestro/<job>/` desde ese `cwd`.
+- **F6 — Firmas para `Edit(//…)`.**
+  - `validate_allowed_tool_for(tool, job_roots: &[PathBuf])` en router/adapters y `derive_denied_tool_rule(item, job_roots: &[PathBuf])` en `claude/parse.rs`.
+  - Una escritura a `<raíz de un repo del job>/<rel>` deriva `Edit(//<ruta canónica>)`; fuera de esas raíces no deriva regla y el paso queda `blocked`.
+  - Una regla `Write(rel)`/`Edit(rel)` heredada de un checkpoint se convierte a `Edit(//<cwd>/<rel>)`.
+  - Los tests de 55 fijan `--permission-mode default`.
+- **F7 — Cambios sin commitear de un job `blocked`.** Si un repo del job nuevo tiene cambios sin commitear que dejó un job `blocked` anterior, la TUI y la CLI muestran el `Warning` "repo <x> tiene cambios sin commitear (j…)". No se bloquea; el `diff` del job nuevo los va a incluir.
+- **F8 — Criterios nuevos.**
+  - 61: ¿`--repos` con un nombre inexistente, vacío o repetido da exit 2?
+  - 62: ¿El prompt de `implement` lista los repos del job e incluye "no toques otros repos"?
+  - 63: ¿El contenido de un ticket con `</ticket>` queda escapado en el request?
+  - El criterio 47 se verifica, para ntfy, con un notifier simulado.
+- **F9 — Alcance del lock.** El lock vale por store, es decir, por perfil. Los `allowlist.repos` de `work` (`~/code/*`) y de `personal` (`~/Projects/*`) son disjuntos, así que en la práctica cubre todo. Si se solaparan, `Guard` lo rechaza al cargar el proyecto ("repo en dos perfiles"). Queda como no-objetivo.
+- **F10 — `Debug` de `UiCommand`.** `SubmitRequest` sigue sin mostrar `text`; `ticket` y `repos` sí se pueden ver.
