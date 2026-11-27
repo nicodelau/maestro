@@ -13,6 +13,7 @@ pub trait ArtifactPreview: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct RepoArtifactPreview {
     repo_roots: BTreeMap<ProjectId, PathBuf>,
+    extra_roots: Vec<PathBuf>,
     fallback_root: Option<PathBuf>,
 }
 
@@ -20,19 +21,28 @@ impl RepoArtifactPreview {
     pub fn new(repo_roots: BTreeMap<ProjectId, PathBuf>) -> Self {
         Self {
             repo_roots,
+            extra_roots: Vec::new(),
             fallback_root: None,
         }
+    }
+
+    /// Registers additional repository roots (for non-primary repos of multi-repo projects, F5).
+    pub fn with_extra_roots(mut self, extra_roots: Vec<PathBuf>) -> Self {
+        self.extra_roots = extra_roots;
+        self
     }
 
     pub fn for_single_repo(repo_root: impl Into<PathBuf>) -> Self {
         Self {
             repo_roots: BTreeMap::new(),
+            extra_roots: Vec::new(),
             fallback_root: Some(repo_root.into()),
         }
     }
 
     fn candidate_roots(&self) -> Vec<&Path> {
         let mut roots: Vec<&Path> = self.repo_roots.values().map(PathBuf::as_path).collect();
+        roots.extend(self.extra_roots.iter().map(PathBuf::as_path));
         if let Some(root) = &self.fallback_root {
             roots.push(root.as_path());
         }

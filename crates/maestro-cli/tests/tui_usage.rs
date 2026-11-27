@@ -206,10 +206,13 @@ fn create_project_modal_creates_and_focuses_tab() {
 
     let modal_text = render_text(&app);
     assert!(modal_text.contains("NUEVO PROYECTO"));
-    assert!(modal_text.contains("check (opc.):"));
+    assert!(modal_text.contains("check:"));
     assert!(!modal_text.contains("no disponible en Fase 1"));
 
+    // Fields in multi-repo modal: Id -> Name -> Repo #1 Name -> Repo #1 Path.
     type_str(&mut app, &mut km, "beta");
+    app.handle_key(&mut km, key(KeyCode::Tab));
+    app.handle_key(&mut km, key(KeyCode::Tab));
     app.handle_key(&mut km, key(KeyCode::Tab));
     type_str(&mut app, &mut km, beta_repo.to_str().unwrap());
     app.handle_key(&mut km, key(KeyCode::Enter));
@@ -272,6 +275,8 @@ fn create_project_modal_shows_error_and_stays_open() {
     app.handle_key(&mut km, plain('c'));
     type_str(&mut app, &mut km, "alpha");
     app.handle_key(&mut km, key(KeyCode::Tab));
+    app.handle_key(&mut km, key(KeyCode::Tab));
+    app.handle_key(&mut km, key(KeyCode::Tab));
     type_str(&mut app, &mut km, alpha_repo.to_str().unwrap());
     app.handle_key(&mut km, key(KeyCode::Enter));
 
@@ -279,10 +284,8 @@ fn create_project_modal_shows_error_and_stays_open() {
     assert!(!dup_errors.is_empty());
     assert!(matches!(
         app.modal,
-        Some(ModalState::CreateProject {
-            error: Some(ref msg),
-            ..
-        }) if !msg.is_empty()
+        Some(ModalState::CreateProject { ref modal })
+            if modal.error.as_deref().is_some_and(|msg| !msg.is_empty())
     ));
     let rendered_dup = render_text(&app);
     assert!(
@@ -298,22 +301,24 @@ fn create_project_modal_shows_error_and_stays_open() {
     app.handle_key(&mut km, plain('c'));
     type_str(&mut app, &mut km, "Invalid_ID!");
     app.handle_key(&mut km, key(KeyCode::Tab));
+    app.handle_key(&mut km, key(KeyCode::Tab));
+    app.handle_key(&mut km, key(KeyCode::Tab));
     type_str(&mut app, &mut km, alpha_repo.to_str().unwrap());
     app.handle_key(&mut km, key(KeyCode::Enter));
     assert!(matches!(
         app.modal,
-        Some(ModalState::CreateProject {
-            error: Some(ref msg),
-            ..
-        }) if !msg.is_empty()
+        Some(ModalState::CreateProject { ref modal })
+            if modal.error.as_deref().is_some_and(|msg| !msg.is_empty())
     ));
     assert!(app.take_commands().is_empty());
 
-    // 3. Disallowed / missing path fails, keeps modal open, and creates no YAML file.
+    // 3. Disallowed / missing path fails, keeps modal open with row error, and creates no YAML file.
     app.handle_key(&mut km, key(KeyCode::Esc));
     app.handle_key(&mut km, ctrl('a'));
     app.handle_key(&mut km, plain('c'));
     type_str(&mut app, &mut km, "gamma");
+    app.handle_key(&mut km, key(KeyCode::Tab));
+    app.handle_key(&mut km, key(KeyCode::Tab));
     app.handle_key(&mut km, key(KeyCode::Tab));
     type_str(&mut app, &mut km, "/nonexistent/not-a-git-repo");
     app.handle_key(&mut km, key(KeyCode::Enter));
@@ -322,7 +327,8 @@ fn create_project_modal_shows_error_and_stays_open() {
     assert!(!bad_path_errors.is_empty());
     assert!(matches!(
         app.modal,
-        Some(ModalState::CreateProject { error: Some(_), .. })
+        Some(ModalState::CreateProject { ref modal })
+            if modal.error.is_some() || modal.repos.iter().any(|r| r.error.is_some())
     ));
     assert!(!paths
         .project_file(&ProjectId::new("gamma").unwrap())
@@ -384,9 +390,9 @@ fn request_submit_writes_0600_file_and_spawns_once_without_request_in_argv() {
     let spec = &calls[0];
 
     let expected_repo = repo_root().to_string_lossy().into_owned();
-    assert_eq!(spec.args.len(), 10);
+    assert_eq!(spec.args.len(), 12);
     assert_eq!(
-        &spec.args[..9],
+        &spec.args[..11],
         &[
             "--profile",
             "personal",
@@ -395,6 +401,8 @@ fn request_submit_writes_0600_file_and_spawns_once_without_request_in_argv() {
             "run",
             "ask",
             "--project",
+            "alpha",
+            "--repos",
             "alpha",
             "--request-file",
         ]
@@ -410,7 +418,7 @@ fn request_submit_writes_0600_file_and_spawns_once_without_request_in_argv() {
         assert_ne!(arg, "--continue");
     }
 
-    let req_path = Path::new(&spec.args[9]);
+    let req_path = Path::new(&spec.args[11]);
     let requests_dir = paths.state_root.join("requests");
     assert!(req_path.starts_with(&requests_dir));
     assert_ts_project_rand_name(req_path, "alpha", ".md");
@@ -451,34 +459,25 @@ fn request_submit_writes_0600_file_and_spawns_once_without_request_in_argv() {
 }
 
 #[test]
-fn second_submit_same_project_is_rejected() {
+fn second_submit_same_project_spawns_and_surfaces_repo_lock_on_child_failure() {
+    // 0004 F2: the old one-ask-per-project guard is removed; concurrency is enforced per-repo by
+    // the store in the child process, and RepoLocked/TicketBusy errors surface via launch failure.
     let dir = tempdir().unwrap();
     let home = dir.path().join("home");
     let paths = isolated_paths(dir.path(), Profile::Personal);
     let alpha_repo = home.join("Projects/alpha");
-    let beta_repo = home.join("Projects/beta");
     fs::create_dir_all(alpha_repo.join(".git")).unwrap();
-    fs::create_dir_all(beta_repo.join(".git")).unwrap();
 
     let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
     loaded.guard = loaded.guard.with_home(&home);
 
     let alpha_id = ProjectId::new("alpha").unwrap();
-    let beta_id = ProjectId::new("beta").unwrap();
     create_project(
         &loaded,
         &paths,
         alpha_id.clone(),
         None,
         single_repo(alpha_repo.to_str().unwrap()),
-    )
-    .unwrap();
-    create_project(
-        &loaded,
-        &paths,
-        beta_id.clone(),
-        None,
-        single_repo(beta_repo.to_str().unwrap()),
     )
     .unwrap();
 
@@ -496,14 +495,13 @@ fn second_submit_same_project_is_rejected() {
     let mut app = build_app(&loaded, &paths, None, false).unwrap();
     let mut km = Keymap::default();
 
-    // 1. First submit on alpha succeeds.
+    // 1. First submit on alpha succeeds and live ask job starts.
     app.handle_key(&mut km, plain('i'));
     type_str(&mut app, &mut km, "primer pedido en alpha");
     app.handle_key(&mut km, key(KeyCode::Enter));
     assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
     assert_eq!(spawner.recorded().len(), 1);
 
-    // 2. Projection records a live `ask` job (Running) for alpha.
     let job1 = JobId::new("j20261126-160000-aa01").unwrap();
     store
         .create_job_with_runner(&alpha_id, &job1, "ask", 4242)
@@ -514,7 +512,7 @@ fn second_submit_same_project_is_rejected() {
             ts_ms: now_ms(),
             profile: Profile::Personal,
             project: alpha_id.clone(),
-            job: Some(job1.clone()),
+            job: Some(job1),
             step: None,
             event: Event::JobStatusChanged {
                 from: JobStatus::Queued,
@@ -524,103 +522,29 @@ fn second_submit_same_project_is_rejected() {
         .unwrap();
     refresh_views_from_store(&mut app, &store);
 
-    // 3. Second submit on alpha is rejected with the exact user-facing message and no spawn.
+    // 2. Second submit on alpha IS spawned (no old single-ask-per-project rejection).
     app.handle_key(&mut km, plain('i'));
-    type_str(&mut app, &mut km, "segundo pedido bloqueado");
-    app.handle_key(&mut km, key(KeyCode::Enter));
-    let _ = dispatch_ui_commands_with(&mut app, &ctx);
-
-    assert_eq!(
-        app.status_notice.as_deref(),
-        Some("ya hay un pedido corriendo en alpha")
-    );
-    assert!(render_text(&app).contains("ya hay un pedido corriendo en alpha"));
-    assert_eq!(spawner.recorded().len(), 1);
-
-    // 4. WaitingApproval is still live -> rejected as well.
-    store
-        .append(EventEnvelope {
-            seq: None,
-            ts_ms: now_ms(),
-            profile: Profile::Personal,
-            project: alpha_id.clone(),
-            job: Some(job1.clone()),
-            step: None,
-            event: Event::JobStatusChanged {
-                from: JobStatus::Running,
-                to: JobStatus::WaitingApproval,
-            },
-        })
-        .unwrap();
-    refresh_views_from_store(&mut app, &store);
-    app.handle_key(&mut km, plain('i'));
-    type_str(&mut app, &mut km, "tercer pedido bloqueado");
-    app.handle_key(&mut km, key(KeyCode::Enter));
-    let _ = dispatch_ui_commands_with(&mut app, &ctx);
-    assert_eq!(
-        app.status_notice.as_deref(),
-        Some("ya hay un pedido corriendo en alpha")
-    );
-    assert_eq!(spawner.recorded().len(), 1);
-
-    // 5. Runner-side check also rejects when a live `ask` job exists in store before UI poll.
-    let job_beta = JobId::new("j20261126-160001-bb02").unwrap();
-    store
-        .create_job_with_runner(&beta_id, &job_beta, "ask", 4243)
-        .unwrap();
-    app.handle_key(&mut km, ctrl('a'));
-    app.handle_key(&mut km, plain('2'));
-    app.handle_key(&mut km, plain('i'));
-    type_str(&mut app, &mut km, "pedido beta sin refrescar");
-    app.handle_key(&mut km, key(KeyCode::Enter));
-    let beta_errs = dispatch_ui_commands_with(&mut app, &ctx);
-    assert_eq!(beta_errs.len(), 1);
-    assert_eq!(beta_errs[0].message, "ya hay un pedido corriendo en beta");
-    assert_eq!(
-        app.status_notice.as_deref(),
-        Some("ya hay un pedido corriendo en beta")
-    );
-    assert_eq!(spawner.recorded().len(), 1);
-
-    // 6. Once alpha's `ask` finishes (Done), a new submit succeeds.
-    store
-        .append(EventEnvelope {
-            seq: None,
-            ts_ms: now_ms(),
-            profile: Profile::Personal,
-            project: alpha_id.clone(),
-            job: Some(job1.clone()),
-            step: None,
-            event: Event::JobStatusChanged {
-                from: JobStatus::WaitingApproval,
-                to: JobStatus::Running,
-            },
-        })
-        .unwrap();
-    store
-        .append(EventEnvelope {
-            seq: None,
-            ts_ms: now_ms(),
-            profile: Profile::Personal,
-            project: alpha_id,
-            job: Some(job1),
-            step: None,
-            event: Event::JobStatusChanged {
-                from: JobStatus::Running,
-                to: JobStatus::Done,
-            },
-        })
-        .unwrap();
-    refresh_views_from_store(&mut app, &store);
-
-    app.handle_key(&mut km, ctrl('a'));
-    app.handle_key(&mut km, plain('1'));
-    app.handle_key(&mut km, plain('i'));
-    type_str(&mut app, &mut km, "pedido luego de terminar");
+    type_str(&mut app, &mut km, "segundo pedido concurrente");
     app.handle_key(&mut km, key(KeyCode::Enter));
     assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
-    assert_eq!(app.status_notice.as_deref(), Some("job lanzado"));
     assert_eq!(spawner.recorded().len(), 2);
+
+    // 3. When the child exits 2 with REPO_LOCKED in its log, refresh_views_and_launches surfaces it.
+    let second_log = spawner.recorded()[1].log_path.clone();
+    fs::write(
+        &second_log,
+        "error: REPO_LOCKED: repo alpha en uso por j20261126-160000-aa01\n",
+    )
+    .unwrap();
+    spawner.exit_slot(1).unwrap().set(2);
+    refresh_views_and_launches(&mut app, &store, &tracker);
+
+    let notice = app.status_notice.as_deref().unwrap_or("");
+    assert!(
+        notice.contains("repo alpha en uso por j20261126-160000-aa01"),
+        "expected RepoLocked notice, got: {notice}"
+    );
+    assert!(render_text(&app).contains("repo alpha en uso por"));
 }
 
 #[test]
@@ -666,7 +590,12 @@ fn request_and_log_dirs_have_strict_modes() {
     let calls = spawner.recorded();
     assert_eq!(calls.len(), 1);
     let spec = &calls[0];
-    let req_path = Path::new(&spec.args[9]);
+    let req_flag_pos = spec
+        .args
+        .iter()
+        .position(|a| a == "--request-file")
+        .expect("spawned args must include --request-file");
+    let req_path = Path::new(&spec.args[req_flag_pos + 1]);
     let requests_dir = paths.state_root.join("requests");
     let logs_dir = paths.state_root.join("logs");
 
@@ -1029,7 +958,7 @@ fn early_child_failure_before_job_created_shows_status_notice() {
 }
 
 #[test]
-fn pending_launch_blocks_duplicate_submit_until_job_created_or_timeout() {
+fn pending_launch_clears_on_job_created_or_timeout() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("home");
     let paths = isolated_paths(dir.path(), Profile::Personal);
@@ -1083,18 +1012,7 @@ fn pending_launch_blocks_duplicate_submit_until_job_created_or_timeout() {
     assert!(app.has_pending_launch(&alpha_id));
     assert!(!app.tabs[0].view.has_live_ask());
 
-    // 2. Immediate second Enter on alpha (while JobCreated has NOT arrived yet) is blocked.
-    app.handle_key(&mut km, plain('i'));
-    type_str(&mut app, &mut km, "segundo pedido en carrera");
-    app.handle_key(&mut km, key(KeyCode::Enter));
-    assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
-    assert_eq!(
-        app.status_notice.as_deref(),
-        Some("ya hay un pedido corriendo en alpha")
-    );
-    assert_eq!(spawner.recorded().len(), 1);
-
-    // 3. Pending-launch marker is per project: beta can still launch immediately.
+    // 2. Pending-launch marker is per project: beta launches independently.
     app.handle_key(&mut km, ctrl('a'));
     app.handle_key(&mut km, plain('2'));
     let before_beta = Instant::now();
@@ -1106,7 +1024,7 @@ fn pending_launch_blocks_duplicate_submit_until_job_created_or_timeout() {
     assert_eq!(spawner.recorded().len(), 2);
     assert!(app.has_pending_launch(&beta_id));
 
-    // 4. JobCreated for alpha clears alpha's pending marker (leaving beta's intact).
+    // 3. JobCreated for alpha clears alpha's pending marker (leaving beta's intact).
     let job_alpha = JobId::new("j20261127-102000-cc03").unwrap();
     store
         .create_job_with_runner(&alpha_id, &job_alpha, "ask", 7777)
@@ -1116,20 +1034,13 @@ fn pending_launch_blocks_duplicate_submit_until_job_created_or_timeout() {
     assert!(app.tabs[0].view.has_live_ask());
     assert!(app.has_pending_launch(&beta_id));
 
-    // 5. Without JobCreated, beta stays blocked until the 30 s timeout expires, then allows launch.
+    // 4. Without JobCreated, beta's pending launch expires after the 30 s timeout.
     assert_eq!(PENDING_LAUNCH_TIMEOUT, Duration::from_secs(30));
     assert!(app.has_pending_launch_at(&beta_id, before_beta + Duration::from_secs(29)));
     assert!(!app.has_pending_launch_at(&beta_id, after_beta + PENDING_LAUNCH_TIMEOUT));
 
     app.prune_expired_launches(after_beta + PENDING_LAUNCH_TIMEOUT);
     assert!(!app.has_pending_launch(&beta_id));
-
-    app.handle_key(&mut km, plain('i'));
-    type_str(&mut app, &mut km, "reintento en beta tras timeout");
-    app.handle_key(&mut km, key(KeyCode::Enter));
-    assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
-    assert_eq!(spawner.recorded().len(), 3);
-    assert_eq!(app.status_notice.as_deref(), Some("job lanzado"));
 }
 
 #[test]

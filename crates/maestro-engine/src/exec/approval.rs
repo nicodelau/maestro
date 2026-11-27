@@ -185,6 +185,7 @@ pub struct WaitApprovalParams<'a> {
     pub step: &'a StepId,
     pub approval_id: &'a str,
     pub summary: &'a str,
+    pub ticket: Option<&'a str>,
     pub send_notify: bool,
     pub sink: &'a dyn EventSink,
     pub controls: &'a dyn ControlQueue,
@@ -237,6 +238,7 @@ pub async fn wait_for_approval(
             code: None,
             approval_id: Some(params.approval_id.to_owned()),
             tokens_total: None,
+            ticket: params.ticket.map(str::to_owned),
         };
         send_notification(params.notifier, params.sink, &ev)?;
     }

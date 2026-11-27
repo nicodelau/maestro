@@ -16,6 +16,7 @@ fn sample_event(kind: NotifyKind) -> NotifyEvent {
         code: Some(ErrorCode::QuotaExhausted),
         approval_id: Some(approval_id(&job, &step, 1)),
         tokens_total: Some(12_345),
+        ticket: None,
     }
 }
 
@@ -118,4 +119,39 @@ fn rendered_header_values_are_ascii() {
             }
         }
     }
+}
+
+#[test]
+fn render_includes_valid_ticket_key_only_and_never_in_test() {
+    for kind in [
+        NotifyKind::Fallback,
+        NotifyKind::WaitingApproval,
+        NotifyKind::JobBlocked,
+        NotifyKind::JobDone,
+    ] {
+        let mut ev = sample_event(kind);
+        ev.ticket = Some("PROJ-123".to_owned());
+
+        for detail in [Detail::Minimal, Detail::Names] {
+            let rendered = render(&ev, detail);
+            assert!(
+                rendered.body.contains("PROJ-123"),
+                "expected ticket key in ({kind:?}, {detail:?}), got: {}",
+                rendered.body
+            );
+            assert!(rendered.body.chars().count() <= MAX_BODY_CHARS);
+        }
+    }
+
+    // NotifyKind::Test omits ticket key.
+    let mut test_ev = sample_event(NotifyKind::Test);
+    test_ev.ticket = Some("PROJ-123".to_owned());
+    assert!(!render(&test_ev, Detail::Names).body.contains("PROJ-123"));
+
+    // Invalid ticket text (e.g., accidental summary/description) is never rendered.
+    let mut dirty_ev = sample_event(NotifyKind::JobDone);
+    dirty_ev.ticket = Some("PROJ-123 Fix secret checkout bug".to_owned());
+    let dirty_rendered = render(&dirty_ev, Detail::Minimal);
+    assert!(!dirty_rendered.body.contains("Fix secret checkout bug"));
+    assert!(!dirty_rendered.body.contains("PROJ-123"));
 }

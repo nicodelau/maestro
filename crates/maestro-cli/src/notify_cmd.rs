@@ -65,6 +65,7 @@ pub fn run_notify_test(
         code: None,
         approval_id: None,
         tokens_total: None,
+        ticket: None,
     };
 
     let notifier = NtfyNotifier::new(cfg, transport);

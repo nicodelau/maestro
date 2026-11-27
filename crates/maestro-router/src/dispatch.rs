@@ -266,6 +266,7 @@ impl RoleBackend for Dispatcher {
             code: Some(err_code),
             approval_id: None,
             tokens_total: None,
+            ticket: None,
         };
         match self.notifier.notify(&notify_ev) {
             Ok(()) => {

@@ -1,4 +1,4 @@
-use maestro_core::{NotifyEvent, NotifyKind};
+use maestro_core::{validate_ticket_key, NotifyEvent, NotifyKind};
 
 use crate::config::Detail;
 
@@ -53,9 +53,23 @@ pub fn render(ev: &NotifyEvent, detail: Detail) -> Rendered {
         NotifyKind::Test => format!("maestro {}: prueba ok", ev.profile),
     };
 
+    let ticket_key = if ev.kind == NotifyKind::Test {
+        None
+    } else {
+        ev.ticket
+            .as_deref()
+            .map(str::trim)
+            .filter(|tk| validate_ticket_key(tk).is_ok())
+    };
+
+    let with_ticket = match ticket_key {
+        Some(tk) => format!("[{tk}] {base}"),
+        None => base,
+    };
+
     let full = match (ev.kind, detail) {
-        (NotifyKind::Test, _) | (_, Detail::Minimal) => base,
-        (_, Detail::Names) => format!("{base} · {} · {}", ev.project, ev.workflow),
+        (NotifyKind::Test, _) | (_, Detail::Minimal) => with_ticket,
+        (_, Detail::Names) => format!("{with_ticket} · {} · {}", ev.project, ev.workflow),
     };
 
     Rendered {

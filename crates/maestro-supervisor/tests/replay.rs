@@ -117,6 +117,7 @@ async fn run_claude_ok_appends_spawn_init_usage_quota_finished() {
                 mcp_servers: vec!["context7".to_owned()],
                 timeout: Duration::from_secs(30),
                 cwd: dir.path().to_path_buf(),
+                repos: Vec::new(),
             },
             CancellationToken::new(),
         )
@@ -162,6 +163,7 @@ async fn run_claude_ok_records_session_for_resume() {
                 mcp_servers: vec![],
                 timeout: Duration::from_secs(30),
                 cwd: dir.path().to_path_buf(),
+                repos: Vec::new(),
             },
             CancellationToken::new(),
         )
@@ -184,6 +186,7 @@ async fn run_claude_ok_records_session_for_resume() {
         allowed_tools: &[],
         permission_mode: None,
         cwd: dir.path(),
+        repos: &[],
     };
     let spec = ClaudeAdapter.build_command(&inv, store.as_ref()).unwrap();
     assert!(spec.args.contains(&"--resume".to_owned()));
@@ -209,6 +212,7 @@ async fn run_agy_badmodel_returns_adapter_unsupported_once() {
                 mcp_servers: vec![],
                 timeout: Duration::from_secs(30),
                 cwd: dir.path().to_path_buf(),
+                repos: Vec::new(),
             },
             CancellationToken::new(),
         )
@@ -240,6 +244,7 @@ async fn run_claude_paid_key_source_terminates_early() {
                 mcp_servers: vec![],
                 timeout: Duration::from_secs(30),
                 cwd: dir.path().to_path_buf(),
+                repos: Vec::new(),
             },
             CancellationToken::new(),
         )
@@ -296,6 +301,7 @@ async fn guard_blocks_forbidden_tokens_before_spawn() {
                 mcp_servers: vec![],
                 timeout: Duration::from_secs(30),
                 cwd: dir.path().to_path_buf(),
+                repos: Vec::new(),
             },
             CancellationToken::new(),
         )
@@ -410,6 +416,7 @@ async fn run_step_terminates_and_returns_store_error_when_spawn_append_fails() {
                 mcp_servers: vec![],
                 timeout: Duration::from_secs(30),
                 cwd: dir.path().to_path_buf(),
+                repos: Vec::new(),
             },
             CancellationToken::new(),
         )

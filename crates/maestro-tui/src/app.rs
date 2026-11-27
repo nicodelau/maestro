@@ -107,9 +107,10 @@ impl TabEntry {
     pub fn repo_names(&self) -> Vec<String> {
         if !self.repos.is_empty() {
             self.repos.iter().map(|r| r.name.clone()).collect()
-        } else if !self.config.repo.trim().is_empty() {
-            vec![suggest_repo_name(&self.config.repo, &[])
-                .unwrap_or_else(|| self.config.id.as_str().to_owned())]
+        } else if let Some(repos) = &self.config.repos {
+            repos.iter().map(|r| r.name.clone()).collect()
+        } else if let Some(repo) = self.config.repo.as_deref().filter(|s| !s.trim().is_empty()) {
+            vec![suggest_repo_name(repo, &[]).unwrap_or_else(|| self.config.id.as_str().to_owned())]
         } else {
             Vec::new()
         }
@@ -117,16 +118,29 @@ impl TabEntry {
 }
 
 fn default_repos_from_config(cfg: &ProjectConfig) -> Vec<RepoDraft> {
-    if cfg.repo.trim().is_empty() {
-        Vec::new()
-    } else {
-        let name = suggest_repo_name(&cfg.repo, &[]).unwrap_or_else(|| cfg.id.as_str().to_owned());
-        vec![RepoDraft {
-            name,
-            path: cfg.repo.clone(),
-            primary: true,
-            check: cfg.check.clone(),
-        }]
+    if cfg.repos.is_some() {
+        return cfg
+            .repos()
+            .into_iter()
+            .map(|r| RepoDraft {
+                name: r.name,
+                path: r.path,
+                primary: r.primary,
+                check: r.check,
+            })
+            .collect();
+    }
+    match cfg.repo.as_deref().map(str::trim) {
+        Some(repo) if !repo.is_empty() => {
+            let name = suggest_repo_name(repo, &[]).unwrap_or_else(|| cfg.id.as_str().to_owned());
+            vec![RepoDraft {
+                name,
+                path: repo.to_owned(),
+                primary: true,
+                check: cfg.check.clone(),
+            }]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -525,7 +539,7 @@ impl App {
             if let Some(existing) = self.tabs.iter_mut().find(|t| t.config.id == cfg.id) {
                 let single_default = existing.repos.len() <= 1;
                 existing.config = cfg;
-                if single_default {
+                if single_default || existing.config.repos.is_some() {
                     existing.repos = default_repos_from_config(&existing.config);
                 }
             } else {
@@ -814,7 +828,7 @@ impl App {
             .map(|tab| PickerItem {
                 id: tab.config.id.clone(),
                 name: tab.config.name.clone(),
-                repo: tab.config.repo.clone(),
+                repo: tab.config.primary_repo().path,
                 badge: tab.view.badge,
                 tokens: tab.view.tokens.job_tokens,
             })

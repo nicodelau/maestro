@@ -175,7 +175,7 @@ fn project_config_parses_repo_example() {
     assert_eq!(project.id.as_str(), "maestro");
     assert_eq!(project.name, "maestro");
     assert_eq!(project.profile, Profile::Personal);
-    assert_eq!(project.repo, "~/Projects/maestro");
+    assert_eq!(project.repo.as_deref(), Some("~/Projects/maestro"));
     assert_eq!(project.default_branch, "main");
     assert_eq!(project.workflows, ["ticket-to-pr"]);
     assert_eq!(

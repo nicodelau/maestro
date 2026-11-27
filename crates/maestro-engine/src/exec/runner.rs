@@ -277,6 +277,7 @@ pub async fn run_job(
         code: None,
         approval_id: None,
         tokens_total: Some(ctx.total_usage.total),
+        ticket: env.ticket.clone(),
     };
     let _ = send_notification(&*deps.notifier, &*deps.sink, &ev);
 
@@ -525,6 +526,7 @@ async fn execute_single_step(
                             step: &step.id,
                             approval_id: &aid,
                             summary: &summary,
+                            ticket: ctx.env.ticket.as_deref(),
                             send_notify: true,
                             sink: &*ctx.deps.sink,
                             controls: &*ctx.deps.controls,
@@ -1563,6 +1565,7 @@ async fn execute_role_step(
                     step: &step.id,
                     approval_id: &aid,
                     summary: &summary,
+                    ticket: ctx.env.ticket.as_deref(),
                     send_notify: true,
                     sink: &*ctx.deps.sink,
                     controls: &*ctx.deps.controls,
@@ -1875,6 +1878,7 @@ async fn execute_approval_step(
             step: &step.id,
             approval_id: &aid,
             summary: &summary,
+            ticket: ctx.env.ticket.as_deref(),
             send_notify,
             sink: &*ctx.deps.sink,
             controls: &*ctx.deps.controls,
@@ -2150,6 +2154,7 @@ fn finish_blocked(
         code: Some(code),
         approval_id: None,
         tokens_total: Some(ctx.total_usage.total),
+        ticket: ctx.env.ticket.clone(),
     };
     let _ = send_notification(&*ctx.deps.notifier, &*ctx.deps.sink, &ev);
 

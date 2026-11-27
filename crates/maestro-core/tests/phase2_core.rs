@@ -346,10 +346,17 @@ fn notify_kind_priority_mapping() {
         code: None,
         approval_id: Some("j20261126-081500-3fa9.approve-pr.1".to_owned()),
         tokens_total: None,
+        ticket: Some("PROJ-123".to_owned()),
     };
     let json = serde_json::to_string(&ev).expect("serialize NotifyEvent");
     let decoded: NotifyEvent = serde_json::from_str(&json).expect("deserialize NotifyEvent");
     assert_eq!(decoded, ev);
+
+    // Legacy NotifyEvent JSON without `ticket` deserializes with `ticket: None`.
+    let legacy_json = r#"{"kind":"job_done","profile":"personal","project":"maestro","workflow":"ask","job":"j20261126-081500-3fa9","step":null,"code":null,"approval_id":null,"tokens_total":42}"#;
+    let legacy_decoded: NotifyEvent =
+        serde_json::from_str(legacy_json).expect("deserialize legacy NotifyEvent");
+    assert_eq!(legacy_decoded.ticket, None);
 }
 
 #[test]
@@ -369,6 +376,7 @@ fn role_request_debug_redacts_prompt() {
         mcp: vec!["context7".to_owned()],
         budget: StepBudget::default(),
         cwd: PathBuf::from("/tmp/repo"),
+        repos: Vec::new(),
         checkpoint: PathBuf::from("/tmp/repo/.maestro/j/checkpoints/summarize-1.json"),
         resume: Some(ResumeRequest {
             agent: AgentKind::Claude,
