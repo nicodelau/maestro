@@ -1,7 +1,11 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use maestro_core::{EventEnvelope, JobId, JobStatus, Profile, ProjectConfig, ProjectId, Theme};
+use maestro_core::{
+    Event, EventEnvelope, JobId, JobStatus, Profile, ProjectConfig, ProjectId, Theme,
+};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::Frame;
 
@@ -13,6 +17,9 @@ use crate::projection::{ApprovalRow, ProjectView};
 use crate::session::{Session, SESSION_VERSION};
 use crate::theme::ResolvedTheme;
 use crate::widgets;
+
+/// Duration a newly spawned `ask` launch blocks a duplicate submit before `JobCreated` arrives.
+pub const PENDING_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct TabEntry {
@@ -104,6 +111,7 @@ pub struct App {
     pub request_input: String,
     pub status_notice: Option<String>,
     pending_commands: Vec<UiCommand>,
+    pending_launches: BTreeMap<ProjectId, Instant>,
     artifact_preview: Option<Arc<dyn ArtifactPreview>>,
 }
 
@@ -122,6 +130,7 @@ impl std::fmt::Debug for App {
             .field("request_input_len", &self.request_input.len())
             .field("status_notice", &self.status_notice)
             .field("pending_commands", &self.pending_commands)
+            .field("pending_launches", &self.pending_launches.len())
             .field("has_artifact_preview", &self.artifact_preview.is_some())
             .finish()
     }
@@ -180,6 +189,7 @@ impl App {
             request_input: String::new(),
             status_notice: None,
             pending_commands: Vec::new(),
+            pending_launches: BTreeMap::new(),
             artifact_preview: None,
         }
     }
@@ -203,6 +213,33 @@ impl App {
 
     pub fn clear_status_notice(&mut self) {
         self.status_notice = None;
+    }
+
+    pub fn mark_launch_pending(&mut self, project: ProjectId) {
+        self.mark_launch_pending_at(project, Instant::now());
+    }
+
+    pub fn mark_launch_pending_at(&mut self, project: ProjectId, at: Instant) {
+        self.pending_launches.insert(project, at);
+    }
+
+    pub fn clear_pending_launch(&mut self, project: &ProjectId) {
+        self.pending_launches.remove(project);
+    }
+
+    pub fn has_pending_launch(&self, project: &ProjectId) -> bool {
+        self.has_pending_launch_at(project, Instant::now())
+    }
+
+    pub fn has_pending_launch_at(&self, project: &ProjectId, now: Instant) -> bool {
+        self.pending_launches
+            .get(project)
+            .is_some_and(|started| now.saturating_duration_since(*started) < PENDING_LAUNCH_TIMEOUT)
+    }
+
+    pub fn prune_expired_launches(&mut self, now: Instant) {
+        self.pending_launches
+            .retain(|_, started| now.saturating_duration_since(*started) < PENDING_LAUNCH_TIMEOUT);
     }
 
     pub fn set_create_project_error(&mut self, msg: impl Into<String>) {
@@ -241,6 +278,12 @@ impl App {
 
     pub fn apply_events(&mut self, project: &ProjectId, events: &[EventEnvelope]) {
         self.live = true;
+        if events
+            .iter()
+            .any(|e| &e.project == project && matches!(e.event, Event::JobCreated { .. }))
+        {
+            self.pending_launches.remove(project);
+        }
         for tab in &mut self.tabs {
             if &tab.config.id == project {
                 tab.view.apply_events(project, events);
@@ -298,12 +341,17 @@ impl App {
                 self.request_focused = false;
                 self.request_input.clear();
                 if !text.is_empty() {
-                    if let Some(tab) = self.active_tab() {
-                        let project = tab.config.id.clone();
-                        if tab.view.has_live_ask() {
+                    let now = Instant::now();
+                    self.prune_expired_launches(now);
+                    let active = self
+                        .active_tab()
+                        .map(|t| (t.config.id.clone(), t.view.has_live_ask()));
+                    if let Some((project, has_live)) = active {
+                        if has_live || self.has_pending_launch_at(&project, now) {
                             self.status_notice =
                                 Some(format!("ya hay un pedido corriendo en {project}"));
                         } else {
+                            self.mark_launch_pending_at(project.clone(), now);
                             self.pending_commands
                                 .push(UiCommand::SubmitRequest { project, text });
                         }

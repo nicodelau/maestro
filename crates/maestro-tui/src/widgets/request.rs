@@ -34,7 +34,10 @@ pub fn render_request(
             Span::styled("█", Style::default().fg(theme.accent)),
         ])
     } else if let Some(notice) = status_notice {
-        let color = if notice.starts_with("error") || notice.starts_with("WARN") {
+        let color = if notice.starts_with("error")
+            || notice.starts_with("WARN")
+            || notice.starts_with("falló")
+        {
             theme.err
         } else if notice.starts_with("ya hay un pedido") {
             theme.warn

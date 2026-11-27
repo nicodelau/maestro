@@ -37,7 +37,7 @@ fn main() -> ExitCode {
         Err(err) => {
             eprintln!("error: {err}");
             match err.code {
-                ErrorCode::WorkflowInvalid => ExitCode::from(2),
+                ErrorCode::WorkflowInvalid | ErrorCode::ConfigInvalid => ExitCode::from(2),
                 _ => ExitCode::FAILURE,
             }
         }
@@ -88,16 +88,23 @@ fn run(cli: Cli, profile: maestro_core::Profile) -> Result<ExitCode> {
                     let tokens: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
                     (!tokens.is_empty()).then_some(tokens)
                 });
-                let created = project_cmd::create_project(
+                match project_cmd::create_project(
                     &loaded,
                     &paths,
                     id,
                     &repo,
                     name.as_deref(),
                     check_argv,
-                )?;
-                println!("created {}", created.display());
-                Ok(ExitCode::SUCCESS)
+                ) {
+                    Ok(created) => {
+                        println!("created {}", created.display());
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        Ok(ExitCode::from(2))
+                    }
+                }
             }
         },
         Some(Command::Run {

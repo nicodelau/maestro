@@ -32,6 +32,11 @@ steps:
     budget: { minutes: 10 }
     out: checks.txt
 
+  - id: status
+    run: git status --porcelain --untracked-files=all
+    budget: { minutes: 2 }
+    out: status.txt
+
   - id: diff
     run: git diff HEAD
     budget: { minutes: 2 }
@@ -39,7 +44,7 @@ steps:
 
   - id: review
     role: review
-    context: [plan.md, handoff.md, diff.patch]
+    context: [plan.md, handoff.md, status.txt, diff.patch]
     mcp: []
     budget: { tokens: 80000, turns: 10, minutes: 5 }
     out: review.md

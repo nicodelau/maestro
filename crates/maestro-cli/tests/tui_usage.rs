@@ -18,13 +18,15 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maestro_core::{
-    now_ms, Event, EventEnvelope, EventSink, JobId, JobStatus, Profile, ProjectId, Result,
+    approval_id, now_ms, Event, EventEnvelope, EventSink, JobId, JobStatus, Profile, ProjectId,
+    Result, StepId,
 };
 use maestro_store::Store;
-use maestro_tui::{App, Keymap, ModalState};
+use maestro_tui::{App, Keymap, ModalState, PENDING_LAUNCH_TIMEOUT};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use tempfile::tempdir;
@@ -33,8 +35,9 @@ use crate::config_loader::load_profile;
 use crate::paths::ConfigPaths;
 use crate::project_cmd::create_project;
 use crate::tui_runner::{
-    build_app, dispatch_ui_commands_with, prepare_log_file, refresh_views_from_store,
-    write_request_file, BackgroundRunSpec, BackgroundSpawner, DispatchContext,
+    build_app, dispatch_ui_commands_with, prepare_log_file, refresh_views_and_launches,
+    refresh_views_from_store, write_request_file, BackgroundRunSpec, BackgroundSpawner,
+    DetachedBackgroundSpawner, DispatchContext, ExitSlot, LaunchTracker,
 };
 
 fn repo_root() -> PathBuf {
@@ -91,19 +94,36 @@ fn render_text(app: &App) -> String {
 
 #[derive(Default)]
 struct RecordingSpawner {
-    calls: Mutex<Vec<BackgroundRunSpec>>,
+    calls: Mutex<Vec<(BackgroundRunSpec, ExitSlot)>>,
 }
 
 impl RecordingSpawner {
     fn recorded(&self) -> Vec<BackgroundRunSpec> {
-        self.calls.lock().unwrap().clone()
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(spec, _)| spec.clone())
+            .collect()
+    }
+
+    fn exit_slot(&self, index: usize) -> Option<ExitSlot> {
+        self.calls
+            .lock()
+            .unwrap()
+            .get(index)
+            .map(|(_, slot)| slot.clone())
     }
 }
 
 impl BackgroundSpawner for RecordingSpawner {
-    fn spawn(&self, spec: &BackgroundRunSpec) -> Result<()> {
-        self.calls.lock().unwrap().push(spec.clone());
-        Ok(())
+    fn spawn(&self, spec: &BackgroundRunSpec) -> Result<ExitSlot> {
+        let slot = ExitSlot::new();
+        self.calls
+            .lock()
+            .unwrap()
+            .push((spec.clone(), slot.clone()));
+        Ok(slot)
     }
 }
 
@@ -158,11 +178,13 @@ fn create_project_modal_creates_and_focuses_tab() {
 
     let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
     let spawner = RecordingSpawner::default();
+    let tracker = LaunchTracker::new();
     let ctx = DispatchContext {
         store: &store,
         loaded: &loaded,
         paths: &paths,
         spawner: &spawner,
+        tracker: &tracker,
     };
 
     let mut app = build_app(&loaded, &paths, None, false).unwrap();
@@ -226,11 +248,13 @@ fn create_project_modal_shows_error_and_stays_open() {
 
     let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
     let spawner = RecordingSpawner::default();
+    let tracker = LaunchTracker::new();
     let ctx = DispatchContext {
         store: &store,
         loaded: &loaded,
         paths: &paths,
         spawner: &spawner,
+        tracker: &tracker,
     };
 
     let mut app = build_app(&loaded, &paths, None, false).unwrap();
@@ -323,11 +347,13 @@ fn request_submit_writes_0600_file_and_spawns_once_without_request_in_argv() {
 
     let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
     let spawner = RecordingSpawner::default();
+    let tracker = LaunchTracker::new();
     let ctx = DispatchContext {
         store: &store,
         loaded: &loaded,
         paths: &paths,
         spawner: &spawner,
+        tracker: &tracker,
     };
 
     let mut app = build_app(&loaded, &paths, None, false).unwrap();
@@ -351,12 +377,15 @@ fn request_submit_writes_0600_file_and_spawns_once_without_request_in_argv() {
     assert_eq!(calls.len(), 1, "expected exactly one background spawn");
     let spec = &calls[0];
 
-    assert_eq!(spec.args.len(), 8);
+    let expected_repo = repo_root().to_string_lossy().into_owned();
+    assert_eq!(spec.args.len(), 10);
     assert_eq!(
-        &spec.args[..7],
+        &spec.args[..9],
         &[
             "--profile",
             "personal",
+            "--repo",
+            expected_repo.as_str(),
             "run",
             "ask",
             "--project",
@@ -375,7 +404,7 @@ fn request_submit_writes_0600_file_and_spawns_once_without_request_in_argv() {
         assert_ne!(arg, "--continue");
     }
 
-    let req_path = Path::new(&spec.args[7]);
+    let req_path = Path::new(&spec.args[9]);
     let requests_dir = paths.state_root.join("requests");
     assert!(req_path.starts_with(&requests_dir));
     assert_ts_project_rand_name(req_path, "alpha", ".md");
@@ -451,11 +480,13 @@ fn second_submit_same_project_is_rejected() {
 
     let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
     let spawner = RecordingSpawner::default();
+    let tracker = LaunchTracker::new();
     let ctx = DispatchContext {
         store: &store,
         loaded: &loaded,
         paths: &paths,
         spawner: &spawner,
+        tracker: &tracker,
     };
 
     let mut app = build_app(&loaded, &paths, None, false).unwrap();
@@ -612,11 +643,13 @@ fn request_and_log_dirs_have_strict_modes() {
 
     let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
     let spawner = RecordingSpawner::default();
+    let tracker = LaunchTracker::new();
     let ctx = DispatchContext {
         store: &store,
         loaded: &loaded,
         paths: &paths,
         spawner: &spawner,
+        tracker: &tracker,
     };
 
     let mut app = build_app(&loaded, &paths, None, false).unwrap();
@@ -630,7 +663,7 @@ fn request_and_log_dirs_have_strict_modes() {
     let calls = spawner.recorded();
     assert_eq!(calls.len(), 1);
     let spec = &calls[0];
-    let req_path = Path::new(&spec.args[7]);
+    let req_path = Path::new(&spec.args[9]);
     let requests_dir = paths.state_root.join("requests");
     let logs_dir = paths.state_root.join("logs");
 
@@ -678,5 +711,479 @@ fn request_and_log_dirs_have_strict_modes() {
     assert_eq!(
         fs::metadata(&l2).unwrap().permissions().mode() & 0o777,
         0o600
+    );
+}
+
+#[test]
+fn approval_summary_from_store_shows_exact_command() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let paths = isolated_paths(dir.path(), Profile::Personal);
+    let alpha_repo = home.join("Projects/alpha");
+    fs::create_dir_all(alpha_repo.join(".git")).unwrap();
+
+    let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
+    loaded.guard = loaded.guard.with_home(&home);
+
+    let alpha_id = ProjectId::new("alpha").unwrap();
+    create_project(
+        &loaded,
+        &paths,
+        alpha_id.clone(),
+        alpha_repo.to_str().unwrap(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
+    let mut app = build_app(&loaded, &paths, None, false).unwrap();
+
+    let job = JobId::new("j20261127-100000-aa01").unwrap();
+    let step = StepId::new("implement").unwrap();
+    let ts = now_ms();
+    let exact_cmd = "comando: cargo test --workspace -- --nocapture";
+    let exact_claude = "permiso: Bash(cargo test --workspace), Write(src/x.rs)";
+
+    store
+        .create_job_with_runner(&alpha_id, &job, "ask", 4242)
+        .unwrap();
+    for ev in [
+        EventEnvelope {
+            seq: None,
+            ts_ms: ts,
+            profile: Profile::Personal,
+            project: alpha_id.clone(),
+            job: Some(job.clone()),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Queued,
+                to: JobStatus::Running,
+            },
+        },
+        EventEnvelope {
+            seq: None,
+            ts_ms: ts + 10,
+            profile: Profile::Personal,
+            project: alpha_id.clone(),
+            job: Some(job.clone()),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Running,
+                to: JobStatus::WaitingApproval,
+            },
+        },
+        EventEnvelope {
+            seq: None,
+            ts_ms: ts + 20,
+            profile: Profile::Personal,
+            project: alpha_id.clone(),
+            job: Some(job.clone()),
+            step: Some(step.clone()),
+            event: Event::ApprovalRequested {
+                id: approval_id(&job, &step, 1),
+                summary: exact_cmd.to_owned(),
+            },
+        },
+        EventEnvelope {
+            seq: None,
+            ts_ms: ts + 30,
+            profile: Profile::Personal,
+            project: alpha_id.clone(),
+            job: Some(job.clone()),
+            step: Some(step.clone()),
+            event: Event::ApprovalRequested {
+                id: approval_id(&job, &step, 2),
+                summary: exact_claude.to_owned(),
+            },
+        },
+    ] {
+        store.append(ev).unwrap();
+    }
+
+    // Event log stays redacted while `pending_approvals` holds the exact command/rules.
+    let events = store.events_for_project(&alpha_id, 0, 500).unwrap();
+    let mut saw_redacted_cmd = false;
+    let mut saw_redacted_claude = false;
+    for env in &events {
+        let json = serde_json::to_string(env).unwrap();
+        assert!(
+            !json.contains("cargo test --workspace"),
+            "event log must remain redacted: {json}"
+        );
+        assert!(
+            !json.contains("src/x.rs"),
+            "event log must remain redacted: {json}"
+        );
+        if let Event::ApprovalRequested { summary, .. } = &env.event {
+            if summary.starts_with("comando: <sha256:") {
+                saw_redacted_cmd = true;
+            }
+            if summary.starts_with("permiso: Bash(<sha256:") {
+                saw_redacted_claude = true;
+            }
+        }
+    }
+    assert!(saw_redacted_cmd);
+    assert!(saw_redacted_claude);
+
+    let pending = store.pending_approvals(Some(&alpha_id)).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].summary, exact_cmd);
+    assert_eq!(pending[1].summary, exact_claude);
+
+    // Refreshing from store hydrates `view.approvals` summaries from `pending_approvals`.
+    refresh_views_from_store(&mut app, &store);
+    assert_eq!(app.tabs[0].view.approvals.len(), 2);
+    assert_eq!(app.tabs[0].view.approvals[0].summary, exact_cmd);
+    assert_eq!(app.tabs[0].view.approvals[1].summary, exact_claude);
+
+    let rendered = render_text(&app);
+    let compact = rendered
+        .lines()
+        .map(|l| l.trim_matches(|c| c == '│' || c == ' '))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        compact.contains(exact_cmd),
+        "approval bar must show exact command:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("<sha256:"),
+        "approval bar must not show sha256 hash:\n{rendered}"
+    );
+
+    // Confirm modal shows exact command as well.
+    let mut km = Keymap::default();
+    app.handle_key(&mut km, plain('a'));
+    assert!(matches!(app.modal, Some(ModalState::ConfirmApprove { .. })));
+    let modal_rendered = render_text(&app);
+    assert!(
+        modal_rendered.contains(exact_cmd),
+        "confirm modal must show exact command:\n{modal_rendered}"
+    );
+    assert!(
+        !modal_rendered.contains("<sha256:"),
+        "confirm modal must not show sha256 hash:\n{modal_rendered}"
+    );
+
+    // Focusing second approval shows exact Claude permission rules.
+    app.handle_key(&mut km, key(KeyCode::Esc));
+    app.handle_key(&mut km, key(KeyCode::Down));
+    let claude_rendered = render_text(&app);
+    let claude_compact = claude_rendered
+        .lines()
+        .map(|l| l.trim_matches(|c| c == '│' || c == ' '))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        claude_compact.contains(exact_claude),
+        "approval bar must show exact Claude rules:\n{claude_rendered}"
+    );
+    assert!(
+        !claude_rendered.contains("<sha256:"),
+        "approval bar must not show sha256 hash:\n{claude_rendered}"
+    );
+}
+
+#[test]
+fn early_child_failure_before_job_created_shows_status_notice() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let paths = isolated_paths(dir.path(), Profile::Personal);
+    let alpha_repo = home.join("Projects/alpha");
+    fs::create_dir_all(alpha_repo.join(".git")).unwrap();
+
+    let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
+    loaded.guard = loaded.guard.with_home(&home);
+
+    let alpha_id = ProjectId::new("alpha").unwrap();
+    create_project(
+        &loaded,
+        &paths,
+        alpha_id.clone(),
+        alpha_repo.to_str().unwrap(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
+    let spawner = RecordingSpawner::default();
+    let tracker = LaunchTracker::new();
+    let ctx = DispatchContext {
+        store: &store,
+        loaded: &loaded,
+        paths: &paths,
+        spawner: &spawner,
+        tracker: &tracker,
+    };
+
+    let mut app = build_app(&loaded, &paths, None, false).unwrap();
+    let mut km = Keymap::default();
+
+    // 1. Child exits non-zero (code 2) before creating any job -> status line alerts with log path.
+    app.handle_key(&mut km, plain('i'));
+    type_str(&mut app, &mut km, "pedido que falla al arrancar");
+    app.handle_key(&mut km, key(KeyCode::Enter));
+    assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
+    assert_eq!(app.status_notice.as_deref(), Some("job lanzado"));
+    assert!(app.has_pending_launch(&alpha_id));
+
+    let log_path = spawner.recorded()[0].log_path.clone();
+    spawner.exit_slot(0).unwrap().set(2);
+    refresh_views_and_launches(&mut app, &store, &tracker);
+
+    let expected = format!("falló al arrancar, ver {}", log_path.display());
+    assert_eq!(app.status_notice.as_deref(), Some(expected.as_str()));
+    assert!(render_text(&app).contains("falló al arrancar, ver "));
+    assert!(app.tabs[0].view.log.iter().any(|l| l == &expected));
+    assert!(
+        !app.has_pending_launch(&alpha_id),
+        "failed launch must clear pending marker"
+    );
+
+    // 2. If `JobCreated` WAS recorded and the job later exits non-zero (e.g. blocked = 3),
+    //    do not display the startup failure notice.
+    app.handle_key(&mut km, plain('i'));
+    type_str(&mut app, &mut km, "pedido que si arranca y luego bloquea");
+    app.handle_key(&mut km, key(KeyCode::Enter));
+    assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
+    assert_eq!(app.status_notice.as_deref(), Some("job lanzado"));
+
+    let job = JobId::new("j20261127-101500-bb02").unwrap();
+    let ts = now_ms();
+    store
+        .create_job_with_runner(&alpha_id, &job, "ask", 4242)
+        .unwrap();
+    store
+        .append(EventEnvelope {
+            seq: None,
+            ts_ms: ts,
+            profile: Profile::Personal,
+            project: alpha_id.clone(),
+            job: Some(job.clone()),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Queued,
+                to: JobStatus::Running,
+            },
+        })
+        .unwrap();
+    store
+        .append(EventEnvelope {
+            seq: None,
+            ts_ms: ts + 10,
+            profile: Profile::Personal,
+            project: alpha_id.clone(),
+            job: Some(job),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Running,
+                to: JobStatus::Blocked,
+            },
+        })
+        .unwrap();
+    spawner.exit_slot(1).unwrap().set(3);
+    refresh_views_and_launches(&mut app, &store, &tracker);
+    assert!(
+        !app.status_notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("falló al arrancar"),
+        "blocked job after JobCreated must not be flagged as startup failure: {:?}",
+        app.status_notice
+    );
+
+    // 3. Real DetachedBackgroundSpawner reaper thread records exit code != 0 for a failing child.
+    let real_log = prepare_log_file(&paths.state_root, &alpha_id, now_ms()).unwrap();
+    let failing_spec = BackgroundRunSpec {
+        program: PathBuf::from(env!("CARGO_BIN_EXE_maestro")),
+        args: vec!["--profile".to_owned(), "invalid-profile".to_owned()],
+        log_path: real_log.clone(),
+    };
+    let baseline = app.tabs[0].view.last_seq;
+    let slot = DetachedBackgroundSpawner.spawn(&failing_spec).unwrap();
+    tracker.record(alpha_id.clone(), real_log.clone(), baseline, slot.clone());
+
+    for _ in 0..250 {
+        if slot.get().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        slot.get(),
+        Some(2),
+        "reaper thread must capture non-zero child exit code"
+    );
+
+    refresh_views_and_launches(&mut app, &store, &tracker);
+    let expected_real = format!("falló al arrancar, ver {}", real_log.display());
+    assert_eq!(app.status_notice.as_deref(), Some(expected_real.as_str()));
+    assert!(
+        !fs::read_to_string(&real_log).unwrap().trim().is_empty(),
+        "child error must be captured in log file"
+    );
+}
+
+#[test]
+fn pending_launch_blocks_duplicate_submit_until_job_created_or_timeout() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let paths = isolated_paths(dir.path(), Profile::Personal);
+    let alpha_repo = home.join("Projects/alpha");
+    let beta_repo = home.join("Projects/beta");
+    fs::create_dir_all(alpha_repo.join(".git")).unwrap();
+    fs::create_dir_all(beta_repo.join(".git")).unwrap();
+
+    let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
+    loaded.guard = loaded.guard.with_home(&home);
+
+    let alpha_id = ProjectId::new("alpha").unwrap();
+    let beta_id = ProjectId::new("beta").unwrap();
+    create_project(
+        &loaded,
+        &paths,
+        alpha_id.clone(),
+        alpha_repo.to_str().unwrap(),
+        None,
+        None,
+    )
+    .unwrap();
+    create_project(
+        &loaded,
+        &paths,
+        beta_id.clone(),
+        beta_repo.to_str().unwrap(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
+    let spawner = RecordingSpawner::default();
+    let tracker = LaunchTracker::new();
+    let ctx = DispatchContext {
+        store: &store,
+        loaded: &loaded,
+        paths: &paths,
+        spawner: &spawner,
+        tracker: &tracker,
+    };
+
+    let mut app = build_app(&loaded, &paths, None, false).unwrap();
+    let mut km = Keymap::default();
+
+    // 1. First submit on alpha marks alpha as pending launch before any JobCreated appears.
+    app.handle_key(&mut km, plain('i'));
+    type_str(&mut app, &mut km, "primer pedido en alpha");
+    app.handle_key(&mut km, key(KeyCode::Enter));
+    assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
+    assert_eq!(spawner.recorded().len(), 1);
+    assert!(app.has_pending_launch(&alpha_id));
+    assert!(!app.tabs[0].view.has_live_ask());
+
+    // 2. Immediate second Enter on alpha (while JobCreated has NOT arrived yet) is blocked.
+    app.handle_key(&mut km, plain('i'));
+    type_str(&mut app, &mut km, "segundo pedido en carrera");
+    app.handle_key(&mut km, key(KeyCode::Enter));
+    assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
+    assert_eq!(
+        app.status_notice.as_deref(),
+        Some("ya hay un pedido corriendo en alpha")
+    );
+    assert_eq!(spawner.recorded().len(), 1);
+
+    // 3. Pending-launch marker is per project: beta can still launch immediately.
+    app.handle_key(&mut km, ctrl('a'));
+    app.handle_key(&mut km, plain('2'));
+    let before_beta = Instant::now();
+    app.handle_key(&mut km, plain('i'));
+    type_str(&mut app, &mut km, "pedido independiente en beta");
+    app.handle_key(&mut km, key(KeyCode::Enter));
+    assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
+    let after_beta = Instant::now();
+    assert_eq!(spawner.recorded().len(), 2);
+    assert!(app.has_pending_launch(&beta_id));
+
+    // 4. JobCreated for alpha clears alpha's pending marker (leaving beta's intact).
+    let job_alpha = JobId::new("j20261127-102000-cc03").unwrap();
+    store
+        .create_job_with_runner(&alpha_id, &job_alpha, "ask", 7777)
+        .unwrap();
+    refresh_views_from_store(&mut app, &store);
+    assert!(!app.has_pending_launch(&alpha_id));
+    assert!(app.tabs[0].view.has_live_ask());
+    assert!(app.has_pending_launch(&beta_id));
+
+    // 5. Without JobCreated, beta stays blocked until the 30 s timeout expires, then allows launch.
+    assert_eq!(PENDING_LAUNCH_TIMEOUT, Duration::from_secs(30));
+    assert!(app.has_pending_launch_at(&beta_id, before_beta + Duration::from_secs(29)));
+    assert!(!app.has_pending_launch_at(&beta_id, after_beta + PENDING_LAUNCH_TIMEOUT));
+
+    app.prune_expired_launches(after_beta + PENDING_LAUNCH_TIMEOUT);
+    assert!(!app.has_pending_launch(&beta_id));
+
+    app.handle_key(&mut km, plain('i'));
+    type_str(&mut app, &mut km, "reintento en beta tras timeout");
+    app.handle_key(&mut km, key(KeyCode::Enter));
+    assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
+    assert_eq!(spawner.recorded().len(), 3);
+    assert_eq!(app.status_notice.as_deref(), Some("job lanzado"));
+}
+
+#[test]
+fn background_spawn_inherits_custom_repo_flag() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let custom_repo = dir.path().join("custom-maestro-home");
+    fs::create_dir_all(&custom_repo).unwrap();
+    let paths =
+        isolated_paths(dir.path(), Profile::Personal).with_maestro_home(custom_repo.clone());
+    let alpha_repo = home.join("Projects/alpha");
+    fs::create_dir_all(alpha_repo.join(".git")).unwrap();
+
+    let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
+    loaded.guard = loaded.guard.with_home(&home);
+    let alpha_id = ProjectId::new("alpha").unwrap();
+    create_project(
+        &loaded,
+        &paths,
+        alpha_id,
+        alpha_repo.to_str().unwrap(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
+    let spawner = RecordingSpawner::default();
+    let tracker = LaunchTracker::new();
+    let ctx = DispatchContext {
+        store: &store,
+        loaded: &loaded,
+        paths: &paths,
+        spawner: &spawner,
+        tracker: &tracker,
+    };
+
+    let mut app = build_app(&loaded, &paths, None, false).unwrap();
+    let mut km = Keymap::default();
+    app.handle_key(&mut km, plain('i'));
+    type_str(&mut app, &mut km, "verificar herencia de repo");
+    app.handle_key(&mut km, key(KeyCode::Enter));
+    assert!(dispatch_ui_commands_with(&mut app, &ctx).is_empty());
+
+    let calls = spawner.recorded();
+    assert_eq!(calls.len(), 1);
+    let repo_flag_pos = calls[0]
+        .args
+        .iter()
+        .position(|a| a == "--repo")
+        .expect("spawned child must receive --repo flag");
+    assert_eq!(
+        calls[0].args.get(repo_flag_pos + 1).map(String::as_str),
+        custom_repo.to_str()
     );
 }

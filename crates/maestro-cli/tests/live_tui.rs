@@ -31,13 +31,13 @@ use crate::paths::ConfigPaths;
 use crate::project_cmd::create_project;
 use crate::tui_runner::{
     build_app, dispatch_ui_commands_with, refresh_views_from_store, BackgroundRunSpec,
-    BackgroundSpawner, DispatchContext,
+    BackgroundSpawner, DispatchContext, ExitSlot, LaunchTracker,
 };
 
 struct NoopSpawner;
 
 impl BackgroundSpawner for NoopSpawner {
-    fn spawn(&self, _spec: &BackgroundRunSpec) -> maestro_core::Result<()> {
+    fn spawn(&self, _spec: &BackgroundRunSpec) -> maestro_core::Result<ExitSlot> {
         panic!("live_tui tests must not spawn background processes");
     }
 }
@@ -428,11 +428,13 @@ fn tui_commands_become_controls() {
     let mut app = build_app(&loaded, &paths, None, false).unwrap();
     let mut keymap = Keymap::default();
     let spawner = NoopSpawner;
+    let tracker = LaunchTracker::new();
     let ctx = DispatchContext {
         store: &store,
         loaded: &loaded,
         paths: &paths,
         spawner: &spawner,
+        tracker: &tracker,
     };
 
     // 1. `a` then `y` emits Approve for focused approval -> enqueued with origin=tui.
