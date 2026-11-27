@@ -5,6 +5,8 @@ use maestro_core::{
     SkipReason, StepId, StepStatus, ThemeIcons, TokenUsage,
 };
 
+use crate::jira::sanitize_inline;
+
 const MAX_LOG_LINES: usize = 200;
 const MS_PER_DAY: i64 = 86_400_000;
 
@@ -26,6 +28,20 @@ pub struct WorkflowRow {
     pub name: String,
     pub status: JobStatus,
     pub current_step: Option<StepId>,
+    pub ticket: Option<String>,
+    pub repos: Vec<String>,
+    pub cwd_repo: Option<String>,
+}
+
+/// Summary row for a job observed in a project's event stream (§4.3, §11.3, F2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRow {
+    pub job_id: JobId,
+    pub workflow: String,
+    pub status: JobStatus,
+    pub ticket: Option<String>,
+    pub repos: Vec<String>,
+    pub cwd_repo: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +128,7 @@ impl TabBadge {
 pub struct ProjectView {
     pub agents: Vec<AgentRow>,
     pub workflow: Option<WorkflowRow>,
+    pub jobs: Vec<JobRow>,
     pub steps: Vec<StepRow>,
     pub log: VecDeque<String>,
     pub tokens: TokenPanel,
@@ -131,6 +148,7 @@ impl PartialEq for ProjectView {
     fn eq(&self, other: &Self) -> bool {
         self.agents == other.agents
             && self.workflow == other.workflow
+            && self.jobs == other.jobs
             && self.steps == other.steps
             && self.log == other.log
             && self.tokens == other.tokens
@@ -151,6 +169,7 @@ impl Default for ProjectView {
         Self {
             agents: Vec::new(),
             workflow: None,
+            jobs: Vec::new(),
             steps: Vec::new(),
             log: VecDeque::new(),
             tokens: TokenPanel::default(),
@@ -187,6 +206,7 @@ impl ProjectView {
     pub fn has_live_jobs(&self) -> bool {
         matches!(self.badge, TabBadge::Running | TabBadge::Approvals(_))
             || self.workflow.as_ref().is_some_and(|wf| wf.status.is_live())
+            || self.jobs.iter().any(|j| j.status.is_live())
     }
 
     pub fn has_live_ask(&self) -> bool {
@@ -255,13 +275,53 @@ impl ProjectView {
         }
 
         match &env.event {
-            Event::JobCreated { workflow } => {
+            Event::JobCreated {
+                workflow,
+                ticket,
+                repos,
+                cwd_repo,
+            } => {
+                let clean_ticket = ticket
+                    .as_deref()
+                    .map(sanitize_inline)
+                    .filter(|s| !s.is_empty());
+                let clean_repos: Vec<String> = repos
+                    .iter()
+                    .map(|r| sanitize_inline(r))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let clean_cwd_repo = cwd_repo
+                    .as_deref()
+                    .map(sanitize_inline)
+                    .filter(|s| !s.is_empty());
+
                 self.workflow = Some(WorkflowRow {
                     job_id: env.job.clone(),
                     name: workflow.clone(),
                     status: JobStatus::Queued,
                     current_step: None,
+                    ticket: clean_ticket.clone(),
+                    repos: clean_repos.clone(),
+                    cwd_repo: clean_cwd_repo.clone(),
                 });
+                if let Some(job_id) = &env.job {
+                    if let Some(existing) = self.jobs.iter_mut().find(|j| &j.job_id == job_id) {
+                        existing.workflow = workflow.clone();
+                        existing.status = JobStatus::Queued;
+                        existing.ticket = clean_ticket;
+                        existing.repos = clean_repos;
+                        existing.cwd_repo = clean_cwd_repo;
+                    } else {
+                        self.jobs.push(JobRow {
+                            job_id: job_id.clone(),
+                            workflow: workflow.clone(),
+                            status: JobStatus::Queued,
+                            ticket: clean_ticket,
+                            repos: clean_repos,
+                            cwd_repo: clean_cwd_repo,
+                        });
+                    }
+                }
                 self.steps.clear();
                 self.artifacts.clear();
                 self.pending_denied_tools.clear();
@@ -272,8 +332,15 @@ impl ProjectView {
                 self.tokens.last_token_step = None;
             }
             Event::JobStatusChanged { from: _, to } => {
+                if let Some(job_id) = &env.job {
+                    if let Some(row) = self.jobs.iter_mut().find(|j| &j.job_id == job_id) {
+                        row.status = *to;
+                    }
+                }
                 if let Some(wf) = &mut self.workflow {
-                    wf.status = *to;
+                    if env.job.is_none() || wf.job_id == env.job {
+                        wf.status = *to;
+                    }
                 }
                 self.latest_job_status = Some(*to);
                 if *to == JobStatus::Blocked {

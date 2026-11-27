@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,47 +10,130 @@ use maestro_core::{
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::Frame;
 
-use crate::commands::UiCommand;
+use crate::commands::{RepoDraft, UiCommand};
+use crate::jira::{
+    is_valid_ticket_key, sanitize_inline, JiraIssue, JiraIssueSummary, JiraPanelState, JiraView,
+    JIRA_CACHE_TTL,
+};
 use crate::keymap::{Action, Keymap};
+use crate::pathcomplete::{suggest_repo_name, DirLister, ThreadedDirLister};
 use crate::picker::{PickerItem, ProjectPicker};
 use crate::preview::ArtifactPreview;
+use crate::project_modal::{
+    is_valid_repo_name, ProjectModalMode, ProjectModalState, MAX_REPOS_PER_PROJECT,
+};
 use crate::projection::{ApprovalRow, ProjectView};
 use crate::session::{Session, SESSION_VERSION};
 use crate::theme::ResolvedTheme;
 use crate::widgets;
+use crate::widgets::request::RequestViewState;
 
-/// Duration a newly spawned `ask` launch blocks a duplicate submit before `JobCreated` arrives.
+/// Duration a newly spawned `ask` launch is tracked before `JobCreated` arrives.
 pub const PENDING_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// State of the `Ctrl-r` repo multi-selector popup inside PEDIDO (§11.3, criterion 53).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoSelectorState {
+    pub items: Vec<(String, bool)>,
+    pub cursor: usize,
+    pub error: Option<String>,
+}
+
+impl RepoSelectorState {
+    pub fn new(all_repos: Vec<String>, selected: &[String]) -> Self {
+        let mut items: Vec<(String, bool)> = all_repos
+            .into_iter()
+            .map(|name| {
+                let on = selected.is_empty() || selected.contains(&name);
+                (name, on)
+            })
+            .collect();
+        if !items.is_empty() && !items.iter().any(|(_, on)| *on) {
+            for (_, on) in &mut items {
+                *on = true;
+            }
+        }
+        Self {
+            items,
+            cursor: 0,
+            error: None,
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        let len = self.items.len();
+        if len > 0 {
+            self.cursor = if self.cursor == 0 {
+                len - 1
+            } else {
+                self.cursor - 1
+            };
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        let len = self.items.len();
+        if len > 0 {
+            self.cursor = (self.cursor + 1) % len;
+        }
+    }
+
+    pub fn toggle_current(&mut self) {
+        if let Some((_, on)) = self.items.get_mut(self.cursor) {
+            *on = !*on;
+            self.error = None;
+        }
+    }
+
+    pub fn selected_names(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TabEntry {
     pub config: ProjectConfig,
+    pub repos: Vec<RepoDraft>,
     pub view: ProjectView,
     pub approval_focus: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CreateProjectField {
-    Id,
-    Repo,
-    Check,
-}
-
-impl CreateProjectField {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Id => Self::Repo,
-            Self::Repo => Self::Check,
-            Self::Check => Self::Id,
+impl TabEntry {
+    /// Returns the ordered repository names configured on this tab.
+    pub fn repo_names(&self) -> Vec<String> {
+        if !self.repos.is_empty() {
+            self.repos.iter().map(|r| r.name.clone()).collect()
+        } else if !self.config.repo.trim().is_empty() {
+            vec![suggest_repo_name(&self.config.repo, &[])
+                .unwrap_or_else(|| self.config.id.as_str().to_owned())]
+        } else {
+            Vec::new()
         }
     }
+}
 
-    pub fn prev(self) -> Self {
-        match self {
-            Self::Id => Self::Check,
-            Self::Repo => Self::Id,
-            Self::Check => Self::Repo,
-        }
+fn default_repos_from_config(cfg: &ProjectConfig) -> Vec<RepoDraft> {
+    if cfg.repo.trim().is_empty() {
+        Vec::new()
+    } else {
+        let name = suggest_repo_name(&cfg.repo, &[]).unwrap_or_else(|| cfg.id.as_str().to_owned());
+        vec![RepoDraft {
+            name,
+            path: cfg.repo.clone(),
+            primary: true,
+            check: cfg.check.clone(),
+        }]
+    }
+}
+
+fn default_allowlist_repos(profile: Profile) -> Vec<String> {
+    match profile {
+        Profile::Work => vec!["~/code/*".to_owned()],
+        Profile::Personal => vec!["~/Projects/*".to_owned()],
     }
 }
 
@@ -67,12 +151,12 @@ pub fn split_check_argv(raw: &str) -> Option<Vec<String>> {
 pub enum ModalState {
     Picker(ProjectPicker),
     CreateProject {
-        id: String,
-        repo: String,
-        check: String,
-        focus: CreateProjectField,
-        error: Option<String>,
+        modal: Box<ProjectModalState>,
     },
+    EditProjectRepos {
+        modal: Box<ProjectModalState>,
+    },
+    Jira(Box<JiraPanelState>),
     Rename {
         project: ProjectId,
         input: String,
@@ -109,10 +193,21 @@ pub struct App {
     pub live: bool,
     pub request_focused: bool,
     pub request_input: String,
+    pub request_ticket: String,
+    pub request_ticket_focused: bool,
+    pub request_selected_repos: Vec<String>,
+    pub request_repo_selector: Option<RepoSelectorState>,
+    pub request_error: Option<String>,
     pub status_notice: Option<String>,
     pending_commands: Vec<UiCommand>,
     pending_launches: BTreeMap<ProjectId, Instant>,
     artifact_preview: Option<Arc<dyn ArtifactPreview>>,
+    pending_jira_ticket: Option<String>,
+    jira_cache: Option<(Instant, Vec<JiraIssueSummary>)>,
+    last_jira_preview: Option<JiraIssue>,
+    dir_lister: Arc<dyn DirLister>,
+    home_dir: Option<PathBuf>,
+    allowlist_repos: Vec<String>,
 }
 
 impl std::fmt::Debug for App {
@@ -128,6 +223,11 @@ impl std::fmt::Debug for App {
             .field("live", &self.live)
             .field("request_focused", &self.request_focused)
             .field("request_input_len", &self.request_input.len())
+            .field("request_ticket", &self.request_ticket)
+            .field("request_ticket_focused", &self.request_ticket_focused)
+            .field("request_selected_repos", &self.request_selected_repos)
+            .field("request_repo_selector", &self.request_repo_selector)
+            .field("request_error", &self.request_error)
             .field("status_notice", &self.status_notice)
             .field("pending_commands", &self.pending_commands)
             .field("pending_launches", &self.pending_launches.len())
@@ -148,10 +248,14 @@ impl App {
 
         let mut remaining: Vec<TabEntry> = views
             .into_iter()
-            .map(|(config, view)| TabEntry {
-                config,
-                view,
-                approval_focus: 0,
+            .map(|(config, view)| {
+                let repos = default_repos_from_config(&config);
+                TabEntry {
+                    config,
+                    repos,
+                    view,
+                    approval_focus: 0,
+                }
             })
             .collect();
 
@@ -187,10 +291,21 @@ impl App {
             live: false,
             request_focused: false,
             request_input: String::new(),
+            request_ticket: String::new(),
+            request_ticket_focused: false,
+            request_selected_repos: Vec::new(),
+            request_repo_selector: None,
+            request_error: None,
             status_notice: None,
             pending_commands: Vec::new(),
             pending_launches: BTreeMap::new(),
             artifact_preview: None,
+            pending_jira_ticket: None,
+            jira_cache: None,
+            last_jira_preview: None,
+            dir_lister: Arc::new(ThreadedDirLister::default()),
+            home_dir: std::env::var_os("HOME").map(PathBuf::from),
+            allowlist_repos: default_allowlist_repos(profile),
         }
     }
 
@@ -207,8 +322,40 @@ impl App {
         self.artifact_preview = Some(p);
     }
 
+    /// Injects a custom [`DirLister`] for repository path completion in modals.
+    pub fn set_dir_lister(&mut self, lister: Arc<dyn DirLister>) {
+        self.dir_lister = lister;
+    }
+
+    /// Overrides the home directory used for `~` expansion in path completion.
+    pub fn set_home_dir(&mut self, home: Option<PathBuf>) {
+        self.home_dir = home;
+    }
+
+    /// Configures the profile's `allowlist.repos` glob patterns used by path completion.
+    pub fn set_allowlist_repos(&mut self, patterns: Vec<String>) {
+        self.allowlist_repos = patterns;
+    }
+
+    /// Sets the multi-repo list for an existing project tab (used by `Ctrl-a r` and `Ctrl-r`).
+    pub fn set_project_repos(&mut self, project: &ProjectId, repos: Vec<RepoDraft>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| &t.config.id == project) {
+            tab.repos = repos;
+        }
+        let synced_repos = if self.request_focused && self.request_repo_selector.is_none() {
+            self.active_tab()
+                .filter(|tab| &tab.config.id == project)
+                .map(TabEntry::repo_names)
+        } else {
+            None
+        };
+        if let Some(names) = synced_repos {
+            self.request_selected_repos = names;
+        }
+    }
+
     pub fn set_status_notice(&mut self, msg: impl Into<String>) {
-        self.status_notice = Some(msg.into());
+        self.status_notice = Some(sanitize_inline(&msg.into()));
     }
 
     pub fn clear_status_notice(&mut self) {
@@ -242,14 +389,133 @@ impl App {
             .retain(|_, started| now.saturating_duration_since(*started) < PENDING_LAUNCH_TIMEOUT);
     }
 
-    pub fn set_create_project_error(&mut self, msg: impl Into<String>) {
-        if let Some(ModalState::CreateProject { error, .. }) = &mut self.modal {
-            *error = Some(msg.into());
+    fn project_modal_mut(&mut self) -> Option<&mut ProjectModalState> {
+        match &mut self.modal {
+            Some(ModalState::CreateProject { modal })
+            | Some(ModalState::EditProjectRepos { modal }) => Some(modal.as_mut()),
+            _ => None,
         }
     }
 
+    /// Sets a general error message on the active project create/edit modal.
+    pub fn set_create_project_error(&mut self, msg: impl Into<String>) {
+        self.set_project_modal_error(msg);
+    }
+
+    /// Sets a general runner-reported error on the active project create/edit modal.
+    pub fn set_project_modal_error(&mut self, msg: impl Into<String>) {
+        let clean = sanitize_inline(&msg.into());
+        if let Some(modal) = self.project_modal_mut() {
+            modal.error = Some(clean);
+        }
+    }
+
+    /// Sets a runner-reported error on a specific repo row index in the project modal.
+    pub fn set_project_modal_row_error(&mut self, row: usize, msg: impl Into<String>) {
+        let clean = sanitize_inline(&msg.into());
+        if let Some(modal) = self.project_modal_mut() {
+            modal.set_row_error(row, clean);
+        }
+    }
+
+    /// Sets a runner-reported error on the repo row matching `repo_name` (or general error if absent).
+    pub fn set_project_modal_repo_error(&mut self, repo_name: &str, msg: impl Into<String>) {
+        let clean = sanitize_inline(&msg.into());
+        if let Some(modal) = self.project_modal_mut() {
+            modal.set_repo_error(repo_name, clean);
+        }
+    }
+
+    /// Applies both an optional general error and multiple per-row errors to the project modal.
+    pub fn set_project_modal_errors(
+        &mut self,
+        general: Option<String>,
+        per_row: Vec<(usize, String)>,
+    ) {
+        if let Some(modal) = self.project_modal_mut() {
+            modal.clear_errors();
+            modal.error = general.map(|m| sanitize_inline(&m));
+            for (row, msg) in per_row {
+                modal.set_row_error(row, sanitize_inline(&msg));
+            }
+        }
+    }
+
+    /// Clears all general and per-row errors on the active project modal.
+    pub fn clear_project_modal_errors(&mut self) {
+        if let Some(modal) = self.project_modal_mut() {
+            modal.clear_errors();
+        }
+    }
+
+    /// Receives the result of a `UiCommand::JiraList` fetch from the runner (§11.6).
+    pub fn set_jira_issues(&mut self, res: std::result::Result<Vec<JiraIssueSummary>, String>) {
+        match res {
+            Ok(issues) => {
+                let sanitized: Vec<JiraIssueSummary> =
+                    issues.iter().map(JiraIssueSummary::sanitized).collect();
+                self.jira_cache = Some((Instant::now(), sanitized.clone()));
+                if let Some(ModalState::Jira(panel)) = &mut self.modal {
+                    panel.issues = sanitized;
+                    panel.loading = false;
+                    panel.error = None;
+                    panel.clamp_selection();
+                }
+            }
+            Err(err) => {
+                let clean = sanitize_inline(&err);
+                if let Some(ModalState::Jira(panel)) = &mut self.modal {
+                    panel.loading = false;
+                    panel.error = Some(clean);
+                }
+            }
+        }
+    }
+
+    /// Receives the result of a `UiCommand::JiraFetch` fetch from the runner (§11.6).
+    pub fn set_jira_issue(&mut self, res: std::result::Result<JiraIssue, String>) {
+        match res {
+            Ok(issue) => {
+                let clean = issue.sanitized();
+                self.last_jira_preview = Some(clean.clone());
+                if let Some(ModalState::Jira(panel)) = &mut self.modal {
+                    if let JiraView::Preview {
+                        issue: slot,
+                        loading,
+                        error,
+                        scroll,
+                        ..
+                    } = &mut panel.view
+                    {
+                        *slot = Some(Box::new(clean));
+                        *loading = false;
+                        *error = None;
+                        *scroll = 0;
+                    }
+                }
+            }
+            Err(err) => {
+                let clean = sanitize_inline(&err);
+                if let Some(ModalState::Jira(panel)) = &mut self.modal {
+                    if let JiraView::Preview { loading, error, .. } = &mut panel.view {
+                        *loading = false;
+                        *error = Some(clean);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Focuses PEDIDO on the active tab prefilled with `Ticket <key>` and ticket field set.
+    pub fn open_request_with_ticket(&mut self, key: impl Into<String>) {
+        let clean = sanitize_inline(&key.into());
+        self.open_request_for_active_tab();
+        self.request_input = format!("Ticket {clean}");
+        self.request_ticket = clean;
+    }
+
     /// Synchronizes the open project list with `projects` (preserving existing views) and focuses
-    /// `focus_id`.
+    /// `focus_id`. If the project was created from a Jira ticket (`n`), opens PEDIDO prefilled.
     pub fn refresh_projects_and_focus(
         &mut self,
         projects: Vec<ProjectConfig>,
@@ -257,11 +523,17 @@ impl App {
     ) {
         for cfg in projects {
             if let Some(existing) = self.tabs.iter_mut().find(|t| t.config.id == cfg.id) {
+                let single_default = existing.repos.len() <= 1;
                 existing.config = cfg;
+                if single_default {
+                    existing.repos = default_repos_from_config(&existing.config);
+                }
             } else {
                 let id = cfg.id.clone();
+                let repos = default_repos_from_config(&cfg);
                 self.tabs.push(TabEntry {
                     config: cfg,
+                    repos,
                     view: ProjectView::for_project(id),
                     approval_focus: 0,
                 });
@@ -273,6 +545,12 @@ impl App {
                 self.last = Some(self.active);
             }
             self.active = pos;
+        }
+
+        if let Some(ticket_key) = self.pending_jira_ticket.take() {
+            if self.active_tab().is_some() {
+                self.open_request_with_ticket(ticket_key);
+            }
         }
     }
 
@@ -324,48 +602,223 @@ impl App {
         ret
     }
 
+    fn open_request_for_active_tab(&mut self) {
+        self.request_focused = true;
+        self.request_ticket_focused = false;
+        self.request_repo_selector = None;
+        self.request_error = None;
+        self.status_notice = None;
+        self.request_selected_repos = self
+            .active_tab()
+            .map(TabEntry::repo_names)
+            .unwrap_or_default();
+    }
+
+    fn clear_request_state(&mut self) {
+        self.request_focused = false;
+        self.request_input.clear();
+        self.request_ticket.clear();
+        self.request_ticket_focused = false;
+        self.request_selected_repos.clear();
+        self.request_repo_selector = None;
+        self.request_error = None;
+    }
+
+    fn open_repo_selector(&mut self) {
+        let all_repos = self
+            .active_tab()
+            .map(TabEntry::repo_names)
+            .unwrap_or_default();
+        if all_repos.is_empty() {
+            self.request_error = Some("el proyecto no tiene repos configurados".to_owned());
+            return;
+        }
+        self.request_error = None;
+        self.request_repo_selector = Some(RepoSelectorState::new(
+            all_repos,
+            &self.request_selected_repos,
+        ));
+    }
+
     pub fn handle_request_key(&mut self, key: KeyEvent) {
         if !self.request_focused {
             return;
         }
+
+        if let Some(mut selector) = self.request_repo_selector.take() {
+            let no_mods = !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up => {
+                    selector.move_up();
+                    self.request_repo_selector = Some(selector);
+                }
+                KeyCode::Down => {
+                    selector.move_down();
+                    self.request_repo_selector = Some(selector);
+                }
+                KeyCode::Char('k') if no_mods => {
+                    selector.move_up();
+                    self.request_repo_selector = Some(selector);
+                }
+                KeyCode::Char('j') if no_mods => {
+                    selector.move_down();
+                    self.request_repo_selector = Some(selector);
+                }
+                KeyCode::Char(' ') if no_mods => {
+                    selector.toggle_current();
+                    self.request_repo_selector = Some(selector);
+                }
+                KeyCode::Enter => {
+                    let chosen = selector.selected_names();
+                    if chosen.is_empty() {
+                        selector.error = Some("elegí al menos un repo".to_owned());
+                        self.request_repo_selector = Some(selector);
+                    } else {
+                        self.request_selected_repos = chosen;
+                    }
+                }
+                _ => {
+                    self.request_repo_selector = Some(selector);
+                }
+            }
+            return;
+        }
+
+        if self.request_ticket_focused {
+            match key.code {
+                KeyCode::Esc => {
+                    self.request_ticket_focused = false;
+                    self.request_error = None;
+                }
+                KeyCode::Enter | KeyCode::Tab => {
+                    self.try_leave_ticket_field();
+                }
+                KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.try_leave_ticket_field();
+                }
+                KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if self.try_leave_ticket_field() {
+                        self.open_repo_selector();
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.request_ticket.pop();
+                    self.request_error = None;
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    self.request_ticket.push(c);
+                    self.request_error = None;
+                }
+                _ => {}
+            }
+            return;
+        }
+
         match key.code {
+            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.request_ticket_focused = true;
+                self.request_error = None;
+            }
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_repo_selector();
+            }
             KeyCode::Esc => {
-                self.request_focused = false;
-                self.request_input.clear();
+                self.clear_request_state();
             }
             KeyCode::Backspace => {
                 self.request_input.pop();
+                self.request_error = None;
             }
             KeyCode::Enter => {
                 let text = self.request_input.trim().to_owned();
-                self.request_focused = false;
-                self.request_input.clear();
-                if !text.is_empty() {
-                    let now = Instant::now();
-                    self.prune_expired_launches(now);
-                    let active = self
-                        .active_tab()
-                        .map(|t| (t.config.id.clone(), t.view.has_live_ask()));
-                    if let Some((project, has_live)) = active {
-                        if has_live || self.has_pending_launch_at(&project, now) {
-                            self.status_notice =
-                                Some(format!("ya hay un pedido corriendo en {project}"));
-                        } else {
-                            self.mark_launch_pending_at(project.clone(), now);
-                            self.pending_commands
-                                .push(UiCommand::SubmitRequest { project, text });
-                        }
-                    }
+                if text.is_empty() {
+                    self.clear_request_state();
+                    return;
                 }
+                let ticket_trimmed = self.request_ticket.trim();
+                let ticket = if ticket_trimmed.is_empty() {
+                    None
+                } else if is_valid_ticket_key(ticket_trimmed) {
+                    Some(ticket_trimmed.to_owned())
+                } else {
+                    self.request_error =
+                        Some("ticket inválido (formato esperado: PROJ-123)".to_owned());
+                    return;
+                };
+
+                let Some((project, tab_repos)) = self
+                    .active_tab()
+                    .map(|t| (t.config.id.clone(), t.repo_names()))
+                else {
+                    self.clear_request_state();
+                    return;
+                };
+
+                let selected: Vec<String> = self
+                    .request_selected_repos
+                    .iter()
+                    .filter(|r| tab_repos.contains(r))
+                    .cloned()
+                    .collect();
+                let repos = if selected.is_empty() {
+                    tab_repos
+                } else {
+                    selected
+                };
+
+                self.clear_request_state();
+                self.pending_commands.push(UiCommand::SubmitRequest {
+                    project,
+                    text,
+                    ticket,
+                    repos,
+                });
             }
             KeyCode::Char(c)
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
                 self.request_input.push(c);
+                self.request_error = None;
             }
             _ => {}
         }
+    }
+
+    fn try_leave_ticket_field(&mut self) -> bool {
+        let trimmed = self.request_ticket.trim().to_owned();
+        if trimmed.is_empty() {
+            self.request_ticket.clear();
+            self.request_ticket_focused = false;
+            self.request_error = None;
+            true
+        } else if is_valid_ticket_key(&trimmed) {
+            self.request_ticket = trimmed;
+            self.request_ticket_focused = false;
+            self.request_error = None;
+            true
+        } else {
+            self.request_error = Some("ticket inválido (formato esperado: PROJ-123)".to_owned());
+            false
+        }
+    }
+
+    fn build_picker_items(&self) -> Vec<PickerItem> {
+        self.tabs
+            .iter()
+            .map(|tab| PickerItem {
+                id: tab.config.id.clone(),
+                name: tab.config.name.clone(),
+                repo: tab.config.repo.clone(),
+                badge: tab.view.badge,
+                tokens: tab.view.tokens.job_tokens,
+            })
+            .collect()
     }
 
     pub fn apply(&mut self, a: Action) {
@@ -398,27 +851,49 @@ impl App {
                 }
             }
             Action::OpenPicker => {
-                let items = self
-                    .tabs
-                    .iter()
-                    .map(|tab| PickerItem {
-                        id: tab.config.id.clone(),
-                        name: tab.config.name.clone(),
-                        repo: tab.config.repo.clone(),
-                        badge: tab.view.badge,
-                        tokens: tab.view.tokens.job_tokens,
-                    })
-                    .collect();
+                let items = self.build_picker_items();
                 self.modal = Some(ModalState::Picker(ProjectPicker::new(items)));
             }
             Action::CreateProject => {
+                self.pending_jira_ticket = None;
                 self.modal = Some(ModalState::CreateProject {
-                    id: String::new(),
-                    repo: String::new(),
-                    check: String::new(),
-                    focus: CreateProjectField::Id,
-                    error: None,
+                    modal: Box::new(ProjectModalState::new_create(None)),
                 });
+            }
+            Action::EditProjectRepos => {
+                if let Some(tab) = self.active_tab() {
+                    let modal = ProjectModalState::new_edit_repos(
+                        tab.config.id.clone(),
+                        tab.config.name.clone(),
+                        &tab.repos,
+                    );
+                    self.modal = Some(ModalState::EditProjectRepos {
+                        modal: Box::new(modal),
+                    });
+                } else {
+                    self.set_status_notice("sin proyecto activo para editar repos");
+                }
+            }
+            Action::OpenJira => {
+                if self.profile != Profile::Work {
+                    self.set_status_notice("Jira solo en perfil work");
+                    return;
+                }
+                let cached = self.jira_cache.as_ref().and_then(|(at, issues)| {
+                    (Instant::now().saturating_duration_since(*at) < JIRA_CACHE_TTL)
+                        .then(|| issues.clone())
+                });
+                match cached {
+                    Some(issues) => {
+                        let panel = JiraPanelState::new(issues, false);
+                        self.modal = Some(ModalState::Jira(Box::new(panel)));
+                    }
+                    None => {
+                        let panel = JiraPanelState::new(Vec::new(), true);
+                        self.modal = Some(ModalState::Jira(Box::new(panel)));
+                        self.pending_commands.push(UiCommand::JiraList);
+                    }
+                }
             }
             Action::Rename => {
                 if let Some(tab) = self.tabs.get(self.active) {
@@ -470,14 +945,12 @@ impl App {
         match key.code {
             KeyCode::Char('i') => {
                 if self.active_tab().is_some() {
-                    self.request_focused = true;
-                    self.status_notice = None;
+                    self.open_request_for_active_tab();
                 }
             }
             KeyCode::Enter => {
                 if self.active_tab().is_some() && self.focused_approval().is_none() {
-                    self.request_focused = true;
-                    self.status_notice = None;
+                    self.open_request_for_active_tab();
                 }
             }
             KeyCode::Up => {
@@ -539,8 +1012,24 @@ impl App {
     }
 
     pub fn handle_modal_key(&mut self, key: KeyEvent) {
-        let Some(mut modal) = self.modal.take() else {
+        let Some(modal) = self.modal.take() else {
             return;
+        };
+
+        let mut modal = match modal {
+            ModalState::CreateProject { modal: pm } => {
+                self.handle_project_modal_key(pm, false, key);
+                return;
+            }
+            ModalState::EditProjectRepos { modal: pm } => {
+                self.handle_project_modal_key(pm, true, key);
+                return;
+            }
+            ModalState::Jira(panel) => {
+                self.handle_jira_modal_key(panel, key);
+                return;
+            }
+            other => other,
         };
 
         match (&mut modal, key.code) {
@@ -552,89 +1041,6 @@ impl App {
             (ModalState::ConfirmQuit, _) | (_, KeyCode::Esc) => {}
             (ModalState::Help, KeyCode::Char('?'))
                 if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) => {}
-            (ModalState::CreateProject { focus, .. }, KeyCode::Tab | KeyCode::Down) => {
-                *focus = focus.next();
-                self.modal = Some(modal);
-            }
-            (ModalState::CreateProject { focus, .. }, KeyCode::BackTab | KeyCode::Up) => {
-                *focus = focus.prev();
-                self.modal = Some(modal);
-            }
-            (
-                ModalState::CreateProject {
-                    id,
-                    repo,
-                    check,
-                    focus,
-                    error,
-                },
-                KeyCode::Backspace,
-            ) => {
-                match focus {
-                    CreateProjectField::Id => {
-                        id.pop();
-                    }
-                    CreateProjectField::Repo => {
-                        repo.pop();
-                    }
-                    CreateProjectField::Check => {
-                        check.pop();
-                    }
-                }
-                *error = None;
-                self.modal = Some(modal);
-            }
-            (
-                ModalState::CreateProject {
-                    id,
-                    repo,
-                    check,
-                    focus,
-                    error,
-                },
-                KeyCode::Char(c),
-            ) if !key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                match focus {
-                    CreateProjectField::Id => id.push(c),
-                    CreateProjectField::Repo => repo.push(c),
-                    CreateProjectField::Check => check.push(c),
-                }
-                *error = None;
-                self.modal = Some(modal);
-            }
-            (
-                ModalState::CreateProject {
-                    id,
-                    repo,
-                    check,
-                    error,
-                    ..
-                },
-                KeyCode::Enter,
-            ) => {
-                let id_trimmed = id.trim().to_owned();
-                let repo_trimmed = repo.trim().to_owned();
-                let check_argv = split_check_argv(check);
-                if id_trimmed.is_empty() {
-                    *error = Some("el id del proyecto no puede estar vacío".to_owned());
-                } else if ProjectId::new(&id_trimmed).is_err() {
-                    *error = Some(format!(
-                        "id inválido '{id_trimmed}': usar minúsculas, números y '-' (ej: mi-app)"
-                    ));
-                } else if repo_trimmed.is_empty() {
-                    *error = Some("la ruta del repo no puede estar vacía".to_owned());
-                } else {
-                    *error = None;
-                    self.pending_commands.push(UiCommand::CreateProject {
-                        id: id_trimmed,
-                        repo: repo_trimmed,
-                        check: check_argv,
-                    });
-                }
-                self.modal = Some(modal);
-            }
             (ModalState::Picker(picker), KeyCode::Up) => {
                 picker.move_up();
                 self.modal = Some(modal);
@@ -714,6 +1120,287 @@ impl App {
         }
     }
 
+    fn handle_project_modal_key(
+        &mut self,
+        mut modal: Box<ProjectModalState>,
+        is_edit: bool,
+        key: KeyEvent,
+    ) {
+        let put_back = |app: &mut App, m: Box<ProjectModalState>| {
+            app.modal = Some(if is_edit {
+                ModalState::EditProjectRepos { modal: m }
+            } else {
+                ModalState::CreateProject { modal: m }
+            });
+        };
+
+        if modal.confirm_remove_row.is_some() {
+            let no_mods = !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Char('y' | 'Y' | 's' | 'S') if no_mods => {
+                    modal.confirm_remove();
+                }
+                KeyCode::Enter => {
+                    modal.confirm_remove();
+                }
+                KeyCode::Char('n' | 'N') if no_mods => {
+                    modal.cancel_remove();
+                }
+                KeyCode::Esc => {
+                    modal.cancel_remove();
+                }
+                _ => {}
+            }
+            put_back(self, modal);
+            return;
+        }
+
+        let has_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let has_alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        match key.code {
+            KeyCode::Esc => {
+                self.pending_jira_ticket = None;
+                return;
+            }
+            KeyCode::Up => {
+                modal.move_prev();
+            }
+            KeyCode::Down => {
+                modal.move_next();
+            }
+            KeyCode::Tab => {
+                if modal.is_on_path_field() {
+                    modal.complete_focused_path(
+                        true,
+                        self.dir_lister.as_ref(),
+                        self.home_dir.as_deref(),
+                        &self.allowlist_repos,
+                    );
+                } else {
+                    modal.move_next();
+                }
+            }
+            KeyCode::BackTab => {
+                if modal.is_on_path_field() {
+                    modal.complete_focused_path(
+                        false,
+                        self.dir_lister.as_ref(),
+                        self.home_dir.as_deref(),
+                        &self.allowlist_repos,
+                    );
+                } else {
+                    modal.move_prev();
+                }
+            }
+            KeyCode::Char('n') if has_ctrl => {
+                modal.add_repo_row();
+            }
+            KeyCode::Char('d') if has_ctrl => {
+                modal.request_remove_focused_row();
+            }
+            KeyCode::Char('p') if has_ctrl || has_alt => {
+                modal.mark_focused_primary();
+            }
+            KeyCode::Backspace => {
+                modal.pop_char(self.dir_lister.as_ref(), self.home_dir.as_deref());
+            }
+            KeyCode::Enter => {
+                if let Some(cmd) = validate_and_build_project_command(&mut modal) {
+                    self.pending_commands.push(cmd);
+                }
+            }
+            KeyCode::Char(c) if !has_ctrl && !has_alt => {
+                modal.push_char(c, self.dir_lister.as_ref(), self.home_dir.as_deref());
+            }
+            _ => {}
+        }
+
+        put_back(self, modal);
+    }
+
+    fn handle_jira_modal_key(&mut self, mut panel: Box<JiraPanelState>, key: KeyEvent) {
+        let has_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let has_alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        enum Transition {
+            Keep,
+            Close,
+            OpenCreateProject(String),
+            OpenRequestForProject {
+                target_id: ProjectId,
+                ticket_key: String,
+            },
+            EnterPickProject(String),
+            ReturnToList,
+            ReturnToPreview(String),
+        }
+
+        let transition = match &mut panel.view {
+            JiraView::List => match key.code {
+                KeyCode::Esc => Transition::Close,
+                KeyCode::Up => {
+                    panel.move_up();
+                    Transition::Keep
+                }
+                KeyCode::Down => {
+                    panel.move_down();
+                    Transition::Keep
+                }
+                KeyCode::Backspace => {
+                    panel.pop_char();
+                    Transition::Keep
+                }
+                KeyCode::Char('r') if has_ctrl || (!has_alt && panel.query.is_empty()) => {
+                    panel.loading = true;
+                    panel.error = None;
+                    self.pending_commands.push(UiCommand::JiraList);
+                    Transition::Keep
+                }
+                KeyCode::Enter => {
+                    if let Some(issue) = panel.selected_issue().cloned() {
+                        let issue_key = issue.key.clone();
+                        panel.view = JiraView::Preview {
+                            key: issue_key.clone(),
+                            fallback_summary: issue.summary,
+                            issue: None,
+                            loading: true,
+                            error: None,
+                            scroll: 0,
+                        };
+                        self.pending_commands
+                            .push(UiCommand::JiraFetch { key: issue_key });
+                    }
+                    Transition::Keep
+                }
+                KeyCode::Char(c) if !has_ctrl && !has_alt => {
+                    panel.push_char(c);
+                    Transition::Keep
+                }
+                _ => Transition::Keep,
+            },
+            JiraView::Preview {
+                key: ticket_key,
+                loading,
+                error,
+                scroll,
+                ..
+            } => match key.code {
+                KeyCode::Esc => Transition::ReturnToList,
+                KeyCode::Up => {
+                    *scroll = scroll.saturating_sub(1);
+                    Transition::Keep
+                }
+                KeyCode::Down => {
+                    *scroll = scroll.saturating_add(1);
+                    Transition::Keep
+                }
+                KeyCode::Char('r') if !has_ctrl && !has_alt => {
+                    *loading = true;
+                    *error = None;
+                    self.pending_commands.push(UiCommand::JiraFetch {
+                        key: ticket_key.clone(),
+                    });
+                    Transition::Keep
+                }
+                KeyCode::Char('n') if !has_ctrl && !has_alt => {
+                    Transition::OpenCreateProject(ticket_key.clone())
+                }
+                KeyCode::Char('p') if !has_ctrl && !has_alt => {
+                    if self.tabs.is_empty() {
+                        *error = Some("no hay proyectos; usá [n] para crear uno".to_owned());
+                        Transition::Keep
+                    } else {
+                        Transition::EnterPickProject(ticket_key.clone())
+                    }
+                }
+                _ => Transition::Keep,
+            },
+            JiraView::PickProject { ticket_key, picker } => match key.code {
+                KeyCode::Esc => Transition::ReturnToPreview(ticket_key.clone()),
+                KeyCode::Up => {
+                    picker.move_up();
+                    Transition::Keep
+                }
+                KeyCode::Down => {
+                    picker.move_down();
+                    Transition::Keep
+                }
+                KeyCode::Backspace => {
+                    picker.pop_char();
+                    Transition::Keep
+                }
+                KeyCode::Enter => match picker.selected_item().map(|item| item.id.clone()) {
+                    Some(target_id) => Transition::OpenRequestForProject {
+                        target_id,
+                        ticket_key: ticket_key.clone(),
+                    },
+                    None => Transition::Keep,
+                },
+                KeyCode::Char(c) if !has_ctrl && !has_alt => {
+                    picker.push_char(c);
+                    Transition::Keep
+                }
+                _ => Transition::Keep,
+            },
+        };
+
+        match transition {
+            Transition::Keep => {
+                self.modal = Some(ModalState::Jira(panel));
+            }
+            Transition::Close => {}
+            Transition::ReturnToList => {
+                panel.view = JiraView::List;
+                self.modal = Some(ModalState::Jira(panel));
+            }
+            Transition::ReturnToPreview(ticket_key) => {
+                let cached_issue = self
+                    .last_jira_preview
+                    .as_ref()
+                    .filter(|i| i.key == ticket_key)
+                    .cloned();
+                let fallback = cached_issue
+                    .as_ref()
+                    .map(|i| i.summary.clone())
+                    .unwrap_or_default();
+                panel.view = JiraView::Preview {
+                    key: ticket_key,
+                    fallback_summary: fallback,
+                    issue: cached_issue.map(Box::new),
+                    loading: false,
+                    error: None,
+                    scroll: 0,
+                };
+                self.modal = Some(ModalState::Jira(panel));
+            }
+            Transition::EnterPickProject(ticket_key) => {
+                let items = self.build_picker_items();
+                panel.view = JiraView::PickProject {
+                    ticket_key,
+                    picker: ProjectPicker::new(items),
+                };
+                self.modal = Some(ModalState::Jira(panel));
+            }
+            Transition::OpenCreateProject(ticket_key) => {
+                self.pending_jira_ticket = Some(ticket_key.clone());
+                self.modal = Some(ModalState::CreateProject {
+                    modal: Box::new(ProjectModalState::new_create(Some(ticket_key))),
+                });
+            }
+            Transition::OpenRequestForProject {
+                target_id,
+                ticket_key,
+            } => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.config.id == target_id) {
+                    self.apply(Action::GoTo(idx));
+                }
+                self.open_request_with_ticket(ticket_key);
+            }
+        }
+    }
+
     pub fn close_active_tab(&mut self) {
         if self.tabs.is_empty() || self.active >= self.tabs.len() {
             return;
@@ -723,8 +1410,7 @@ impl App {
         if self.tabs.is_empty() {
             self.active = 0;
             self.last = None;
-            self.request_focused = false;
-            self.request_input.clear();
+            self.clear_request_state();
         } else {
             if self.active >= self.tabs.len() {
                 self.active = self.tabs.len() - 1;
@@ -796,6 +1482,17 @@ impl App {
 
         widgets::tabs::render_tabs(f, rows[0], &self.tabs, self.active, &self.theme);
 
+        let req_state = RequestViewState {
+            tab: active_tab,
+            focused: self.request_focused,
+            input: &self.request_input,
+            ticket: &self.request_ticket,
+            ticket_focused: self.request_ticket_focused,
+            selected_repos: &self.request_selected_repos,
+            error: self.request_error.as_deref(),
+            status_notice: self.status_notice.as_deref(),
+        };
+
         if self.zoom {
             if self.request_focused {
                 let zoomed_rows = Layout::default()
@@ -803,15 +1500,7 @@ impl App {
                     .constraints([Constraint::Min(4), Constraint::Length(3)])
                     .split(rows[1]);
                 widgets::log::render_log(f, zoomed_rows[0], active_tab, true, &self.theme);
-                widgets::request::render_request(
-                    f,
-                    zoomed_rows[1],
-                    active_tab,
-                    self.request_focused,
-                    &self.request_input,
-                    self.status_notice.as_deref(),
-                    &self.theme,
-                );
+                widgets::request::render_request(f, zoomed_rows[1], &req_state, &self.theme);
             } else {
                 widgets::log::render_log(f, rows[1], active_tab, true, &self.theme);
             }
@@ -864,15 +1553,7 @@ impl App {
                 widgets::workflow::render_workflow(f, right[0], active_tab, &self.theme);
                 widgets::log::render_log(f, right[1], active_tab, false, &self.theme);
             }
-            widgets::request::render_request(
-                f,
-                right[2],
-                active_tab,
-                self.request_focused,
-                &self.request_input,
-                self.status_notice.as_deref(),
-                &self.theme,
-            );
+            widgets::request::render_request(f, right[2], &req_state, &self.theme);
         }
 
         if self.live {
@@ -891,6 +1572,106 @@ impl App {
 
         if let Some(modal) = &self.modal {
             widgets::dialogs::render_modal(f, area, modal, &self.theme);
+        } else if self.request_focused {
+            if let Some(selector) = &self.request_repo_selector {
+                widgets::request::render_repo_selector(f, area, selector, &self.theme);
+            }
         }
+    }
+}
+
+fn validate_and_build_project_command(modal: &mut ProjectModalState) -> Option<UiCommand> {
+    modal.clear_errors();
+    let mut has_error = false;
+
+    let id_trimmed = modal.id.trim().to_owned();
+    if matches!(modal.mode, ProjectModalMode::Create) {
+        if id_trimmed.is_empty() {
+            modal.error = Some("el id del proyecto no puede estar vacío".to_owned());
+            has_error = true;
+        } else if ProjectId::new(&id_trimmed).is_err() {
+            modal.error = Some(format!(
+                "id inválido '{id_trimmed}': usar minúsculas, números y '-' (ej: mi-app)"
+            ));
+            has_error = true;
+        }
+    }
+
+    if modal.repos.is_empty() {
+        modal.error = Some("el proyecto debe tener al menos un repo".to_owned());
+        return None;
+    }
+    if modal.repos.len() > MAX_REPOS_PER_PROJECT {
+        modal.error = Some(format!("máximo {MAX_REPOS_PER_PROJECT} repos por proyecto"));
+        return None;
+    }
+
+    let mut used_names: Vec<String> = Vec::with_capacity(modal.repos.len());
+    let mut drafts: Vec<RepoDraft> = Vec::with_capacity(modal.repos.len());
+
+    for row in &mut modal.repos {
+        let path_trimmed = row.path.trim().to_owned();
+        if path_trimmed.is_empty() {
+            row.error = Some("la ruta del repo no puede estar vacía".to_owned());
+            has_error = true;
+            continue;
+        }
+
+        let name_trimmed = row.name.trim().to_owned();
+        let resolved_name = if name_trimmed.is_empty() {
+            suggest_repo_name(&path_trimmed, &used_names).unwrap_or_default()
+        } else {
+            name_trimmed
+        };
+
+        if !is_valid_repo_name(&resolved_name) {
+            row.error = Some(format!(
+                "nombre inválido '{resolved_name}': usar [a-z0-9-] (máx 31)"
+            ));
+            has_error = true;
+            continue;
+        }
+
+        if used_names.contains(&resolved_name) {
+            row.error = Some(format!("nombre de repo duplicado '{resolved_name}'"));
+            has_error = true;
+            continue;
+        }
+
+        used_names.push(resolved_name.clone());
+        drafts.push(RepoDraft {
+            name: resolved_name,
+            path: path_trimmed,
+            primary: row.primary,
+            check: split_check_argv(&row.check),
+        });
+    }
+
+    if has_error {
+        return None;
+    }
+
+    if !drafts.is_empty() && !drafts.iter().any(|r| r.primary) {
+        drafts[0].primary = true;
+    }
+
+    match &modal.mode {
+        ProjectModalMode::Create => {
+            let name_trimmed = modal.name.trim();
+            let opt_name = if name_trimmed.is_empty() {
+                None
+            } else {
+                Some(name_trimmed.to_owned())
+            };
+            Some(UiCommand::CreateProject {
+                id: id_trimmed,
+                name: opt_name,
+                repos: drafts,
+            })
+        }
+        ProjectModalMode::EditRepos(project) => Some(UiCommand::UpdateProjectRepos {
+            project: project.clone(),
+            repos: drafts,
+        }),
     }
 }

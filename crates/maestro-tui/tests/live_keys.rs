@@ -71,6 +71,9 @@ fn app_with_two_approvals() -> (App, ProjectId, JobId) {
                 None,
                 Event::JobCreated {
                     workflow: "hello-e2e".to_owned(),
+                    ticket: None,
+                    repos: Vec::new(),
+                    cwd_repo: None,
                 },
             ),
             make_env(
