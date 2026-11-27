@@ -220,6 +220,26 @@ pub(crate) fn get_job(conn: &Connection, job: &JobId) -> Result<Option<JobRow>> 
     row.map(tuple_to_job_row).transpose()
 }
 
+pub(crate) fn has_live_workflow(
+    conn: &Connection,
+    project: &ProjectId,
+    workflow: &str,
+) -> Result<bool> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM jobs
+                 WHERE project_id = ?1
+                   AND workflow = ?2
+                   AND status IN ('queued', 'running', 'waiting_approval', 'verifying')
+             )",
+            params![project.as_str(), workflow],
+            |row| row.get(0),
+        )
+        .map_err(store_err)?;
+    Ok(exists != 0)
+}
+
 pub(crate) fn list_stale_jobs(
     conn: &Connection,
     now_ms: i64,

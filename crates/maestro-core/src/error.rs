@@ -103,3 +103,69 @@ impl MaestroError {
 }
 
 pub type Result<T> = std::result::Result<T, MaestroError>;
+
+/// Formats a user-facing Spanish block reason using only `code` and numeric bounds parsed from
+/// known budget/timeout details (never interpolating free agent text).
+pub fn block_reason_es(code: ErrorCode, detail: Option<&str>) -> String {
+    match code {
+        ErrorCode::BudgetExceeded => {
+            if let Some(raw) = detail {
+                if let Some((used, limit)) = parse_budget_pair(raw, "step exceeded turns budget:") {
+                    return format!("presupuesto excedido (turnos {used} > {limit})");
+                }
+                if let Some((used, limit)) = parse_budget_pair(raw, "step exceeded token budget:") {
+                    return format!("presupuesto excedido (tokens {used} > {limit})");
+                }
+            }
+            "presupuesto excedido".to_owned()
+        }
+        ErrorCode::Timeout => {
+            if let Some(ms) = detail.and_then(parse_timeout_ms).filter(|&ms| ms > 0) {
+                if ms % 60_000 == 0 {
+                    return format!("tiempo agotado ({}m)", ms / 60_000);
+                }
+                if ms % 1_000 == 0 {
+                    return format!("tiempo agotado ({}s)", ms / 1_000);
+                }
+                return format!("tiempo agotado ({ms}ms)");
+            }
+            "tiempo agotado".to_owned()
+        }
+        ErrorCode::PolicyDenied => "permiso denegado".to_owned(),
+        ErrorCode::QuotaExhausted => "sin cupo del agente".to_owned(),
+        other => other.as_str().to_ascii_lowercase(),
+    }
+}
+
+/// Normalizes an error detail for persistence in `Event::StepFinished.detail`.
+///
+/// Only structured budget/timeout details recognized by `parse_budget_pair` or `parse_timeout_ms`
+/// are kept, reconstructed strictly from parsed integers so free agent text, stderr, or paths can
+/// never be persisted in the event log.
+pub(crate) fn canonical_step_detail(raw: &str) -> Option<String> {
+    if let Some((used, limit)) = parse_budget_pair(raw, "step exceeded turns budget:") {
+        return Some(format!("step exceeded turns budget: {used} > {limit}"));
+    }
+    if let Some((used, limit)) = parse_budget_pair(raw, "step exceeded token budget:") {
+        return Some(format!("step exceeded token budget: {used} > {limit}"));
+    }
+    if let Some(ms) = parse_timeout_ms(raw).filter(|&ms| ms > 0) {
+        return Some(format!("step timed out after {ms}ms"));
+    }
+    None
+}
+
+fn parse_budget_pair(detail: &str, prefix: &str) -> Option<(u64, u64)> {
+    let rest = detail.trim().strip_prefix(prefix)?.trim();
+    let (lhs, rhs) = rest.split_once('>')?;
+    let used = lhs.trim().parse::<u64>().ok()?;
+    let limit_digits = rhs.trim().split(|c: char| !c.is_ascii_digit()).next()?;
+    let limit = limit_digits.parse::<u64>().ok()?;
+    Some((used, limit))
+}
+
+fn parse_timeout_ms(detail: &str) -> Option<u64> {
+    let rest = detail.trim().strip_prefix("step timed out after ")?.trim();
+    let (digits, _) = rest.split_once("ms")?;
+    digits.trim().parse::<u64>().ok()
+}

@@ -6,6 +6,7 @@ mod jobs_cmd;
 mod notify_cmd;
 mod paths;
 mod project_cmd;
+mod retry_cmd;
 mod run_cmd;
 mod signals;
 mod tui_runner;
@@ -164,6 +165,25 @@ fn run(cli: Cli, profile: maestro_core::Profile) -> Result<ExitCode> {
         Some(Command::Cancel { job_id }) => {
             let store = Store::open(&paths.sqlite_db(), profile)?;
             let output = cancel_cmd::run_cancel(&store, &job_id);
+            if !output.stdout.is_empty() {
+                print!("{}", output.stdout);
+            }
+            if !output.stderr.is_empty() {
+                eprint!("{}", output.stderr);
+            }
+            Ok(ExitCode::from(output.exit_code))
+        }
+        Some(Command::Retry { job_id }) => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    MaestroError::new(
+                        ErrorCode::Unknown,
+                        format!("failed to start tokio runtime: {err}"),
+                    )
+                })?;
+            let output = rt.block_on(retry_cmd::run_retry_foreground(&job_id, &loaded, &paths))?;
             if !output.stdout.is_empty() {
                 print!("{}", output.stdout);
             }

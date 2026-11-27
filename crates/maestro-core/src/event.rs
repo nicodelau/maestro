@@ -80,6 +80,13 @@ pub fn truncate_log_line(text: &str) -> String {
     text.chars().take(LOG_LINE_MAX_CHARS).collect()
 }
 
+/// Sanitizes a failure detail for `Event::StepFinished`: keeps only recognized structured
+/// budget/timeout details (reconstructed purely from parsed integers); returns `None` for any
+/// free agent text, stderr, or arbitrary messages so free text never reaches the event log.
+pub fn sanitize_step_detail(raw: &str) -> Option<String> {
+    crate::error::canonical_step_detail(raw)
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -162,6 +169,8 @@ pub enum Event {
     StepFinished {
         outcome: Outcome,
         exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     Warning {
         code: ErrorCode,

@@ -498,6 +498,10 @@ async fn run_request_file_not_in_events_or_argv() {
     assert!(!req_file.exists(), "request file must be deleted on done");
 
     let job_id = outcome.job_id.as_ref().expect("job id");
+    assert!(
+        !paths.request_ref_file(job_id).exists(),
+        "request ref must be deleted on done"
+    );
     let job_art = repo_dir.join(".maestro").join(job_id.as_str());
     assert!(job_art.join("plan.md").is_file());
     assert!(job_art.join("handoff.md").is_file());
@@ -708,12 +712,21 @@ fn ask_workflow_validates_in_both_profiles() {
         // 0003b: opus needs more than 10 turns on real repos (app-link, 27/11).
         assert_eq!(wf.steps[0].budget.as_ref().and_then(|b| b.turns), Some(40));
         assert_eq!(
+            wf.steps[0].budget.as_ref().and_then(|b| b.minutes),
+            Some(15)
+        );
+        assert_eq!(
             wf.steps[2].budget.as_ref().and_then(|b| b.tokens),
             Some(300_000)
         );
         assert_eq!(
             wf.steps[6].budget.as_ref().and_then(|b| b.tokens),
             Some(200_000)
+        );
+        assert_eq!(wf.steps[6].budget.as_ref().and_then(|b| b.turns), Some(30));
+        assert_eq!(
+            wf.steps[6].budget.as_ref().and_then(|b| b.minutes),
+            Some(10)
         );
 
         // Preflight succeeds with empty check (skipped) and with allowlisted check argv list.
@@ -1733,7 +1746,7 @@ async fn request_file_deleted_when_job_ends() {
     )
     .unwrap();
 
-    // 1. Blocked (approve-plan rejected) -> request file deleted.
+    // 1. Blocked (approve-plan rejected) -> request file and private `.ref` kept (0600) for retry.
     let req_blocked = write_private_request_file(&paths, "blocked-req.md", "pedido bloqueado\n");
     let scripted_blocked = Arc::new(
         ScriptedExecutor::new(
@@ -1801,11 +1814,25 @@ async fn request_file_deleted_when_job_ends() {
         Some(JobStatus::Blocked)
     );
     assert!(
-        !req_blocked.exists(),
-        "request file must be deleted when job blocks"
+        req_blocked.exists(),
+        "request file must be kept when job blocks (hotfix 0003b)"
+    );
+    assert_eq!(
+        fs::metadata(&req_blocked).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let blocked_job = blocked_out.job_id.as_ref().expect("blocked job id");
+    let blocked_ref = paths.request_ref_file(blocked_job);
+    assert!(
+        blocked_ref.is_file(),
+        "private <job>.ref must be kept when job blocks"
+    );
+    assert_eq!(
+        fs::metadata(&blocked_ref).unwrap().permissions().mode() & 0o777,
+        0o600
     );
 
-    // 2. Cancelled -> request file deleted.
+    // 2. Cancelled -> request file and `.ref` deleted.
     let req_cancel = write_private_request_file(&paths, "cancel-req.md", "pedido cancelado\n");
     let cancel_token = CancellationToken::new();
     cancel_token.cancel();
@@ -1839,6 +1866,11 @@ async fn request_file_deleted_when_job_ends() {
     assert!(
         !req_cancel.exists(),
         "request file must be deleted when job is cancelled"
+    );
+    let cancel_job = cancel_out.job_id.as_ref().expect("cancelled job id");
+    assert!(
+        !paths.request_ref_file(cancel_job).exists(),
+        "request ref must be deleted when job is cancelled"
     );
 }
 

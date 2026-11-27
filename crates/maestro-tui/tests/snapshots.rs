@@ -102,6 +102,7 @@ fn snapshot_tab_bar_badges() {
         event: Event::StepFinished {
             outcome: Outcome::Failure(maestro_core::ErrorCode::Unknown),
             exit_code: Some(1),
+            detail: None,
         },
     });
     events.push(EventEnvelope {

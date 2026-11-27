@@ -18,7 +18,7 @@ use crossterm::terminal::{
 };
 use maestro_core::{
     now_ms, Control, ControlOrigin, ControlQueue, ErrorCode, Event, EventEnvelope, EventSink,
-    JobStatus, MaestroError, Profile, ProjectConfig, ProjectId, Result,
+    JobId, JobStatus, MaestroError, Profile, ProjectConfig, ProjectId, Result,
 };
 use maestro_store::Store;
 use maestro_tui::{
@@ -29,7 +29,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 use crate::config_loader::{self, LoadedProfile};
-use crate::paths::ConfigPaths;
+use crate::paths::{ensure_strict_dir, lookup_job_ref, ConfigPaths, REQUEST_GONE_MSG};
 use crate::project_cmd;
 
 const EVENT_QUERY_LIMIT: usize = 500;
@@ -445,7 +445,9 @@ fn dispatch_in_loop(
         if let Some(last_err) = errors.last() {
             if matches!(app.modal, Some(ModalState::CreateProject { .. })) {
                 app.set_create_project_error(last_err.message.clone());
-            } else if last_err.message.starts_with("ya hay un pedido") {
+            } else if last_err.message.starts_with("ya hay un pedido")
+                || last_err.message == REQUEST_GONE_MSG
+            {
                 app.set_status_notice(last_err.message.clone());
             } else {
                 app.set_status_notice(format!("error: {}", last_err.message));
@@ -461,6 +463,12 @@ fn dispatch_in_loop(
                 }
                 UiCommand::SubmitRequest { project, .. } => {
                     app.clear_pending_launch(&project);
+                    app.set_status_notice("modo demo: no se lanzan jobs");
+                }
+                UiCommand::RetryJob { .. } => {
+                    if let Some(project) = app.active_tab().map(|t| t.config.id.clone()) {
+                        app.clear_pending_launch(&project);
+                    }
                     app.set_status_notice("modo demo: no se lanzan jobs");
                 }
                 UiCommand::Approve { .. }
@@ -635,6 +643,22 @@ pub fn dispatch_ui_commands_with(app: &mut App, ctx: &DispatchContext<'_>) -> Ve
                     errors.push(err);
                 }
             }
+            UiCommand::RetryJob { job } => {
+                if let Err(err) = retry_job(app, ctx, &job) {
+                    if let Some(project) = find_project_for_job(app, ctx.store, &job) {
+                        app.clear_pending_launch(&project);
+                    }
+                    if err.message.starts_with("ya hay un pedido")
+                        || err.message == REQUEST_GONE_MSG
+                    {
+                        app.set_status_notice(err.message.clone());
+                    } else {
+                        app.set_status_notice(format!("error: {}", err.message));
+                    }
+                    push_active_warn(app, &err);
+                    errors.push(err);
+                }
+            }
         }
     }
     errors
@@ -704,28 +728,6 @@ pub fn prepare_log_file(state_root: &Path, project: &ProjectId, ts_ms: i64) -> R
         ErrorCode::StoreError,
         "failed to allocate unique log file path",
     ))
-}
-
-fn ensure_strict_dir(dir: &Path, label: &str) -> Result<()> {
-    fs::create_dir_all(dir).map_err(|err| {
-        MaestroError::new(
-            ErrorCode::StoreError,
-            format!("failed to create {label} dir '{}': {err}", dir.display()),
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
-            MaestroError::new(
-                ErrorCode::StoreError,
-                format!(
-                    "failed to set permissions on {label} dir '{}': {err}",
-                    dir.display()
-                ),
-            )
-        })?;
-    }
-    Ok(())
 }
 
 /// Opens `path` with `O_CREAT|O_EXCL` and mode `0600`. Returns `Ok(None)` on `AlreadyExists`.
@@ -821,7 +823,7 @@ fn submit_request(
         .iter()
         .find(|t| &t.config.id == project)
         .map_or((false, 0), |t| (t.view.has_live_ask(), t.view.last_seq));
-    if has_live_ask {
+    if has_live_ask || ctx.store.has_live_workflow(project, "ask")? {
         return Err(MaestroError::new(
             ErrorCode::PolicyDenied,
             format!("ya hay un pedido corriendo en {project}"),
@@ -892,6 +894,138 @@ fn submit_request(
         tab.view.push_log_line("job lanzado".to_owned());
     }
     Ok(())
+}
+
+/// Spawns `current_exe --profile <p> [--repo <home>] retry <job>` detached in the background
+/// with the same session, null stdin, `0600` log file, and reaper pattern as `run ask`.
+pub fn spawn_retry_background(
+    ctx: &DispatchContext<'_>,
+    project: &ProjectId,
+    job: &JobId,
+    ts_ms: i64,
+) -> Result<(PathBuf, ExitSlot)> {
+    let log_path = prepare_log_file(&ctx.paths.state_root, project, ts_ms)?;
+    let program = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = fs::remove_file(&log_path);
+            return Err(MaestroError::new(
+                ErrorCode::Unknown,
+                format!("failed to resolve current executable: {err}"),
+            ));
+        }
+    };
+
+    let mut args = vec![
+        "--profile".to_owned(),
+        ctx.loaded.profile.name.as_str().to_owned(),
+    ];
+    if let Some(maestro_home) = ctx.paths.maestro_home.as_deref() {
+        args.push("--repo".to_owned());
+        args.push(maestro_home.to_string_lossy().into_owned());
+    }
+    args.extend(["retry".to_owned(), job.as_str().to_owned()]);
+
+    let spec = BackgroundRunSpec {
+        program,
+        args,
+        log_path: log_path.clone(),
+    };
+
+    let exit_slot = match ctx.spawner.spawn(&spec) {
+        Ok(slot) => slot,
+        Err(err) => {
+            let _ = fs::remove_file(&log_path);
+            return Err(err);
+        }
+    };
+
+    Ok((log_path, exit_slot))
+}
+
+fn retry_job(app: &mut App, ctx: &DispatchContext<'_>, job: &JobId) -> Result<()> {
+    refresh_views_and_launches(app, ctx.store, ctx.tracker);
+
+    let row = ctx.store.job(job)?.ok_or_else(|| {
+        MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "el job '{job}' no existe en el perfil '{}'",
+                ctx.loaded.profile.name
+            ),
+        )
+    })?;
+
+    if row.status != JobStatus::Blocked {
+        return Err(MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!("el job '{job}' no está bloqueado (estado: {})", row.status),
+        ));
+    }
+
+    let project = &row.project;
+    let (tab_has_live_ask, baseline_seq) = app
+        .tabs
+        .iter()
+        .find(|t| &t.config.id == project)
+        .map_or((false, 0), |t| (t.view.has_live_ask(), t.view.last_seq));
+
+    if row.workflow == "ask" {
+        let store_has_live_ask = ctx.store.has_live_workflow(project, "ask")?;
+        if tab_has_live_ask || store_has_live_ask {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                format!("ya hay un pedido corriendo en {project}"),
+            ));
+        }
+    }
+
+    match lookup_job_ref(ctx.paths, job)? {
+        Some(resolved) => {
+            if resolved.request_file_missing
+                || (row.workflow == "ask" && resolved.request_file.is_none())
+            {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    REQUEST_GONE_MSG,
+                ));
+            }
+        }
+        None => {
+            if row.workflow == "ask" {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    REQUEST_GONE_MSG,
+                ));
+            }
+        }
+    }
+
+    let ts_ms = now_ms();
+    let (log_path, exit_slot) = spawn_retry_background(ctx, project, job, ts_ms)?;
+
+    app.mark_launch_pending(project.clone());
+    ctx.tracker
+        .record(project.clone(), log_path, baseline_seq, exit_slot);
+
+    app.set_status_notice("job reintentado");
+    if let Some(tab) = app.tabs.iter_mut().find(|t| &t.config.id == project) {
+        tab.view.push_log_line(format!("reintentando {job}"));
+    } else if let Some(tab) = app.tabs.get_mut(app.active) {
+        tab.view.push_log_line(format!("reintentando {job}"));
+    }
+    Ok(())
+}
+
+fn find_project_for_job(app: &App, store: &Store, job: &JobId) -> Option<ProjectId> {
+    if let Ok(Some(row)) = store.job(job) {
+        return Some(row.project);
+    }
+    app.tabs
+        .iter()
+        .find(|t| t.view.workflow.as_ref().and_then(|w| w.job_id.as_ref()) == Some(job))
+        .or_else(|| app.active_tab())
+        .map(|t| t.config.id.clone())
 }
 
 fn push_active_warn(app: &mut App, err: &MaestroError) {

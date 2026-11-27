@@ -471,7 +471,8 @@ steps:
         &e.event,
         Event::StepFinished {
             outcome: Outcome::Success,
-            exit_code: Some(0)
+            exit_code: Some(0),
+            detail: None,
         }
     )));
 }
@@ -1303,4 +1304,148 @@ steps:
     assert_eq!(report.status, JobStatus::Blocked);
     assert_eq!(report.code, Some(ErrorCode::StoreError));
     assert_eq!(shell.spawn_count(), 0);
+}
+
+#[tokio::test]
+async fn step_finished_sanitizes_error_detail_and_ntfy_never_includes_free_text() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let yaml = r#"
+name: budget-detail-test
+profile: personal
+steps:
+  - id: plan
+    role: spec
+    out: plan.md
+"#;
+    let plan = parse_inline_plan(yaml, &repo);
+    let shell = Arc::new(FakeExecutor::from_lines(vec![], 0));
+
+    // 1. Turns budget exceeded with multiline/control chars in error_detail.
+    let mut turns_fail = fail_role_report(ErrorCode::BudgetExceeded, vec![]);
+    turns_fail.result.error_detail =
+        Some("step exceeded turns budget: 11 > 10\n\x07AGENT_SECRET_LINE".to_owned());
+    let roles1 = Arc::new(FakeRoleBackend::new(vec![turns_fail]));
+    let (deps1, sink1, _, _, notifier1) = make_deps(shell.clone(), roles1);
+
+    let r1 = run_job(
+        plan.clone(),
+        test_env(&repo, "j-det-1"),
+        deps1,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(r1.status, JobStatus::Blocked);
+    assert_eq!(r1.code, Some(ErrorCode::BudgetExceeded));
+
+    let sf1 = sink1
+        .events()
+        .into_iter()
+        .find_map(|e| match e.event {
+            Event::StepFinished {
+                outcome: Outcome::Failure(ErrorCode::BudgetExceeded),
+                detail,
+                ..
+            } => detail,
+            _ => None,
+        })
+        .expect("StepFinished detail expected");
+    assert_eq!(sf1, "step exceeded turns budget: 11 > 10");
+    for ev in sink1.events() {
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !json.contains("AGENT_SECRET_LINE"),
+            "event log must never persist trailing free agent text: {json}"
+        );
+    }
+
+    let sent1 = notifier1.sent();
+    assert_eq!(sent1.len(), 1);
+    assert_eq!(sent1[0].kind, NotifyKind::JobBlocked);
+    assert_eq!(
+        sent1[0].reason.as_deref(),
+        Some("presupuesto excedido (turnos 11 > 10)")
+    );
+    assert!(
+        !sent1[0]
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("AGENT_SECRET_LINE"),
+        "ntfy reason must never contain free agent text"
+    );
+
+    // 2. Unknown error with free agent text (> 200 chars): free text is NEVER persisted in
+    // StepFinished.detail (stored as None), and ntfy reason contains only lowercased ErrorCode.
+    let mut unknown_fail = fail_role_report(ErrorCode::Unknown, vec![]);
+    unknown_fail.result.error_detail = Some(format!("SECRET_FREE_TEXT_{}", "x".repeat(250)));
+    let roles2 = Arc::new(FakeRoleBackend::new(vec![unknown_fail]));
+    let (deps2, sink2, _, _, notifier2) = make_deps(shell.clone(), roles2);
+
+    let r2 = run_job(
+        plan.clone(),
+        test_env(&repo, "j-det-2"),
+        deps2,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(r2.status, JobStatus::Blocked);
+    let sf2 = sink2
+        .events()
+        .into_iter()
+        .find(|e| {
+            matches!(
+                e.event,
+                Event::StepFinished {
+                    outcome: Outcome::Failure(ErrorCode::Unknown),
+                    ..
+                }
+            )
+        })
+        .expect("StepFinished event expected");
+    assert!(
+        matches!(sf2.event, Event::StepFinished { detail: None, .. }),
+        "free agent text must not be persisted in StepFinished.detail, got: {:?}",
+        sf2.event
+    );
+    for ev in sink2.events() {
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !json.contains("SECRET_FREE_TEXT_"),
+            "event log must never persist free agent text: {json}"
+        );
+    }
+
+    let sent2 = notifier2.sent();
+    assert_eq!(sent2.len(), 1);
+    assert_eq!(sent2[0].reason.as_deref(), Some("unknown"));
+
+    // 3. PolicyDenied with adapter stderr / command path must also persist detail = None.
+    let mut policy_fail = fail_role_report(ErrorCode::PolicyDenied, vec![]);
+    policy_fail.result.error_detail =
+        Some("claude permission denied: Bash(cat /etc/secret)".to_owned());
+    let roles3 = Arc::new(FakeRoleBackend::new(vec![policy_fail]));
+    let (deps3, sink3, _, _, notifier3) = make_deps(shell, roles3);
+
+    let r3 = run_job(
+        plan,
+        test_env(&repo, "j-det-3"),
+        deps3,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(r3.status, JobStatus::Blocked);
+    for ev in sink3.events() {
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !json.contains("/etc/secret"),
+            "event log must never persist adapter stderr/paths: {json}"
+        );
+    }
+    assert_eq!(
+        notifier3.sent()[0].reason.as_deref(),
+        Some("permiso denegado")
+    );
 }

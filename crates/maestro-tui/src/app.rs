@@ -464,6 +464,12 @@ impl App {
             self.modal = Some(ModalState::Help);
             return;
         }
+        if key.code == KeyCode::Char('R')
+            && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+        {
+            self.trigger_retry_blocked_job();
+            return;
+        }
         if key.modifiers != KeyModifiers::NONE {
             return;
         }
@@ -536,6 +542,33 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn trigger_retry_blocked_job(&mut self) {
+        let now = Instant::now();
+        self.prune_expired_launches(now);
+        let target = self.active_tab().and_then(|tab| {
+            let wf = tab.view.workflow.as_ref()?;
+            if wf.status != JobStatus::Blocked {
+                return None;
+            }
+            let job = wf.job_id.clone()?;
+            Some((
+                tab.config.id.clone(),
+                wf.name == "ask",
+                tab.view.has_live_ask(),
+                job,
+            ))
+        });
+        let Some((project, is_ask, has_live_ask, job)) = target else {
+            return;
+        };
+        if (is_ask && has_live_ask) || self.has_pending_launch_at(&project, now) {
+            self.status_notice = Some(format!("ya hay un pedido corriendo en {project}"));
+            return;
+        }
+        self.mark_launch_pending_at(project, now);
+        self.pending_commands.push(UiCommand::RetryJob { job });
     }
 
     pub fn handle_modal_key(&mut self, key: KeyEvent) {

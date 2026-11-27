@@ -453,3 +453,168 @@ fn approval_command_summary_kept_in_approvals_table_and_redacted_in_events() {
         );
     }
 }
+
+#[test]
+fn step_finished_store_strips_free_text_and_keeps_structured_budget_detail() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("maestro.sqlite");
+    let store = Store::open(&db_path, Profile::Work).unwrap();
+    let p = proj("app-link");
+    let j_free = job("job-free-text");
+    let j_turns = job("job-turns");
+    let st = step("plan");
+
+    store.create_job(&p, &j_free, "ask").unwrap();
+    store
+        .append(EventEnvelope {
+            seq: None,
+            ts_ms: now_ms(),
+            profile: Profile::Work,
+            project: p.clone(),
+            job: Some(j_free.clone()),
+            step: Some(st.clone()),
+            event: Event::StepFinished {
+                outcome: maestro_core::Outcome::Failure(ErrorCode::PolicyDenied),
+                exit_code: Some(1),
+                detail: Some("claude permission denied: Bash(cat /etc/secret)".to_owned()),
+            },
+        })
+        .unwrap();
+
+    store.create_job(&p, &j_turns, "ask").unwrap();
+    store
+        .append(EventEnvelope {
+            seq: None,
+            ts_ms: now_ms(),
+            profile: Profile::Work,
+            project: p.clone(),
+            job: Some(j_turns.clone()),
+            step: Some(st),
+            event: Event::StepFinished {
+                outcome: maestro_core::Outcome::Failure(ErrorCode::BudgetExceeded),
+                exit_code: Some(1),
+                detail: Some("step exceeded turns budget: 11 > 10\nTRAILING_SECRET".to_owned()),
+            },
+        })
+        .unwrap();
+
+    assert_eq!(
+        store.last_step_failure(&j_free).unwrap(),
+        Some((ErrorCode::PolicyDenied, None))
+    );
+    assert_eq!(
+        store.last_step_failure(&j_turns).unwrap(),
+        Some((
+            ErrorCode::BudgetExceeded,
+            Some("step exceeded turns budget: 11 > 10".to_owned())
+        ))
+    );
+
+    drop(store);
+    let conn = Connection::open(&db_path).unwrap();
+    let mut stmt = conn.prepare("SELECT payload FROM events").unwrap();
+    let payloads: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    for payload in &payloads {
+        assert!(!payload.contains("/etc/secret"), "secret leaked: {payload}");
+        assert!(
+            !payload.contains("TRAILING_SECRET"),
+            "trailing secret leaked: {payload}"
+        );
+    }
+}
+
+#[test]
+fn atomic_job_creation_enforces_live_workflow_without_limit_and_cancels_retry_source() {
+    let store = Store::open_in_memory(Profile::Personal).unwrap();
+    let p = proj("alpha");
+
+    // Insert a live `ask` job followed by 60 terminal `ask` jobs (> LIMIT 50).
+    let live_old = job("j20261127-000001-live");
+    store
+        .create_job_with_runner(&p, &live_old, "ask", 100)
+        .unwrap();
+    for i in 0..60 {
+        let j = job(&format!("j20261127-010000-{i:04x}"));
+        store.create_job(&p, &j, "ask").unwrap();
+        store
+            .append(env(
+                Profile::Personal,
+                &p,
+                Some(&j),
+                Event::JobStatusChanged {
+                    from: JobStatus::Queued,
+                    to: JobStatus::Running,
+                },
+            ))
+            .unwrap();
+        store
+            .append(env(
+                Profile::Personal,
+                &p,
+                Some(&j),
+                Event::JobStatusChanged {
+                    from: JobStatus::Running,
+                    to: JobStatus::Done,
+                },
+            ))
+            .unwrap();
+    }
+
+    assert!(store.has_live_workflow(&p, "ask").unwrap());
+    let candidate = job("j20261127-020000-cand");
+    let err = store
+        .create_job_with_runner_atomic(&p, &candidate, "ask", 200, true, None)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::PolicyDenied);
+    assert!(store.job(&candidate).unwrap().is_none());
+
+    // Finish the old live job, create a blocked job, and atomically retry it.
+    store
+        .append(env(
+            Profile::Personal,
+            &p,
+            Some(&live_old),
+            Event::JobStatusChanged {
+                from: JobStatus::Queued,
+                to: JobStatus::Running,
+            },
+        ))
+        .unwrap();
+    store
+        .append(env(
+            Profile::Personal,
+            &p,
+            Some(&live_old),
+            Event::JobStatusChanged {
+                from: JobStatus::Running,
+                to: JobStatus::Blocked,
+            },
+        ))
+        .unwrap();
+    assert!(!store.has_live_workflow(&p, "ask").unwrap());
+
+    let retry1 = job("j20261127-020001-ret1");
+    store
+        .create_job_with_runner_atomic(&p, &retry1, "ask", 201, true, Some(&live_old))
+        .unwrap();
+    assert_eq!(
+        store.job(&live_old).unwrap().unwrap().status,
+        JobStatus::Cancelled
+    );
+    assert_eq!(
+        store.job(&retry1).unwrap().unwrap().status,
+        JobStatus::Queued
+    );
+
+    // Second retry of `live_old` fails atomically even with single_live_for_workflow = false.
+    let retry2 = job("j20261127-020002-ret2");
+    let err2 = store
+        .create_job_with_runner_atomic(&p, &retry2, "ask", 202, false, Some(&live_old))
+        .unwrap_err();
+    assert_eq!(err2.code, ErrorCode::ConfigInvalid);
+    assert!(store.job(&retry2).unwrap().is_none());
+}

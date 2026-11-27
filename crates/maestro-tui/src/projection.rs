@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use maestro_core::{
-    AgentKind, Event, EventEnvelope, JobId, JobStatus, NotifyKind, ProjectId, QuotaSnapshot,
-    SkipReason, StepId, StepStatus, ThemeIcons, TokenUsage,
+    block_reason_es, AgentKind, ErrorCode, Event, EventEnvelope, JobId, JobStatus, NotifyKind,
+    Outcome, ProjectId, QuotaSnapshot, SkipReason, StepId, StepStatus, ThemeIcons, TokenUsage,
 };
 
 const MAX_LOG_LINES: usize = 200;
@@ -26,6 +26,7 @@ pub struct WorkflowRow {
     pub name: String,
     pub status: JobStatus,
     pub current_step: Option<StepId>,
+    pub block_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +126,7 @@ pub struct ProjectView {
     latest_job_status: Option<JobStatus>,
     has_failure: bool,
     pending_denied_tools: BTreeMap<Option<StepId>, Vec<String>>,
+    pending_block_reason: Option<String>,
 }
 
 impl PartialEq for ProjectView {
@@ -143,6 +145,7 @@ impl PartialEq for ProjectView {
             && self.latest_job_status == other.latest_job_status
             && self.has_failure == other.has_failure
             && self.pending_denied_tools == other.pending_denied_tools
+            && self.pending_block_reason == other.pending_block_reason
     }
 }
 
@@ -164,6 +167,7 @@ impl Default for ProjectView {
             latest_job_status: None,
             has_failure: false,
             pending_denied_tools: BTreeMap::new(),
+            pending_block_reason: None,
         }
     }
 }
@@ -261,10 +265,12 @@ impl ProjectView {
                     name: workflow.clone(),
                     status: JobStatus::Queued,
                     current_step: None,
+                    block_reason: None,
                 });
                 self.steps.clear();
                 self.artifacts.clear();
                 self.pending_denied_tools.clear();
+                self.pending_block_reason = None;
                 self.latest_job_status = Some(JobStatus::Queued);
                 self.has_failure = false;
                 self.tokens.step_tokens = 0;
@@ -272,20 +278,42 @@ impl ProjectView {
                 self.tokens.last_token_step = None;
             }
             Event::JobStatusChanged { from: _, to } => {
-                if let Some(wf) = &mut self.workflow {
-                    wf.status = *to;
-                }
-                self.latest_job_status = Some(*to);
-                if *to == JobStatus::Blocked {
-                    self.has_failure = true;
-                }
-                if matches!(
-                    to,
-                    JobStatus::Done | JobStatus::Blocked | JobStatus::Cancelled
-                ) {
-                    for agent in &mut self.agents {
-                        if agent.status == JobStatus::Running {
-                            agent.status = *to;
+                let matches_current = match &self.workflow {
+                    Some(wf) => env.job.is_none() || wf.job_id == env.job,
+                    None => true,
+                };
+                if matches_current {
+                    if let Some(wf) = &mut self.workflow {
+                        wf.status = *to;
+                        if *to != JobStatus::Blocked {
+                            wf.block_reason = None;
+                        }
+                    }
+                    self.latest_job_status = Some(*to);
+                    if *to == JobStatus::Blocked {
+                        self.has_failure = true;
+                        let reason = self
+                            .workflow
+                            .as_ref()
+                            .and_then(|wf| wf.block_reason.clone())
+                            .or_else(|| self.pending_block_reason.clone());
+                        if let Some(reason) = reason {
+                            let line = format!("bloqueado: {reason}");
+                            if self.log.back().map(String::as_str) != Some(line.as_str()) {
+                                self.push_log_line(line);
+                            }
+                        }
+                    } else {
+                        self.pending_block_reason = None;
+                    }
+                    if matches!(
+                        to,
+                        JobStatus::Done | JobStatus::Blocked | JobStatus::Cancelled
+                    ) {
+                        for agent in &mut self.agents {
+                            if agent.status == JobStatus::Running {
+                                agent.status = *to;
+                            }
                         }
                     }
                 }
@@ -453,6 +481,10 @@ impl ProjectView {
                     row.agent = Some(*to);
                     row.model = Some(to_model.clone());
                 }
+                self.pending_block_reason = None;
+                if let Some(wf) = &mut self.workflow {
+                    wf.block_reason = None;
+                }
             }
             Event::ApprovalRequested { id, summary } => {
                 let denied = self.pending_denied_tools.remove(&env.step);
@@ -499,11 +531,31 @@ impl ProjectView {
             Event::StepFinished {
                 outcome,
                 exit_code: _,
-            } => {
-                if !outcome.is_success() {
-                    self.has_failure = true;
+                detail,
+            } => match outcome {
+                Outcome::Success => {
+                    self.pending_block_reason = None;
+                    if let Some(wf) = &mut self.workflow {
+                        if env.job.is_none() || wf.job_id == env.job {
+                            wf.block_reason = None;
+                        }
+                    }
                 }
-            }
+                Outcome::Failure(code) => {
+                    self.has_failure = true;
+                    if *code != ErrorCode::Cancelled {
+                        let reason = block_reason_es(*code, detail.as_deref());
+                        if let Some(wf) = &mut self.workflow {
+                            if env.job.is_none() || wf.job_id == env.job {
+                                wf.block_reason = Some(reason.clone());
+                                self.pending_block_reason = Some(reason);
+                            }
+                        } else {
+                            self.pending_block_reason = Some(reason);
+                        }
+                    }
+                }
+            },
             Event::Warning { code, message } => {
                 self.push_log_line(format!("WARN {code}: {message}"));
             }

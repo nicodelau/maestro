@@ -1,8 +1,14 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maestro_core::{
-    AgentKind, Event, EventEnvelope, JobId, JobStatus, Outcome, Profile, ProjectId, StepId,
-    TokenUsage,
+    AgentKind, ErrorCode, Event, EventEnvelope, JobId, JobStatus, Outcome, Profile, ProjectConfig,
+    ProjectId, StepId, TokenUsage,
 };
-use maestro_tui::{demo, PickerItem, ProjectPicker, ProjectView, TabBadge};
+use maestro_tui::{
+    demo, App, Keymap, ModalState, PickerItem, ProjectPicker, ProjectView, ResolvedTheme, Session,
+    TabBadge, UiCommand,
+};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
 
 #[test]
 fn projection_folds_events_of_one_project_only() {
@@ -47,6 +53,7 @@ fn projection_badges_running_approvals_failed_done_idle() {
         event: Event::StepFinished {
             outcome: Outcome::Failure(maestro_core::ErrorCode::Unknown),
             exit_code: Some(1),
+            detail: None,
         },
     });
     events.push(EventEnvelope {
@@ -160,6 +167,7 @@ fn projection_resets_failure_and_job_tokens_on_new_job() {
             event: Event::StepFinished {
                 outcome: Outcome::Failure(maestro_core::ErrorCode::Unknown),
                 exit_code: Some(1),
+                detail: None,
             },
         },
         EventEnvelope {
@@ -215,6 +223,7 @@ fn projection_resets_failure_and_job_tokens_on_new_job() {
             event: Event::StepFinished {
                 outcome: Outcome::Success,
                 exit_code: Some(0),
+                detail: None,
             },
         },
         EventEnvelope {
@@ -246,4 +255,300 @@ fn projection_resets_failure_and_job_tokens_on_new_job() {
     let mut combined = batch1;
     combined.extend(batch2);
     assert_eq!(incremental, ProjectView::fold(&project, &combined));
+}
+
+fn render_text(app: &App) -> String {
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn test_project_cfg(id: &str) -> ProjectConfig {
+    let yaml =
+        format!("id: {id}\nname: {id}\nprofile: work\nrepo: ~/Projects/{id}\nworkflows: [ask]\n");
+    ProjectConfig::from_yaml(&yaml).unwrap()
+}
+
+#[test]
+fn step_finished_failure_pushes_log_and_shows_block_reason_in_workflow_panel() {
+    let project = ProjectId::new("app-link").unwrap();
+    let job = JobId::new("j20261127-100000-abcd").unwrap();
+    let step = StepId::new("plan").unwrap();
+    let detail = Some("step exceeded turns budget: 11 > 10".to_owned());
+
+    let events = vec![
+        EventEnvelope {
+            seq: Some(1),
+            ts_ms: 1_000,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: None,
+            event: Event::JobCreated {
+                workflow: "ask".to_owned(),
+            },
+        },
+        EventEnvelope {
+            seq: Some(2),
+            ts_ms: 2_000,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: Some(step.clone()),
+            event: Event::StepFinished {
+                outcome: Outcome::Failure(ErrorCode::BudgetExceeded),
+                exit_code: Some(1),
+                detail: detail.clone(),
+            },
+        },
+        EventEnvelope {
+            seq: Some(3),
+            ts_ms: 2_001,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: Some(step),
+            event: Event::StepFinished {
+                outcome: Outcome::Failure(ErrorCode::BudgetExceeded),
+                exit_code: Some(1),
+                detail,
+            },
+        },
+        EventEnvelope {
+            seq: Some(4),
+            ts_ms: 3_000,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Running,
+                to: JobStatus::Blocked,
+            },
+        },
+    ];
+
+    let view = ProjectView::fold(&project, &events);
+    let expected_reason = "presupuesto excedido (turnos 11 > 10)";
+    assert_eq!(
+        view.workflow
+            .as_ref()
+            .and_then(|w| w.block_reason.as_deref()),
+        Some(expected_reason)
+    );
+    let log_lines: Vec<&str> = view.log.iter().map(String::as_str).collect();
+    assert_eq!(
+        log_lines,
+        vec!["bloqueado: presupuesto excedido (turnos 11 > 10)"],
+        "consecutive duplicate failure StepFinished must not double-log"
+    );
+
+    let cfg = test_project_cfg("app-link");
+    let session = Session::default_for(Profile::Work, std::slice::from_ref(&project));
+    let theme = ResolvedTheme::for_profile_default(Profile::Work).raw;
+    let mut app = App::new(
+        Profile::Work,
+        theme,
+        session,
+        vec![(cfg, ProjectView::for_project(project.clone()))],
+    );
+    app.apply_events(&project, &events);
+
+    let text = render_text(&app);
+    assert!(
+        text.contains("bloqueado: presupuesto excedido (turnos 11 > 10)"),
+        "LOG panel must show block reason, got:\n{text}"
+    );
+    assert!(
+        text.contains("blocked · presupuesto excedido (turnos 11 > 10)"),
+        "WORKFLOW panel must show blocked status + reason, got:\n{text}"
+    );
+}
+
+#[test]
+fn key_r_retries_blocked_job_enforces_one_live_ask_and_help_lists_r() {
+    let project = ProjectId::new("app-link").unwrap();
+    let job = JobId::new("j20261127-100000-abcd").unwrap();
+    let step = StepId::new("plan").unwrap();
+    let events = vec![
+        EventEnvelope {
+            seq: Some(1),
+            ts_ms: 1_000,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: None,
+            event: Event::JobCreated {
+                workflow: "ask".to_owned(),
+            },
+        },
+        EventEnvelope {
+            seq: Some(2),
+            ts_ms: 2_000,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: Some(step),
+            event: Event::StepFinished {
+                outcome: Outcome::Failure(ErrorCode::BudgetExceeded),
+                exit_code: Some(1),
+                detail: Some("step exceeded turns budget: 11 > 10".to_owned()),
+            },
+        },
+        EventEnvelope {
+            seq: Some(3),
+            ts_ms: 3_000,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Running,
+                to: JobStatus::Blocked,
+            },
+        },
+    ];
+
+    let cfg = test_project_cfg("app-link");
+    let session = Session::default_for(Profile::Work, std::slice::from_ref(&project));
+    let theme = ResolvedTheme::for_profile_default(Profile::Work).raw;
+    let mut app = App::new(
+        Profile::Work,
+        theme,
+        session,
+        vec![(cfg, ProjectView::for_project(project.clone()))],
+    );
+    app.apply_events(&project, &events);
+
+    let mut km = Keymap::default();
+    app.handle_key(
+        &mut km,
+        KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT),
+    );
+    assert_eq!(
+        app.take_commands(),
+        vec![UiCommand::RetryJob { job: job.clone() }]
+    );
+
+    // Pressing R again while launch is pending enforces the one-live-ask guard.
+    app.handle_key(
+        &mut km,
+        KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE),
+    );
+    assert!(app.take_commands().is_empty());
+    assert!(
+        app.status_notice
+            .as_deref()
+            .is_some_and(|m| m.contains("ya hay un pedido corriendo")),
+        "expected duplicate-launch notice, got: {:?}",
+        app.status_notice
+    );
+
+    // Help modal ('?') lists R.
+    app.handle_key(
+        &mut km,
+        KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT),
+    );
+    assert!(matches!(app.modal, Some(ModalState::Help)));
+    let help = render_text(&app);
+    assert!(
+        help.contains("R             reintentar job bloqueado"),
+        "help modal must list R, got:\n{help}"
+    );
+}
+
+#[test]
+fn failed_step_followed_by_fallback_or_retry_success_does_not_log_blocked() {
+    let project = ProjectId::new("app-link").unwrap();
+    let job = JobId::new("j20261127-110000-fb01").unwrap();
+    let step = StepId::new("plan").unwrap();
+
+    let events = vec![
+        EventEnvelope {
+            seq: Some(1),
+            ts_ms: 1_000,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: None,
+            event: Event::JobCreated {
+                workflow: "ask".to_owned(),
+            },
+        },
+        EventEnvelope {
+            seq: Some(2),
+            ts_ms: 1_500,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Queued,
+                to: JobStatus::Running,
+            },
+        },
+        EventEnvelope {
+            seq: Some(3),
+            ts_ms: 2_000,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: Some(step.clone()),
+            event: Event::StepFinished {
+                outcome: Outcome::Failure(ErrorCode::QuotaExhausted),
+                exit_code: Some(1),
+                detail: None,
+            },
+        },
+        EventEnvelope {
+            seq: Some(4),
+            ts_ms: 2_100,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: Some(step.clone()),
+            event: Event::FallbackTriggered {
+                from: AgentKind::Claude,
+                from_model: "opus".to_owned(),
+                to: AgentKind::Agy,
+                to_model: "neon".to_owned(),
+                code: ErrorCode::QuotaExhausted,
+            },
+        },
+        EventEnvelope {
+            seq: Some(5),
+            ts_ms: 3_000,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job),
+            step: Some(step),
+            event: Event::StepFinished {
+                outcome: Outcome::Success,
+                exit_code: Some(0),
+                detail: None,
+            },
+        },
+    ];
+
+    let view = ProjectView::fold(&project, &events);
+    assert!(
+        view.log.is_empty(),
+        "fallback/retried step failure must not log 'bloqueado: ...', got: {:?}",
+        view.log
+    );
+    assert_eq!(
+        view.workflow
+            .as_ref()
+            .and_then(|w| w.block_reason.as_deref()),
+        None
+    );
 }

@@ -786,3 +786,68 @@ async fn budget_single_countable_tokens_rule() {
     assert!(mid.budget_exceeded);
     assert_eq!(exec_mid.terminated_count(), 1);
 }
+
+#[tokio::test]
+async fn d4_incident_27_11_high_cache_read_passes_tokens_and_blocks_on_turns_with_detail() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
+
+    // Exact 27/11 incident totals across events:
+    // total = 568157, cache_read = 509744 -> countable = 58413 < 60000, num_turns = 11 > 10.
+    let claude_stream = vec![
+        r#"{"type":"system","subtype":"init","session_id":"s-inc","model":"opus","permissionMode":"default","apiKeySource":"none"}"#.to_owned(),
+        r#"{"type":"assistant","message":{"id":"msg_1","model":"opus","role":"assistant","content":[{"type":"text","text":"step 1"}],"usage":{"input_tokens":1000,"output_tokens":2000,"cache_creation_input_tokens":30000,"cache_read_input_tokens":200000}},"session_id":"s-inc"}"#.to_owned(),
+        r#"{"type":"assistant","message":{"id":"msg_2","model":"opus","role":"assistant","content":[{"type":"text","text":"step 2"}],"usage":{"input_tokens":1413,"output_tokens":4000,"cache_creation_input_tokens":20000,"cache_read_input_tokens":309744}},"session_id":"s-inc"}"#.to_owned(),
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":11,"session_id":"s-inc","result":"done","usage":{"input_tokens":2413,"output_tokens":6000,"cache_creation_input_tokens":50000,"cache_read_input_tokens":509744},"permission_denials":[]}"#.to_owned(),
+    ];
+
+    let exec = Arc::new(FakeExecutor::from_lines(claude_stream, 0));
+    let sup = make_supervisor(exec.clone(), store.clone(), dir.path());
+    let project = ProjectId::new("proj-inc").unwrap();
+    let report = sup
+        .run_step_with(
+            StepRun {
+                project: project.clone(),
+                job: JobId::new("job-inc-2711").unwrap(),
+                step: StepId::new("plan").unwrap(),
+                adapter: Arc::new(ClaudeAdapter),
+                prompt: "plan".to_owned(),
+                model_slug: "opus".to_owned(),
+                resume: None,
+                mcp_servers: vec![],
+                timeout: Duration::from_secs(30),
+                cwd: dir.path().to_path_buf(),
+            },
+            LlmPolicy {
+                max_turns: Some(10),
+                budget_tokens: Some(60_000),
+                budget_turns: Some(10),
+                ..LlmPolicy::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(report.result.usage.total, 568_157);
+    assert_eq!(report.result.usage.cache_read, 509_744);
+    assert_eq!(countable_tokens(&report.result.usage), 58_413);
+    assert_eq!(
+        report.result.outcome,
+        Outcome::Failure(ErrorCode::BudgetExceeded)
+    );
+    assert_eq!(
+        report.result.error_detail.as_deref(),
+        Some("step exceeded turns budget: 11 > 10")
+    );
+    assert_eq!(exec.terminated_count(), 0);
+
+    let events = store.events_for_project(&project, 0, 200).unwrap();
+    assert!(events.iter().any(|env| matches!(
+        &env.event,
+        Event::StepFinished {
+            outcome: Outcome::Failure(ErrorCode::BudgetExceeded),
+            detail: Some(d),
+            ..
+        } if d == "step exceeded turns budget: 11 > 10"
+    )));
+}
