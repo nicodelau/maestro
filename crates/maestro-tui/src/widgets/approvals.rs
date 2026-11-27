@@ -1,10 +1,11 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::TabEntry;
+use crate::preview::strip_ansi;
 use crate::theme::ResolvedTheme;
 
 pub fn render_approvals(
@@ -31,6 +32,7 @@ pub fn render_approvals(
     });
 
     let line = if let Some((_idx, tab, apr)) = active_approval {
+        let clean_summary = strip_ansi(&apr.summary);
         Line::from(vec![
             Span::styled(
                 format!(
@@ -41,10 +43,11 @@ pub fn render_approvals(
                 ),
                 Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!("{}  [a]probar [r]echazar", apr.summary)),
+            Span::raw(format!("{clean_summary}  [a]probar [r]echazar")),
         ])
     } else if let Some((idx, tab, apr)) = bg_approval {
         let tab_num = idx + 1;
+        let clean_summary = strip_ansi(&apr.summary);
         Line::from(vec![
             Span::styled(
                 format!(
@@ -53,7 +56,7 @@ pub fn render_approvals(
                 ),
                 Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!("{}  [Ctrl-a {tab_num}] para ir", apr.summary)),
+            Span::raw(format!("{clean_summary}  [Ctrl-a {tab_num}] para ir")),
         ])
     } else {
         Line::from(Span::styled(
@@ -62,7 +65,10 @@ pub fn render_approvals(
         ))
     };
 
-    f.render_widget(Paragraph::new(line).block(block), area);
+    f.render_widget(
+        Paragraph::new(line).wrap(Wrap { trim: false }).block(block),
+        area,
+    );
 }
 
 pub fn render_approvals_live(
@@ -89,29 +95,39 @@ pub fn render_approvals_live(
 
     if let Some((idx, tab, apr)) = active_approval {
         let total = tab.view.approvals.len();
+        let clean_summary = strip_ansi(&apr.summary);
+        let prefix = format!(
+            " {} {} [{}/{}] ",
+            theme.icons.approval,
+            tab.config.name,
+            idx + 1,
+            total
+        );
+        let body = format!("{}: {}  [a]probar [r]echazar", apr.id, clean_summary);
+        let avail_w = usize::from(area.width.max(1));
+        let mut used_lines = (prefix.chars().count() + body.chars().count())
+            .div_ceil(avail_w)
+            .max(1);
+
         let mut lines = vec![Line::from(vec![
             Span::styled(
-                format!(
-                    " {} {} [{}/{}] ",
-                    theme.icons.approval,
-                    tab.config.name,
-                    idx + 1,
-                    total
-                ),
+                prefix,
                 Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!("{}: {}  [a]probar [r]echazar", apr.id, apr.summary)),
+            Span::raw(body),
         ])];
 
         if !apr.denied_tools.is_empty() {
+            let denied = format!("   tools denegados: {}", apr.denied_tools.join(", "));
+            used_lines += denied.chars().count().div_ceil(avail_w).max(1);
             lines.push(Line::from(Span::styled(
-                format!("   tools denegados: {}", apr.denied_tools.join(", ")),
+                denied,
                 Style::default().fg(theme.err),
             )));
         }
 
         let inner_lines = usize::from(area.height.saturating_sub(1));
-        let remaining = inner_lines.saturating_sub(lines.len());
+        let remaining = inner_lines.saturating_sub(used_lines);
         if remaining > 0 {
             if let (Some(prov), Some(job_id)) = (
                 preview,
@@ -132,7 +148,12 @@ pub fn render_approvals_live(
             }
         }
 
-        f.render_widget(Paragraph::new(lines).block(block), area);
+        f.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(block),
+            area,
+        );
         return;
     }
 

@@ -35,12 +35,14 @@ pub fn render_outer_frame(
 
 pub fn render_footer(f: &mut Frame, area: Rect, zoom: bool, theme: &ResolvedTheme) {
     let zoom_label = if zoom { "unzoom" } else { "zoom" };
+    let rest = if area.width >= 90 {
+        format!("1-9:tab n/p Tab w:picker c:nuevo z:{zoom_label} x:close q:quit · i:pedido ?:ayuda")
+    } else {
+        format!("1-9 n/p w c z:{zoom_label} x q · i:pedido ?:ayuda")
+    };
     let line = Line::from(vec![
         Span::styled(" [Ctrl-a] ", Style::default().fg(theme.accent)),
-        Span::styled(
-            format!("1-9:tab  n/p:next/prev  Tab:last  w:picker  z:{zoom_label}  x:close  q:quit"),
-            Style::default().fg(theme.muted),
-        ),
+        Span::styled(rest, Style::default().fg(theme.muted)),
     ]);
     f.render_widget(Paragraph::new(line), area);
 }

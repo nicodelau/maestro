@@ -11,20 +11,10 @@ use maestro_tui::{
 use tempfile::tempdir;
 
 fn make_project(id: &str, profile: Profile) -> ProjectConfig {
-    ProjectConfig {
-        id: ProjectId::new(id).unwrap(),
-        name: id.to_owned(),
-        profile,
-        repo: format!("~/Projects/{id}"),
-        default_branch: "main".to_owned(),
-        workflows: vec!["hello-e2e".to_owned()],
-        router: None,
-        mcp: vec![],
-        budget: None,
-        layout: "default".to_owned(),
-        memory: None,
-        notify: None,
-    }
+    let yaml = format!(
+        "id: {id}\nname: {id}\nprofile: {profile}\nrepo: ~/Projects/{id}\nworkflows: [hello-e2e]\n"
+    );
+    ProjectConfig::from_yaml(&yaml).unwrap()
 }
 
 fn make_env(

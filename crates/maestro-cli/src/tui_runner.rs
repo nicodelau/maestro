@@ -1,6 +1,13 @@
 use std::collections::BTreeMap;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,18 +22,128 @@ use maestro_core::{
 };
 use maestro_store::Store;
 use maestro_tui::{
-    demo, load_session, save_session, Action, App, Keymap, ProjectView, RepoArtifactPreview,
-    Session, UiCommand,
+    demo, load_session, save_session, Action, App, Keymap, ModalState, ProjectView,
+    RepoArtifactPreview, Session, UiCommand,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 use crate::config_loader::{self, LoadedProfile};
 use crate::paths::ConfigPaths;
+use crate::project_cmd;
 
 const EVENT_QUERY_LIMIT: usize = 500;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STALE_AFTER_MS: i64 = 30_000;
+
+/// Specification of a detached background `maestro run ask` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundRunSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub log_path: PathBuf,
+}
+
+/// Injectable launcher for detached background runs so tests never spawn real processes.
+pub trait BackgroundSpawner: Send + Sync {
+    fn spawn(&self, spec: &BackgroundRunSpec) -> Result<()>;
+}
+
+/// Production spawner that launches `maestro run ask` in its own session (`setsid`),
+/// with null stdin, stdout/stderr redirected to the profile logs directory (`0700`/`0600`),
+/// and a reaper thread that `wait()`s the child.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DetachedBackgroundSpawner;
+
+impl BackgroundSpawner for DetachedBackgroundSpawner {
+    fn spawn(&self, spec: &BackgroundRunSpec) -> Result<()> {
+        if let Some(parent) = spec.log_path.parent() {
+            ensure_strict_dir(parent, "logs")?;
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let stdout_file = opts.open(&spec.log_path).map_err(|err| {
+            MaestroError::new(
+                ErrorCode::StoreError,
+                format!("failed to open log file '{}': {err}", spec.log_path.display()),
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            stdout_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|err| {
+                    MaestroError::new(
+                        ErrorCode::StoreError,
+                        format!(
+                            "failed to set permissions on log file '{}': {err}",
+                            spec.log_path.display()
+                        ),
+                    )
+                })?;
+        }
+        let stderr_file = stdout_file.try_clone().map_err(|err| {
+            MaestroError::new(
+                ErrorCode::StoreError,
+                format!(
+                    "failed to clone log handle '{}': {err}",
+                    spec.log_path.display()
+                ),
+            )
+        })?;
+
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file));
+
+        #[cfg(unix)]
+        {
+            // SAFETY: `libc::setsid` is async-signal-safe and places the detached runner in a
+            // new session/process group so it survives if the TUI closes.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            MaestroError::new(
+                ErrorCode::Unknown,
+                format!(
+                    "failed to spawn background run '{}': {err}",
+                    spec.program.display()
+                ),
+            )
+        })?;
+
+        let _ = std::thread::Builder::new()
+            .name("maestro-bg-reaper".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+
+        Ok(())
+    }
+}
+
+/// Dependencies required to dispatch all TUI commands against the active profile.
+pub struct DispatchContext<'a> {
+    pub store: &'a Store,
+    pub loaded: &'a LoadedProfile,
+    pub paths: &'a ConfigPaths,
+    pub spawner: &'a dyn BackgroundSpawner,
+}
 
 /// Builds the initial TUI [`App`] state from demo events or from the profile's SQLite event log.
 ///
@@ -66,14 +183,14 @@ pub fn build_app(
     let (mut session, session_warnings) = load_session(&paths.session_json(), profile, &known)?;
     apply_focus_project(&mut session, &known, focus_project)?;
 
-    let home = dirs::home_dir().or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-    let mut repo_roots = BTreeMap::new();
-    let mut views = Vec::with_capacity(projects.len());
-    for proj in projects {
-        repo_roots.insert(proj.id.clone(), expand_tilde(&proj.repo, home.as_deref()));
-        let view = ProjectView::for_project(proj.id.clone());
-        views.push((proj, view));
-    }
+    let repo_roots = build_repo_roots(&projects);
+    let views = projects
+        .into_iter()
+        .map(|proj| {
+            let view = ProjectView::for_project(proj.id.clone());
+            (proj, view)
+        })
+        .collect();
 
     let mut app = App::new(profile, loaded.theme.clone(), session, views);
     app.set_artifact_preview(Arc::new(RepoArtifactPreview::new(repo_roots)));
@@ -106,6 +223,7 @@ pub fn run_tui(
     } else {
         Some(Store::open(&paths.sqlite_db(), loaded.profile.name)?)
     };
+    let spawner = DetachedBackgroundSpawner;
 
     enable_raw_mode().map_err(|err| {
         MaestroError::new(
@@ -164,11 +282,9 @@ pub fn run_tui(
                 continue;
             }
 
-            if app.modal.is_some() {
-                app.handle_modal_key(key);
-                if let Some(ref db) = store {
-                    let _ = dispatch_ui_commands(&mut app, db);
-                }
+            if app.modal.is_some() || app.request_focused {
+                app.handle_key(&mut keymap, key);
+                dispatch_in_loop(&mut app, store.as_ref(), loaded, paths, &spawner);
                 if app.should_quit {
                     break;
                 }
@@ -188,9 +304,7 @@ pub fn run_tui(
             }
 
             app.apply(action);
-            if let Some(ref db) = store {
-                let _ = dispatch_ui_commands(&mut app, db);
-            }
+            dispatch_in_loop(&mut app, store.as_ref(), loaded, paths, &spawner);
             if app.should_quit {
                 break;
             }
@@ -202,6 +316,47 @@ pub fn run_tui(
     }
 
     Ok(())
+}
+
+fn dispatch_in_loop(
+    app: &mut App,
+    store: Option<&Store>,
+    loaded: &LoadedProfile,
+    paths: &ConfigPaths,
+    spawner: &dyn BackgroundSpawner,
+) {
+    if let Some(db) = store {
+        let ctx = DispatchContext {
+            store: db,
+            loaded,
+            paths,
+            spawner,
+        };
+        let errors = dispatch_ui_commands_with(app, &ctx);
+        if let Some(last_err) = errors.last() {
+            if matches!(app.modal, Some(ModalState::CreateProject { .. })) {
+                app.set_create_project_error(last_err.message.clone());
+            } else {
+                app.set_status_notice(format!("error: {}", last_err.message));
+            }
+        }
+    } else {
+        for cmd in app.take_commands() {
+            match cmd {
+                UiCommand::CreateProject { .. } => {
+                    app.set_create_project_error(
+                        "modo demo: crear proyectos requiere modo en vivo",
+                    );
+                }
+                UiCommand::SubmitRequest { .. } => {
+                    app.set_status_notice("modo demo: no se lanzan jobs");
+                }
+                UiCommand::Approve { .. }
+                | UiCommand::Reject { .. }
+                | UiCommand::CancelJob { .. } => {}
+            }
+        }
+    }
 }
 
 struct TerminalGuard;
@@ -238,32 +393,315 @@ pub fn refresh_views_from_store(app: &mut App, store: &Store) {
     }
 }
 
-/// Drains pending [`UiCommand`] items from `app` and enqueues them into `store`'s `job_controls`
-/// with `ControlOrigin::Tui` (§7.7). Never appends job events or sends OS signals.
-pub fn dispatch_ui_commands(app: &mut App, store: &Store) -> Vec<MaestroError> {
+/// Drains pending [`UiCommand`] items from `app` and executes control-queue commands,
+/// project creation via `project_cmd::create_project`, and detached `run ask` launches.
+pub fn dispatch_ui_commands_with(app: &mut App, ctx: &DispatchContext<'_>) -> Vec<MaestroError> {
     let commands = app.take_commands();
     let mut errors = Vec::new();
     for cmd in commands {
-        let res = match cmd {
+        match cmd {
             UiCommand::Approve { approval_id } => {
-                enqueue_approval_control(store, &approval_id, true)
+                if let Err(err) = enqueue_approval_control(ctx.store, &approval_id, true) {
+                    app.set_status_notice(format!("error: {}", err.message));
+                    push_active_warn(app, &err);
+                    errors.push(err);
+                }
             }
             UiCommand::Reject { approval_id } => {
-                enqueue_approval_control(store, &approval_id, false)
+                if let Err(err) = enqueue_approval_control(ctx.store, &approval_id, false) {
+                    app.set_status_notice(format!("error: {}", err.message));
+                    push_active_warn(app, &err);
+                    errors.push(err);
+                }
             }
-            UiCommand::CancelJob { job } => store
-                .enqueue(&job, Control::Cancel, ControlOrigin::Tui)
-                .map(|_| ()),
-        };
-        if let Err(err) = res {
-            if let Some(tab) = app.tabs.get_mut(app.active) {
-                tab.view
-                    .push_log_line(format!("WARN {}: {}", err.code, err.message));
+            UiCommand::CancelJob { job } => {
+                if let Err(err) = ctx.store.enqueue(&job, Control::Cancel, ControlOrigin::Tui) {
+                    app.set_status_notice(format!("error: {}", err.message));
+                    push_active_warn(app, &err);
+                    errors.push(err);
+                }
             }
-            errors.push(err);
+            UiCommand::CreateProject { id, repo, check } => {
+                if let Err(err) = create_project_from_modal(app, ctx, &id, &repo, check) {
+                    app.set_create_project_error(err.message.clone());
+                    errors.push(err);
+                }
+            }
+            UiCommand::SubmitRequest { project, text } => {
+                if let Err(err) = submit_request(app, ctx, &project, &text) {
+                    if err.message.starts_with("ya hay un pedido") {
+                        app.set_status_notice(err.message.clone());
+                    } else {
+                        app.set_status_notice(format!("error: {}", err.message));
+                    }
+                    push_active_warn(app, &err);
+                    errors.push(err);
+                }
+            }
         }
     }
     errors
+}
+
+/// Writes request text to `<state_root>/requests/<ts>-<project>-<rand>.md` with dir mode `0700`
+/// and file mode `0600` using `create_new`.
+pub fn write_request_file(
+    state_root: &Path,
+    project: &ProjectId,
+    ts_ms: i64,
+    text: &str,
+) -> Result<PathBuf> {
+    let requests_dir = state_root.join("requests");
+    ensure_strict_dir(&requests_dir, "requests")?;
+
+    for attempt in 0u32..1_000 {
+        let rand = random_hex_suffix(ts_ms, attempt);
+        let file_name = format!("{ts_ms}-{}-{rand}.md", project.as_str());
+        let path = requests_dir.join(file_name);
+
+        match create_strict_file(&path, "request") {
+            Ok(Some(mut file)) => {
+                file.write_all(text.as_bytes()).map_err(|err| {
+                    MaestroError::new(
+                        ErrorCode::StoreError,
+                        format!("failed to write request file '{}': {err}", path.display()),
+                    )
+                })?;
+                file.sync_all().map_err(|err| {
+                    MaestroError::new(
+                        ErrorCode::StoreError,
+                        format!("failed to sync request file '{}': {err}", path.display()),
+                    )
+                })?;
+                return Ok(path);
+            }
+            Ok(None) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(MaestroError::new(
+        ErrorCode::StoreError,
+        "failed to allocate unique request file path",
+    ))
+}
+
+/// Creates `<state_root>/logs` (`0700`) and a strict `0600` log file `<ts>-<project>-<rand>.log`.
+pub fn prepare_log_file(state_root: &Path, project: &ProjectId, ts_ms: i64) -> Result<PathBuf> {
+    let logs_dir = state_root.join("logs");
+    ensure_strict_dir(&logs_dir, "logs")?;
+
+    for attempt in 0u32..1_000 {
+        let rand = random_hex_suffix(ts_ms, attempt);
+        let file_name = format!("{ts_ms}-{}-{rand}.log", project.as_str());
+        let path = logs_dir.join(file_name);
+
+        match create_strict_file(&path, "log") {
+            Ok(Some(_file)) => return Ok(path),
+            Ok(None) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(MaestroError::new(
+        ErrorCode::StoreError,
+        "failed to allocate unique log file path",
+    ))
+}
+
+fn ensure_strict_dir(dir: &Path, label: &str) -> Result<()> {
+    fs::create_dir_all(dir).map_err(|err| {
+        MaestroError::new(
+            ErrorCode::StoreError,
+            format!("failed to create {label} dir '{}': {err}", dir.display()),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            MaestroError::new(
+                ErrorCode::StoreError,
+                format!(
+                    "failed to set permissions on {label} dir '{}': {err}",
+                    dir.display()
+                ),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Opens `path` with `O_CREAT|O_EXCL` and mode `0600`. Returns `Ok(None)` on `AlreadyExists`.
+fn create_strict_file(path: &Path, label: &str) -> Result<Option<File>> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(file) => {
+            #[cfg(unix)]
+            {
+                file.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|err| {
+                        MaestroError::new(
+                            ErrorCode::StoreError,
+                            format!(
+                                "failed to set permissions on {label} file '{}': {err}",
+                                path.display()
+                            ),
+                        )
+                    })?;
+            }
+            Ok(Some(file))
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+        Err(err) => Err(MaestroError::new(
+            ErrorCode::StoreError,
+            format!("failed to create {label} file '{}': {err}", path.display()),
+        )),
+    }
+}
+
+fn random_hex_suffix(ts_ms: i64, attempt: u32) -> String {
+    let mut bytes = [0u8; 4];
+    let got_random = File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !got_random {
+        static FALLBACK_SEQ: AtomicU32 = AtomicU32::new(1);
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mixed = (ts_ms as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(u64::from(std::process::id()))
+            .wrapping_add(u64::from(seq))
+            .wrapping_add(u64::from(attempt));
+        bytes = ((mixed >> 32) as u32).to_be_bytes();
+    }
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3]
+    )
+}
+
+fn create_project_from_modal(
+    app: &mut App,
+    ctx: &DispatchContext<'_>,
+    raw_id: &str,
+    raw_repo: &str,
+    check: Option<Vec<String>>,
+) -> Result<()> {
+    let trimmed_id = raw_id.trim();
+    let project_id = ProjectId::new(trimmed_id).map_err(|_| {
+        MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!("id inválido '{trimmed_id}': usar minúsculas, números y '-' (ej: mi-app)"),
+        )
+    })?;
+    let repo = raw_repo.trim();
+    let _created = project_cmd::create_project(
+        ctx.loaded,
+        ctx.paths,
+        project_id.clone(),
+        repo,
+        None,
+        check,
+    )?;
+
+    let (projects, _load_errors) = config_loader::load_projects(ctx.paths, ctx.loaded);
+    let repo_roots = build_repo_roots(&projects);
+    app.set_artifact_preview(Arc::new(RepoArtifactPreview::new(repo_roots)));
+    app.refresh_projects_and_focus(projects, &project_id);
+    app.dismiss_modal();
+    refresh_views_from_store(app, ctx.store);
+    Ok(())
+}
+
+fn submit_request(
+    app: &mut App,
+    ctx: &DispatchContext<'_>,
+    project: &ProjectId,
+    text: &str,
+) -> Result<()> {
+    refresh_views_from_store(app, ctx.store);
+    let has_live_ask = app
+        .tabs
+        .iter()
+        .find(|t| &t.config.id == project)
+        .is_some_and(|t| t.view.has_live_ask());
+    if has_live_ask {
+        return Err(MaestroError::new(
+            ErrorCode::PolicyDenied,
+            format!("ya hay un pedido corriendo en {project}"),
+        ));
+    }
+
+    let ts_ms = now_ms();
+    let request_file = write_request_file(&ctx.paths.state_root, project, ts_ms, text)?;
+    let log_path = match prepare_log_file(&ctx.paths.state_root, project, ts_ms) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = fs::remove_file(&request_file);
+            return Err(err);
+        }
+    };
+    let program = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = fs::remove_file(&request_file);
+            let _ = fs::remove_file(&log_path);
+            return Err(MaestroError::new(
+                ErrorCode::Unknown,
+                format!("failed to resolve current executable: {err}"),
+            ));
+        }
+    };
+
+    let spec = BackgroundRunSpec {
+        program,
+        args: vec![
+            "--profile".to_owned(),
+            ctx.loaded.profile.name.as_str().to_owned(),
+            "run".to_owned(),
+            "ask".to_owned(),
+            "--project".to_owned(),
+            project.as_str().to_owned(),
+            "--request-file".to_owned(),
+            request_file.to_string_lossy().into_owned(),
+        ],
+        log_path: log_path.clone(),
+    };
+
+    if let Err(err) = ctx.spawner.spawn(&spec) {
+        let _ = fs::remove_file(&request_file);
+        let _ = fs::remove_file(&log_path);
+        return Err(err);
+    }
+
+    app.set_status_notice("job lanzado");
+    if let Some(tab) = app.tabs.iter_mut().find(|t| &t.config.id == project) {
+        tab.view.push_log_line("job lanzado".to_owned());
+    } else if let Some(tab) = app.tabs.get_mut(app.active) {
+        tab.view.push_log_line("job lanzado".to_owned());
+    }
+    Ok(())
+}
+
+fn push_active_warn(app: &mut App, err: &MaestroError) {
+    if let Some(tab) = app.tabs.get_mut(app.active) {
+        tab.view
+            .push_log_line(format!("WARN {}: {}", err.code, err.message));
+    }
+}
+
+fn build_repo_roots(projects: &[ProjectConfig]) -> BTreeMap<ProjectId, PathBuf> {
+    let home = dirs::home_dir().or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let mut repo_roots = BTreeMap::new();
+    for proj in projects {
+        repo_roots.insert(proj.id.clone(), expand_tilde(&proj.repo, home.as_deref()));
+    }
+    repo_roots
 }
 
 fn enqueue_approval_control(store: &Store, approval_id: &str, approved: bool) -> Result<()> {
@@ -402,21 +840,10 @@ fn demo_projects(profile: Profile) -> Result<Vec<ProjectConfig>> {
 
     let mut out = Vec::with_capacity(names.len());
     for name in names {
-        let id = ProjectId::new(name)?;
-        out.push(ProjectConfig {
-            id,
-            name: name.to_owned(),
-            profile,
-            repo: format!("{repo_prefix}/{name}"),
-            default_branch: branch.to_owned(),
-            workflows: vec!["ticket-to-pr".to_owned()],
-            router: None,
-            mcp: Vec::new(),
-            budget: None,
-            layout: "default".to_owned(),
-            memory: None,
-            notify: None,
-        });
+        let yaml = format!(
+            "id: {name}\nname: {name}\nprofile: {profile}\nrepo: {repo_prefix}/{name}\ndefault_branch: {branch}\nworkflows: [ticket-to-pr]\n"
+        );
+        out.push(ProjectConfig::from_yaml(&yaml)?);
     }
     Ok(out)
 }

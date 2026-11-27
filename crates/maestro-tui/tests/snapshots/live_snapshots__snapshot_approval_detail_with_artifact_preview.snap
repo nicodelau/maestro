@@ -21,9 +21,9 @@ expression: text
 │╭ TOKENS ────────────────────╮│                                                                  ││
 ││paso  0                     ││                                                                  ││
 ││job   0                     ││                                                                  ││
-││hoy   0                     ││                                                                  ││
-││cache 0                     ││                                                                  ││
-││cupo  -                     ││                                                                  ││
+││hoy   0                     │╰──────────────────────────────────────────────────────────────────╯│
+││cache 0                     │╭ PEDIDO ──────────────────────────────────────────────────────────╮│
+││cupo  -                     ││[i] escribir pedido para este proyecto                            ││
 │╰────────────────────────────╯╰──────────────────────────────────────────────────────────────────╯│
 │──────────────────────────────────────────────────────────────────────────────────────────────────│
 │ ⚑ maestro [1/1] j-prev.approve-impl.1: revisar summary.md  [a]probar [r]echazar                  │
@@ -31,5 +31,5 @@ expression: text
 │   | Repo limpio en main                                                                          │
 │   | Listo para implementar                                                                       │
 │                                                                                                  │
-│ [Ctrl-a] 1-9:tab  n/p:next/prev  Tab:last  w:picker  z:zoom  x:close  q:quit                     │
+│ [Ctrl-a] 1-9:tab n/p Tab w:picker c:nuevo z:zoom x:close q:quit · i:pedido ?:ayuda               │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯

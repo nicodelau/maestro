@@ -186,15 +186,13 @@ impl ProjectView {
 
     pub fn has_live_jobs(&self) -> bool {
         matches!(self.badge, TabBadge::Running | TabBadge::Approvals(_))
-            || self.workflow.as_ref().is_some_and(|wf| {
-                matches!(
-                    wf.status,
-                    JobStatus::Queued
-                        | JobStatus::Running
-                        | JobStatus::WaitingApproval
-                        | JobStatus::Verifying
-                )
-            })
+            || self.workflow.as_ref().is_some_and(|wf| wf.status.is_live())
+    }
+
+    pub fn has_live_ask(&self) -> bool {
+        self.workflow
+            .as_ref()
+            .is_some_and(|wf| wf.name == "ask" && wf.status.is_live())
     }
 
     pub fn push_log_line(&mut self, line: String) {
