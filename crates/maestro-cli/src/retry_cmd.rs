@@ -1,11 +1,12 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use maestro_core::{ErrorCode, JobId, JobStatus, MaestroError, ProjectId, Result};
+use maestro_core::{ErrorCode, JobId, JobStatus, MaestroError, Result};
 use maestro_store::{JobRow, Store};
 use tokio_util::sync::CancellationToken;
 
-use crate::config_loader::LoadedProfile;
-use crate::paths::{lookup_request_ref, ConfigPaths, RequestRefLookup, REQUEST_GONE_MSG};
+use crate::config_loader::{self, LoadedProfile};
+use crate::paths::{lookup_job_ref, ConfigPaths, REQUEST_GONE_MSG};
 use crate::run_cmd::{execute_run_for_retry, resolve_workflow_spec, RunOptions, RunOutcome};
 use crate::validate_cmd::validate_workflow;
 use crate::wiring::JobBackends;
@@ -55,10 +56,12 @@ pub async fn run_retry_foreground(
     Ok(outcome)
 }
 
-/// Relaunches a blocked job with the same workflow, project, and saved request (new job ID).
+/// Relaunches a blocked job with the same workflow, project, saved inputs, and saved request
+/// (allocating a new job ID and atomically marking the original blocked job `cancelled`).
 ///
 /// Exits with code `2` if the job does not exist, is not `blocked`, violates the one-live-ask
-/// rule, or its saved request file is missing (`REQUEST_GONE_MSG`) or fails the request guard.
+/// rule, is missing required saved inputs, or its saved request file is missing
+/// (`REQUEST_GONE_MSG`) or fails the request guard.
 pub async fn execute_retry_with<F>(
     opts: RetryOptions<'_>,
     loaded: &LoadedProfile,
@@ -91,32 +94,44 @@ where
         )));
     }
 
-    if job_row.workflow == "ask" && has_live_ask_in_store(&store, &job_row.project)? {
+    if job_row.workflow == "ask" && store.has_live_workflow(&job_row.project, "ask")? {
         return Ok(retry_error_outcome(format!(
             "error: ya hay un pedido corriendo en {}\n",
             job_row.project
         )));
     }
 
-    let request_file = match lookup_request_ref(paths, opts.job_id) {
-        Ok(RequestRefLookup::Found(path)) => Some(path),
-        Ok(RequestRefLookup::Missing) => {
-            if workflow_requires_request(&job_row, loaded, paths, opts.cwd, opts.home) {
+    let (request_file, saved_inputs) = match lookup_job_ref(paths, opts.job_id) {
+        Ok(Some(resolved)) => {
+            if resolved.request_file_missing {
                 return Ok(retry_error_outcome(format!("error: {REQUEST_GONE_MSG}\n")));
             }
-            None
+            (resolved.request_file, resolved.inputs)
         }
+        Ok(None) => (None, Vec::new()),
         Err(err) => {
             return Ok(retry_error_outcome(format!("error: {err}\n")));
         }
     };
+
+    if let Some(err_msg) = check_retry_inputs(
+        &job_row,
+        request_file.as_deref(),
+        &saved_inputs,
+        loaded,
+        paths,
+        opts.cwd,
+        opts.home,
+    ) {
+        return Ok(retry_error_outcome(err_msg));
+    }
 
     drop(store);
 
     let run_opts = RunOptions {
         workflow: &job_row.workflow,
         project: Some(&job_row.project),
-        inputs: &[],
+        inputs: &saved_inputs,
         cwd: opts.cwd,
         home: opts.home,
         install_signals: opts.install_signals,
@@ -135,24 +150,19 @@ where
     .await
 }
 
-/// Returns `true` when `project` already has a live `ask` job in `store`.
-pub fn has_live_ask_in_store(store: &Store, project: &ProjectId) -> Result<bool> {
-    let jobs = store.jobs(Some(project), 50)?;
-    Ok(jobs
-        .iter()
-        .any(|row| row.workflow == "ask" && row.status.is_live()))
-}
-
-fn workflow_requires_request(
+fn check_retry_inputs(
     job_row: &JobRow,
+    request_file: Option<&Path>,
+    saved_inputs: &[String],
     loaded: &LoadedProfile,
     paths: &ConfigPaths,
     cwd: &Path,
     home: Option<&Path>,
-) -> bool {
-    if job_row.workflow == "ask" {
-        return true;
+) -> Option<String> {
+    if job_row.workflow == "ask" && request_file.is_none() {
+        return Some(format!("error: {REQUEST_GONE_MSG}\n"));
     }
+
     let mut effective = loaded.clone();
     if let Some(base) = paths.maestro_home.as_deref() {
         effective.guard = effective.guard.with_base_dir(base);
@@ -160,15 +170,67 @@ fn workflow_requires_request(
     if let Some(h) = home {
         effective.guard = effective.guard.with_home(h);
     }
+
     let Ok(wf_path) = resolve_workflow_spec(&job_row.workflow, &effective, paths, cwd, home) else {
-        return true;
+        return None;
     };
     let Ok((validated, _)) =
         validate_workflow(&wf_path, &effective, paths, paths.maestro_home.as_deref())
     else {
-        return false;
+        return None;
     };
-    validated.workflow().inputs.contains_key("request")
+
+    let inputs_spec = &validated.workflow().inputs;
+    if request_file.is_none()
+        && inputs_spec
+            .get("request")
+            .is_some_and(|spec| spec.required && spec.default.is_none())
+    {
+        return Some(format!("error: {REQUEST_GONE_MSG}\n"));
+    }
+
+    let mut provided_keys: BTreeSet<&str> = BTreeSet::new();
+    for kv in saved_inputs {
+        if let Some((key, _)) = kv.split_once('=') {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() && trimmed != "request" {
+                provided_keys.insert(trimmed);
+            }
+        }
+    }
+
+    let project_has_check = {
+        let (projects, _) = config_loader::load_projects(paths, &effective);
+        projects
+            .iter()
+            .find(|p| p.id == job_row.project)
+            .and_then(|p| p.check.as_ref())
+            .is_some_and(|argv| !argv.is_empty())
+    };
+
+    let mut missing = Vec::new();
+    for (name, spec) in inputs_spec {
+        if name == "request" || !spec.required || spec.default.is_some() {
+            continue;
+        }
+        if name == "check" && spec.input_type.eq_ignore_ascii_case("argv") && project_has_check {
+            continue;
+        }
+        if !provided_keys.contains(name.as_str()) {
+            missing.push(name.as_str());
+        }
+    }
+
+    if !missing.is_empty() {
+        return Some(format!(
+            "error: no se puede reintentar '{}': faltan los inputs originales obligatorios ({}); volvé a ejecutar `maestro run {}`\n",
+            job_row.job,
+            missing.join(", "),
+            job_row.workflow,
+        ));
+    }
+
+    None
 }
 
 fn retry_error_outcome(stderr: String) -> RunOutcome {

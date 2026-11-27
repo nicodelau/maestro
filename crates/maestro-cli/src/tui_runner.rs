@@ -29,7 +29,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 use crate::config_loader::{self, LoadedProfile};
-use crate::paths::{lookup_request_ref, ConfigPaths, RequestRefLookup, REQUEST_GONE_MSG};
+use crate::paths::{ensure_strict_dir, lookup_job_ref, ConfigPaths, REQUEST_GONE_MSG};
 use crate::project_cmd;
 
 const EVENT_QUERY_LIMIT: usize = 500;
@@ -730,28 +730,6 @@ pub fn prepare_log_file(state_root: &Path, project: &ProjectId, ts_ms: i64) -> R
     ))
 }
 
-fn ensure_strict_dir(dir: &Path, label: &str) -> Result<()> {
-    fs::create_dir_all(dir).map_err(|err| {
-        MaestroError::new(
-            ErrorCode::StoreError,
-            format!("failed to create {label} dir '{}': {err}", dir.display()),
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
-            MaestroError::new(
-                ErrorCode::StoreError,
-                format!(
-                    "failed to set permissions on {label} dir '{}': {err}",
-                    dir.display()
-                ),
-            )
-        })?;
-    }
-    Ok(())
-}
-
 /// Opens `path` with `O_CREAT|O_EXCL` and mode `0600`. Returns `Ok(None)` on `AlreadyExists`.
 fn create_strict_file(path: &Path, label: &str) -> Result<Option<File>> {
     let mut opts = OpenOptions::new();
@@ -845,7 +823,7 @@ fn submit_request(
         .iter()
         .find(|t| &t.config.id == project)
         .map_or((false, 0), |t| (t.view.has_live_ask(), t.view.last_seq));
-    if has_live_ask {
+    if has_live_ask || ctx.store.has_live_workflow(project, "ask")? {
         return Err(MaestroError::new(
             ErrorCode::PolicyDenied,
             format!("ya hay un pedido corriendo en {project}"),
@@ -993,11 +971,7 @@ fn retry_job(app: &mut App, ctx: &DispatchContext<'_>, job: &JobId) -> Result<()
         .map_or((false, 0), |t| (t.view.has_live_ask(), t.view.last_seq));
 
     if row.workflow == "ask" {
-        let store_has_live_ask = ctx
-            .store
-            .jobs(Some(project), 50)?
-            .iter()
-            .any(|r| r.workflow == "ask" && r.status.is_live());
+        let store_has_live_ask = ctx.store.has_live_workflow(project, "ask")?;
         if tab_has_live_ask || store_has_live_ask {
             return Err(MaestroError::new(
                 ErrorCode::PolicyDenied,
@@ -1006,9 +980,18 @@ fn retry_job(app: &mut App, ctx: &DispatchContext<'_>, job: &JobId) -> Result<()
         }
     }
 
-    match lookup_request_ref(ctx.paths, job)? {
-        RequestRefLookup::Found(_) => {}
-        RequestRefLookup::Missing => {
+    match lookup_job_ref(ctx.paths, job)? {
+        Some(resolved) => {
+            if resolved.request_file_missing
+                || (row.workflow == "ask" && resolved.request_file.is_none())
+            {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    REQUEST_GONE_MSG,
+                ));
+            }
+        }
+        None => {
             if row.workflow == "ask" {
                 return Err(MaestroError::new(
                     ErrorCode::ConfigInvalid,

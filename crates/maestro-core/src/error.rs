@@ -137,6 +137,24 @@ pub fn block_reason_es(code: ErrorCode, detail: Option<&str>) -> String {
     }
 }
 
+/// Normalizes an error detail for persistence in `Event::StepFinished.detail`.
+///
+/// Only structured budget/timeout details recognized by `parse_budget_pair` or `parse_timeout_ms`
+/// are kept, reconstructed strictly from parsed integers so free agent text, stderr, or paths can
+/// never be persisted in the event log.
+pub(crate) fn canonical_step_detail(raw: &str) -> Option<String> {
+    if let Some((used, limit)) = parse_budget_pair(raw, "step exceeded turns budget:") {
+        return Some(format!("step exceeded turns budget: {used} > {limit}"));
+    }
+    if let Some((used, limit)) = parse_budget_pair(raw, "step exceeded token budget:") {
+        return Some(format!("step exceeded token budget: {used} > {limit}"));
+    }
+    if let Some(ms) = parse_timeout_ms(raw).filter(|&ms| ms > 0) {
+        return Some(format!("step timed out after {ms}ms"));
+    }
+    None
+}
+
 fn parse_budget_pair(detail: &str, prefix: &str) -> Option<(u64, u64)> {
     let rest = detail.trim().strip_prefix(prefix)?.trim();
     let (lhs, rhs) = rest.split_once('>')?;

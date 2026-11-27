@@ -465,3 +465,90 @@ fn key_r_retries_blocked_job_enforces_one_live_ask_and_help_lists_r() {
         "help modal must list R, got:\n{help}"
     );
 }
+
+#[test]
+fn failed_step_followed_by_fallback_or_retry_success_does_not_log_blocked() {
+    let project = ProjectId::new("app-link").unwrap();
+    let job = JobId::new("j20261127-110000-fb01").unwrap();
+    let step = StepId::new("plan").unwrap();
+
+    let events = vec![
+        EventEnvelope {
+            seq: Some(1),
+            ts_ms: 1_000,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: None,
+            event: Event::JobCreated {
+                workflow: "ask".to_owned(),
+            },
+        },
+        EventEnvelope {
+            seq: Some(2),
+            ts_ms: 1_500,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Queued,
+                to: JobStatus::Running,
+            },
+        },
+        EventEnvelope {
+            seq: Some(3),
+            ts_ms: 2_000,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: Some(step.clone()),
+            event: Event::StepFinished {
+                outcome: Outcome::Failure(ErrorCode::QuotaExhausted),
+                exit_code: Some(1),
+                detail: None,
+            },
+        },
+        EventEnvelope {
+            seq: Some(4),
+            ts_ms: 2_100,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: Some(step.clone()),
+            event: Event::FallbackTriggered {
+                from: AgentKind::Claude,
+                from_model: "opus".to_owned(),
+                to: AgentKind::Agy,
+                to_model: "neon".to_owned(),
+                code: ErrorCode::QuotaExhausted,
+            },
+        },
+        EventEnvelope {
+            seq: Some(5),
+            ts_ms: 3_000,
+            profile: Profile::Work,
+            project: project.clone(),
+            job: Some(job),
+            step: Some(step),
+            event: Event::StepFinished {
+                outcome: Outcome::Success,
+                exit_code: Some(0),
+                detail: None,
+            },
+        },
+    ];
+
+    let view = ProjectView::fold(&project, &events);
+    assert!(
+        view.log.is_empty(),
+        "fallback/retried step failure must not log 'bloqueado: ...', got: {:?}",
+        view.log
+    );
+    assert_eq!(
+        view.workflow
+            .as_ref()
+            .and_then(|w| w.block_reason.as_deref()),
+        None
+    );
+}

@@ -22,14 +22,14 @@
 
 - **Regresión D4 (`maestro-core`):** test con los números reales del incidente (`total=568157`, `cache_read=509744` → `countable_tokens=58413 < 60000`, mientras `11 > 10` dispara turnos).
 - **Motivo de bloqueo en todas las superficies:**
-  - `Event::StepFinished.detail: Option<String>` (`serde(default, skip_serializing_if = "Option::is_none")`), poblado desde `ExecutionResult.error_detail` en fallas y sanitizado (una línea, sin caracteres de control, máx. 200 caracteres).
+  - `Event::StepFinished.detail: Option<String>` (`serde(default, skip_serializing_if = "Option::is_none")`), poblado solo con cotas estructuradas de presupuesto/timeout reconocidas (nunca texto libre del agente ni stderr; reforzado también en `Store::append`).
   - `block_reason_es(code, detail)` en `maestro-core`: traduce a español usando solo `ErrorCode` y cotas numéricas parseadas de presupuesto/timeout (nunca texto libre del agente), p. ej. `presupuesto excedido (turnos 11 > 10)`, `presupuesto excedido (tokens 61234 > 60000)`, `tiempo agotado`, `permiso denegado`, `sin cupo del agente`.
   - `NotifyEvent.reason: Option<String>` (`serde(default)`), renderizado en ntfy como `job <id> bloqueado en <step>: <reason>` (fallback al código), sin texto libre.
-  - TUI (`maestro-tui`): `StepFinished` fallido agrega `bloqueado: <reason>` al panel `LOG` y muestra `blocked · <reason>` junto al estado del job en `WORKFLOW`.
+  - TUI (`maestro-tui`): guarda la última razón de `StepFinished` fallido, agrega `bloqueado: <reason>` al panel `LOG` solo en `JobStatusChanged -> Blocked` y muestra `blocked · <reason>` junto al estado del job en `WORKFLOW`.
   - CLI `maestro jobs`: agrega el mismo motivo en español para jobs `blocked` a partir del último `StepFinished` fallido en el store.
 - **Reintento (`maestro retry <job>` y tecla `R`):**
-  - El archivo `--request-file` (`0600`) se conserva si el job queda `blocked` y se borra en `done`/`cancelled`; su referencia privada se guarda en `<state_root>/requests/<job>.ref` (`0600`, nunca en `events`).
-  - `maestro --profile <p> retry <job>` relanza el mismo workflow + proyecto con el mismo pedido (nuevo job ID, en primer plano, con los mismos guardas de request file y la regla de un solo `ask` vivo por proyecto). Sale con código `2` si el job no está bloqueado o si falta el pedido original (`el pedido original ya no está; volvé a escribirlo con i en la TUI`).
+  - El archivo `--request-file` (`0600`) se conserva si el job queda `blocked` y se borra en `done`/`cancelled`; su referencia privada e inputs no-request se guardan en `<state_root>/requests/<job>.ref` (`0600`, verificando que `requests/` no sea symlink y nunca en `events`).
+  - `maestro --profile <p> retry <job>` relanza el mismo workflow + proyecto + inputs originales + pedido (nuevo job ID, chequeo atómico de un solo `ask` vivo en el store sin límite, transición atómica `blocked -> cancelled` del job original borrando su `.ref` al crear el nuevo job). Sale con código `2` si el job no está bloqueado, si faltan inputs obligatorios o si falta el pedido original (`el pedido original ya no está; volvé a escribirlo con i en la TUI`).
   - En la TUI, `R` sobre un job bloqueado emite `UiCommand::RetryJob { job }`, atendido en `tui_runner.rs` lanzando `current_exe --profile <p> [--repo <home>] retry <job>` en segundo plano (`setsid`, stdin nulo, logs `0600`, hilo reaper); `?` lista `R`.
 
 ### Criterios Parte 2 (SÍ/NO)

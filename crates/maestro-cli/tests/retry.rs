@@ -43,7 +43,7 @@ mod approve_cmd;
 mod jobs_cmd;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -65,7 +65,7 @@ use crate::approve_cmd::run_approval_decision;
 use crate::args::{Cli, Command as CliCommand};
 use crate::config_loader::load_profile;
 use crate::jobs_cmd::run_jobs;
-use crate::paths::{ConfigPaths, REQUEST_GONE_MSG};
+use crate::paths::{lookup_job_ref, write_job_ref, ConfigPaths, REQUEST_GONE_MSG};
 use crate::project_cmd::create_project;
 use crate::retry_cmd::{execute_retry_with, RetryOptions};
 use crate::run_cmd::{execute_run_with_request_file, RunOptions};
@@ -274,6 +274,13 @@ fn jobs_cmd_shows_block_reason_for_blocked_jobs_only() {
         !policy_line.contains("SECRET_AGENT_FREE_TEXT_NEVER_SHOWN"),
         "jobs output must never leak free agent text: {policy_line}"
     );
+    for env in store.events_for_project(&project, 0, 100).unwrap() {
+        let json = serde_json::to_string(&env).unwrap();
+        assert!(
+            !json.contains("SECRET_AGENT_FREE_TEXT_NEVER_SHOWN"),
+            "store must strip free agent text from StepFinished.detail: {json}"
+        );
+    }
 
     let done_line = out
         .stdout
@@ -389,7 +396,118 @@ async fn retry_happy_path_relaunches_blocked_job_and_deletes_request_on_done() {
         0o600
     );
 
-    // 2. Retry `job1` -> launches a NEW job with the same workflow, project, and request text.
+    // 2. Retry `job1` and block again -> `job1` is immediately cancelled and its `.ref` removed,
+    //    so `job1` cannot be retried twice, while `job2` keeps the request file & its own `.ref`.
+    let scripted_second = Arc::new(
+        ScriptedExecutor::new(
+            &fixtures_root(),
+            vec![ScriptedCall {
+                program: "claude".to_owned(),
+                fixture_id: "claude/ok".to_owned(),
+                exit_code: None,
+                on_spawn: None,
+            }],
+        )
+        .unwrap(),
+    );
+    let rejecter2 = spawn_decision_watcher(paths.sqlite_db(), project_id.clone(), false);
+    let second_out = tokio::time::timeout(
+        Duration::from_secs(15),
+        execute_retry_with(
+            RetryOptions {
+                job_id: job1,
+                cwd: &repo_dir,
+                home: Some(&home),
+                install_signals: false,
+                exit_on_second_signal: false,
+            },
+            &loaded,
+            &paths,
+            CancellationToken::new(),
+            move |_job, _art| JobBackends {
+                agent_executor: scripted_second,
+                shell_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+                transport: Arc::new(RecordingTransport::new()),
+                active_groups: ActiveGroups::new(),
+            },
+        ),
+    )
+    .await
+    .expect("second retry run should finish")
+    .unwrap();
+    rejecter2.await.unwrap();
+    assert_eq!(second_out.exit_code, 3, "stderr: {}", second_out.stderr);
+    let job2 = second_out.job_id.as_ref().expect("blocked job2 id");
+    assert_ne!(job2, job1, "retry must allocate a new job id");
+    assert!(
+        !ref1.exists(),
+        "source job1 .ref must be removed on retry creation"
+    );
+    let ref2 = paths.request_ref_file(job2);
+    assert!(ref2.is_file(), "re-blocked job2 must keep its own .ref");
+    assert!(
+        req_file.is_file(),
+        "re-blocked job2 must preserve request file"
+    );
+
+    {
+        let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
+        assert_eq!(
+            store.job(job1).unwrap().unwrap().status,
+            JobStatus::Cancelled,
+            "original blocked job must transition blocked->cancelled on retry"
+        );
+        let evs = store.events_for_project(&project_id, 0, 1000).unwrap();
+        assert!(
+            evs.iter().any(|e| {
+                e.job.as_ref() == Some(job1)
+                    && matches!(
+                        e.event,
+                        Event::JobStatusChanged {
+                            from: JobStatus::Blocked,
+                            to: JobStatus::Cancelled,
+                        }
+                    )
+            }),
+            "expected blocked->cancelled event for job1"
+        );
+    }
+
+    // Attempting a second retry of `job1` exits 2 (now cancelled) and spawns nothing.
+    let dup_builds = Arc::new(AtomicUsize::new(0));
+    let dup_builds_run = Arc::clone(&dup_builds);
+    let dup_out = execute_retry_with(
+        RetryOptions {
+            job_id: job1,
+            cwd: &repo_dir,
+            home: Some(&home),
+            install_signals: false,
+            exit_on_second_signal: false,
+        },
+        &loaded,
+        &paths,
+        CancellationToken::new(),
+        move |_job, _art| {
+            dup_builds_run.fetch_add(1, Ordering::SeqCst);
+            JobBackends {
+                agent_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+                shell_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+                transport: Arc::new(RecordingTransport::new()),
+                active_groups: ActiveGroups::new(),
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(dup_out.exit_code, 2);
+    assert!(
+        dup_out.stderr.contains("cancelled"),
+        "stderr: {}",
+        dup_out.stderr
+    );
+    assert_eq!(dup_builds.load(Ordering::SeqCst), 0);
+
+    // 3. Retry `job2` -> launches a NEW job (`job3`) that succeeds and deletes request + refs.
     let scripted_retry = Arc::new(
         ScriptedExecutor::new(
             &fixtures_root(),
@@ -423,7 +541,7 @@ async fn retry_happy_path_relaunches_blocked_job_and_deletes_request_on_done() {
         Duration::from_secs(15),
         execute_retry_with(
             RetryOptions {
-                job_id: job1,
+                job_id: job2,
                 cwd: &repo_dir,
                 home: Some(&home),
                 install_signals: false,
@@ -455,8 +573,9 @@ async fn retry_happy_path_relaunches_blocked_job_and_deletes_request_on_done() {
         retry_out.report.as_ref().map(|r| r.status),
         Some(JobStatus::Done)
     );
-    let job2 = retry_out.job_id.as_ref().expect("retried job2 id");
-    assert_ne!(job2, job1, "retry must allocate a new job id");
+    let job3 = retry_out.job_id.as_ref().expect("retried job3 id");
+    assert_ne!(job3, job2, "retry must allocate a new job id");
+    assert_ne!(job3, job1);
 
     // First claude step in the retried job received the original request text via stdin (not argv).
     let spawned = scripted_retry.spawned();
@@ -473,19 +592,24 @@ async fn retry_happy_path_relaunches_blocked_job_and_deletes_request_on_done() {
         "retried claude argv must never contain request text"
     );
 
-    // After Done, the request file and both private `.ref` files are removed.
+    // After Done, the request file and all private `.ref` files are removed.
     assert!(
         !req_file.exists(),
         "request file must be deleted once retried job reaches Done"
     );
-    assert!(!ref1.exists(), "source job .ref must be cleaned on Done");
+    assert!(!ref1.exists(), "source job1 .ref must stay deleted");
+    assert!(!ref2.exists(), "source job2 .ref must be deleted on retry");
     assert!(
-        !paths.request_ref_file(job2).exists(),
-        "retried job .ref must be cleaned on Done"
+        !paths.request_ref_file(job3).exists(),
+        "retried job3 .ref must be cleaned on Done"
     );
 
     // Event log never leaks the request text or `.ref` path.
     let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
+    assert_eq!(
+        store.job(job2).unwrap().unwrap().status,
+        JobStatus::Cancelled
+    );
     let events = store.events_for_project(&project_id, 0, 1000).unwrap();
     for env in &events {
         let json = serde_json::to_string(env).unwrap();
@@ -630,7 +754,7 @@ async fn retry_not_blocked_or_request_gone_or_live_ask_exits_2() {
 
     // 2. While `running_job` (ask) is live, retrying `blocked_with_ref` enforces one-live-ask rule.
     let saved_req = write_private_request_file(&paths, "saved-req.md", "pedido guardado\n");
-    crate::paths::write_request_ref(&paths, &blocked_with_ref, &saved_req).unwrap();
+    write_job_ref(&paths, &blocked_with_ref, Some(&saved_req), &[]).unwrap();
     let b_live = Arc::clone(&builds);
     let out_live = execute_retry_with(
         RetryOptions {
@@ -798,4 +922,319 @@ async fn retry_not_blocked_or_request_gone_or_live_ask_exits_2() {
         .output()
         .expect("maestro retry binary on done job should execute");
     assert_eq!(bin_done.status.code(), Some(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_preserves_non_request_inputs_and_rejects_missing_required_inputs() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let paths = isolated_paths(dir.path(), Profile::Personal);
+    let repo_dir = home.join("Projects/scratch");
+    init_git_repo(&repo_dir);
+
+    let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
+    loaded.guard = loaded.guard.with_home(&home);
+    let project_id = ProjectId::new("scratch").unwrap();
+    create_project(
+        &loaded,
+        &paths,
+        project_id.clone(),
+        "~/Projects/scratch",
+        None,
+        None,
+    )
+    .unwrap();
+
+    fs::create_dir_all(paths.workflows_dir()).unwrap();
+    fs::write(
+        paths.workflows_dir().join("ticket-replay.yaml"),
+        concat!(
+            "name: ticket-replay\n",
+            "profile: personal\n",
+            "inputs:\n",
+            "  ticket: { type: string, required: true }\n",
+            "defaults:\n",
+            "  budget: { minutes: 5 }\n",
+            "acceptance:\n",
+            "  - \"¿Se reinyectó el ticket?\"\n",
+            "steps:\n",
+            "  - id: plan\n",
+            "    role: spec\n",
+            "    context: [ticket]\n",
+            "    mcp: []\n",
+            "    budget: { tokens: 100000, turns: 10, minutes: 5 }\n",
+            "    out: plan.md\n",
+            "  - id: approve-plan\n",
+            "    approval: { show: plan.md, action: \"Aprobar plan\" }\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. Initial run with `ticket=PROJ-52` blocks at approve-plan -> persists input in 0600 `.ref`.
+    let scripted_first = Arc::new(
+        ScriptedExecutor::new(
+            &fixtures_root(),
+            vec![ScriptedCall {
+                program: "claude".to_owned(),
+                fixture_id: "claude/ok".to_owned(),
+                exit_code: None,
+                on_spawn: None,
+            }],
+        )
+        .unwrap(),
+    );
+    let rejecter = spawn_decision_watcher(paths.sqlite_db(), project_id.clone(), false);
+    let inputs = vec!["ticket=PROJ-52".to_owned()];
+    let first_out = tokio::time::timeout(
+        Duration::from_secs(15),
+        execute_run_with_request_file(
+            RunOptions {
+                workflow: "ticket-replay",
+                project: Some(&project_id),
+                inputs: &inputs,
+                cwd: &repo_dir,
+                home: Some(&home),
+                install_signals: false,
+                exit_on_second_signal: false,
+            },
+            None,
+            &loaded,
+            &paths,
+            CancellationToken::new(),
+            move |_job, _art| JobBackends {
+                agent_executor: scripted_first,
+                shell_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+                transport: Arc::new(RecordingTransport::new()),
+                active_groups: ActiveGroups::new(),
+            },
+        ),
+    )
+    .await
+    .expect("ticket-replay initial run should finish")
+    .unwrap();
+    rejecter.await.unwrap();
+    assert_eq!(first_out.exit_code, 3, "stderr: {}", first_out.stderr);
+    let job1 = first_out.job_id.as_ref().expect("blocked ticket job1");
+    let ref1 = paths.request_ref_file(job1);
+    assert!(
+        ref1.is_file(),
+        "blocked job with non-request inputs must keep .ref"
+    );
+    assert_eq!(
+        fs::metadata(&ref1).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 2. Retry reinjects `ticket=PROJ-52`, reaches Done, cancels job1, and removes both `.ref`s.
+    let scripted_retry = Arc::new(
+        ScriptedExecutor::new(
+            &fixtures_root(),
+            vec![ScriptedCall {
+                program: "claude".to_owned(),
+                fixture_id: "claude/ok".to_owned(),
+                exit_code: None,
+                on_spawn: None,
+            }],
+        )
+        .unwrap(),
+    );
+    let approver = spawn_decision_watcher(paths.sqlite_db(), project_id.clone(), true);
+    let scripted_retry_run = Arc::clone(&scripted_retry);
+    let retry_out = tokio::time::timeout(
+        Duration::from_secs(15),
+        execute_retry_with(
+            RetryOptions {
+                job_id: job1,
+                cwd: &repo_dir,
+                home: Some(&home),
+                install_signals: false,
+                exit_on_second_signal: false,
+            },
+            &loaded,
+            &paths,
+            CancellationToken::new(),
+            move |_job, _art| JobBackends {
+                agent_executor: scripted_retry_run,
+                shell_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+                transport: Arc::new(RecordingTransport::new()),
+                active_groups: ActiveGroups::new(),
+            },
+        ),
+    )
+    .await
+    .expect("ticket-replay retry should finish")
+    .unwrap();
+    approver.await.unwrap();
+    assert_eq!(retry_out.exit_code, 0, "stderr: {}", retry_out.stderr);
+    let job2 = retry_out.job_id.as_ref().expect("retried ticket job2");
+    let spawned = scripted_retry.spawned();
+    assert_eq!(spawned.len(), 1);
+    assert!(
+        spawned[0]
+            .stdin
+            .as_deref()
+            .is_some_and(|s| s.contains("PROJ-52")),
+        "retried step must receive original ticket input"
+    );
+    assert!(!ref1.exists());
+    assert!(!paths.request_ref_file(job2).exists());
+
+    // 3. Blocked workflow job without saved `.ref` -> retry rejects cleanly with exit 2 naming `ticket`.
+    let legacy_job = JobId::new("j20261127-140000-leg1").unwrap();
+    let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
+    store
+        .create_job(&project_id, &legacy_job, "ticket-replay")
+        .unwrap();
+    let ts = now_ms();
+    store
+        .append(EventEnvelope {
+            seq: None,
+            ts_ms: ts,
+            profile: Profile::Personal,
+            project: project_id.clone(),
+            job: Some(legacy_job.clone()),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Queued,
+                to: JobStatus::Running,
+            },
+        })
+        .unwrap();
+    store
+        .append(EventEnvelope {
+            seq: None,
+            ts_ms: ts + 10,
+            profile: Profile::Personal,
+            project: project_id.clone(),
+            job: Some(legacy_job.clone()),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Running,
+                to: JobStatus::Blocked,
+            },
+        })
+        .unwrap();
+    drop(store);
+
+    let builds = Arc::new(AtomicUsize::new(0));
+    let builds_run = Arc::clone(&builds);
+    let missing_out = execute_retry_with(
+        RetryOptions {
+            job_id: &legacy_job,
+            cwd: &repo_dir,
+            home: Some(&home),
+            install_signals: false,
+            exit_on_second_signal: false,
+        },
+        &loaded,
+        &paths,
+        CancellationToken::new(),
+        move |_job, _art| {
+            builds_run.fetch_add(1, Ordering::SeqCst);
+            JobBackends {
+                agent_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+                shell_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+                transport: Arc::new(RecordingTransport::new()),
+                active_groups: ActiveGroups::new(),
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing_out.exit_code, 2);
+    assert!(
+        missing_out
+            .stderr
+            .contains("faltan los inputs originales obligatorios")
+            && missing_out.stderr.contains("ticket"),
+        "expected clear missing-inputs error naming ticket, got: {}",
+        missing_out.stderr
+    );
+    assert_eq!(builds.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn requests_dir_symlink_is_rejected_by_write_and_lookup_ref() {
+    let dir = tempdir().unwrap();
+    let paths = isolated_paths(dir.path(), Profile::Personal);
+    let external = dir.path().join("outside");
+    fs::create_dir_all(&external).unwrap();
+    fs::create_dir_all(&paths.state_root).unwrap();
+    symlink(&external, paths.requests_dir()).unwrap();
+
+    let job = JobId::new("j20261127-141000-syml").unwrap();
+    let write_err = write_job_ref(&paths, &job, None, &["ticket=PROJ-52".to_owned()]).unwrap_err();
+    assert_eq!(write_err.code, ErrorCode::PolicyDenied);
+
+    let lookup_err = lookup_job_ref(&paths, &job).unwrap_err();
+    assert_eq!(lookup_err.code, ErrorCode::PolicyDenied);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_startup_failure_rolls_back_queued_job_and_cleans_ref() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let paths = isolated_paths(dir.path(), Profile::Personal);
+    let repo_dir = home.join("Projects/scratch");
+    init_git_repo(&repo_dir);
+
+    let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
+    loaded.guard = loaded.guard.with_home(&home);
+    let project_id = ProjectId::new("scratch").unwrap();
+    create_project(
+        &loaded,
+        &paths,
+        project_id.clone(),
+        "~/Projects/scratch",
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Corrupt `mcp.json` so `build_job_deps` fails deterministically after job creation.
+    fs::create_dir_all(paths.mcp_json().parent().expect("mcp parent")).unwrap();
+    fs::write(paths.mcp_json(), "{invalid json").unwrap();
+
+    let req_file = write_private_request_file(&paths, "startup-fail.md", "pedido temporal\n");
+    let err = execute_run_with_request_file(
+        RunOptions {
+            workflow: "ask",
+            project: Some(&project_id),
+            inputs: &[],
+            cwd: &repo_dir,
+            home: Some(&home),
+            install_signals: false,
+            exit_on_second_signal: false,
+        },
+        Some(&req_file),
+        &loaded,
+        &paths,
+        CancellationToken::new(),
+        move |_job, _art| JobBackends {
+            agent_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+            shell_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+            transport: Arc::new(RecordingTransport::new()),
+            active_groups: ActiveGroups::new(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ConfigInvalid);
+
+    let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
+    assert!(
+        !store.has_live_workflow(&project_id, "ask").unwrap(),
+        "failed startup must not leave a live queued ask job"
+    );
+    let rows = store.jobs(Some(&project_id), 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, JobStatus::Cancelled);
+    assert!(
+        !paths.request_ref_file(&rows[0].job).exists(),
+        "failed startup must clean up private .ref"
+    );
+    assert!(
+        !req_file.exists(),
+        "normal run startup failure must still delete the request file"
+    );
 }

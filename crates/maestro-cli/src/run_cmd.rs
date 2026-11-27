@@ -16,9 +16,7 @@ use maestro_store::Store;
 use tokio_util::sync::CancellationToken;
 
 use crate::config_loader::{self, LoadedProfile};
-use crate::paths::{
-    remove_request_ref, resolve_workflow_path_from, write_request_ref, ConfigPaths,
-};
+use crate::paths::{remove_request_ref, resolve_workflow_path_from, write_job_ref, ConfigPaths};
 use crate::signals::spawn_signal_watcher;
 use crate::validate_cmd::validate_workflow;
 use crate::wiring::{
@@ -377,9 +375,51 @@ where
 
     let job_id = JobId::generate(now_ms());
     let workflow_name = plan.workflow().name.clone();
-    store.create_job_with_runner(&project_cfg.id, &job_id, &workflow_name, std::process::id())?;
-    if let Some(ref guard) = request_file_guard {
-        write_request_ref(paths, &job_id, guard.path())?;
+    let non_request_inputs: Vec<String> = opts
+        .inputs
+        .iter()
+        .filter(|kv| !matches!(kv.split_once('='), Some((k, _)) if k.trim() == "request"))
+        .cloned()
+        .collect();
+    let has_job_ref = request_file_guard.is_some() || !non_request_inputs.is_empty();
+    if has_job_ref {
+        write_job_ref(
+            paths,
+            &job_id,
+            request_file_guard.as_ref().map(RequestFileGuard::path),
+            &non_request_inputs,
+        )?;
+    }
+
+    let single_live = workflow_name == "ask";
+    if let Err(err) = store.create_job_with_runner_atomic(
+        &project_cfg.id,
+        &job_id,
+        &workflow_name,
+        std::process::id(),
+        single_live,
+        retry_of,
+    ) {
+        if has_job_ref {
+            remove_request_ref(paths, &job_id);
+        }
+        if matches!(err.code, ErrorCode::PolicyDenied | ErrorCode::ConfigInvalid) {
+            let _ = writeln!(stderr, "error: {err}");
+            return Ok(RunOutcome {
+                exit_code: 2,
+                job_id: None,
+                report: None,
+                stdout: String::new(),
+                stderr,
+            });
+        }
+        return Err(err);
+    }
+
+    if let Some(source_job) = retry_of {
+        // Original blocked job was atomically marked `cancelled`; drop its `.ref` immediately so
+        // it cannot be retried again or dangle if the new job blocks.
+        remove_request_ref(paths, source_job);
     }
     if let Some(short_sha) = request_short_sha {
         let _ = store.append(EventEnvelope {
@@ -421,7 +461,7 @@ where
         });
     }
 
-    let job_deps = build_job_deps(
+    let job_deps = match build_job_deps(
         &effective_loaded,
         &project_cfg,
         &effective_loaded.guard,
@@ -429,7 +469,20 @@ where
         Arc::clone(&store),
         &backends,
         notifier_build.notifier,
-    )?;
+    ) {
+        Ok(deps) => deps,
+        Err(err) => {
+            abort_unstarted_job(
+                &store,
+                effective_loaded.profile.name,
+                &project_cfg.id,
+                &job_id,
+                paths,
+                preserve_request_on_early_exit,
+            );
+            return Err(err);
+        }
+    };
 
     let job_env = JobEnv {
         profile: effective_loaded.profile.name,
@@ -440,6 +493,33 @@ where
     };
 
     let bg_shutdown = CancellationToken::new();
+
+    let sig_task = if opts.install_signals {
+        let controls: Arc<dyn ControlQueue> = store.clone();
+        match spawn_signal_watcher(
+            controls,
+            job_id.clone(),
+            cancel.clone(),
+            backends.active_groups.clone(),
+            bg_shutdown.clone(),
+            opts.exit_on_second_signal,
+        ) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                abort_unstarted_job(
+                    &store,
+                    effective_loaded.profile.name,
+                    &job_env.project.id,
+                    &job_id,
+                    paths,
+                    preserve_request_on_early_exit,
+                );
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
 
     let hb_task = {
         let store_hb = Arc::clone(&store);
@@ -460,20 +540,6 @@ where
         })
     };
 
-    let sig_task = if opts.install_signals {
-        let controls: Arc<dyn ControlQueue> = store.clone();
-        Some(spawn_signal_watcher(
-            controls,
-            job_id.clone(),
-            cancel.clone(),
-            backends.active_groups.clone(),
-            bg_shutdown.clone(),
-            opts.exit_on_second_signal,
-        )?)
-    } else {
-        None
-    };
-
     let report = run_job(plan, job_env, job_deps, cancel).await;
 
     if matches!(report.status, JobStatus::Done | JobStatus::Cancelled) {
@@ -482,9 +548,6 @@ where
             drop(guard);
         }
         remove_request_ref(paths, &job_id);
-        if let Some(source_job) = retry_of {
-            remove_request_ref(paths, source_job);
-        }
     } else if let Some(ref mut guard) = request_file_guard {
         // Hotfix 0003b: keep the 0600 request file and private `<job>.ref` for blocked jobs.
         guard.disarm();
@@ -523,6 +586,50 @@ where
         stderr,
     };
     Ok(outcome)
+}
+
+fn abort_unstarted_job(
+    store: &Store,
+    profile: maestro_core::Profile,
+    project: &ProjectId,
+    job_id: &JobId,
+    paths: &ConfigPaths,
+    preserve_for_retry: bool,
+) {
+    let target = if preserve_for_retry {
+        JobStatus::Blocked
+    } else {
+        JobStatus::Cancelled
+    };
+    let to_running = store.append(EventEnvelope {
+        seq: None,
+        ts_ms: now_ms(),
+        profile,
+        project: project.clone(),
+        job: Some(job_id.clone()),
+        step: None,
+        event: Event::JobStatusChanged {
+            from: JobStatus::Queued,
+            to: JobStatus::Running,
+        },
+    });
+    if to_running.is_ok() {
+        let _ = store.append(EventEnvelope {
+            seq: None,
+            ts_ms: now_ms(),
+            profile,
+            project: project.clone(),
+            job: Some(job_id.clone()),
+            step: None,
+            event: Event::JobStatusChanged {
+                from: JobStatus::Running,
+                to: target,
+            },
+        });
+    }
+    if !preserve_for_retry {
+        remove_request_ref(paths, job_id);
+    }
 }
 
 fn status_to_exit_code(status: JobStatus) -> u8 {
@@ -606,6 +713,15 @@ fn load_and_validate_request_file(
     }
 
     let requests_dir = paths.state_root.join("requests");
+    if matches!(fs::symlink_metadata(&requests_dir), Ok(meta) if meta.file_type().is_symlink()) {
+        return Err(MaestroError::new(
+            ErrorCode::PolicyDenied,
+            format!(
+                "el directorio de pedidos '{}' no puede ser un symlink",
+                requests_dir.display()
+            ),
+        ));
+    }
     let canon_dir = fs::canonicalize(&requests_dir).map_err(|_| {
         MaestroError::new(
             ErrorCode::PolicyDenied,

@@ -13,10 +13,10 @@ use std::sync::{Mutex, MutexGuard};
 use maestro_core::{
     now_ms, sanitize_step_detail, sha256_hex, truncate_log_line, AgentKind, Control, ControlOrigin,
     ControlQueue, ControlRow, ErrorCode, Event, EventEnvelope, EventSink, IdempotencyLedger,
-    IdempotencyState, JobId, MaestroError, Profile, ProjectId, Result, SessionRegistry, StepId,
-    LOG_LINE_MAX_CHARS,
+    IdempotencyState, JobId, JobStatus, MaestroError, Profile, ProjectId, Result, SessionRegistry,
+    StepId, LOG_LINE_MAX_CHARS,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 pub use approvals::{ApprovalRow, ApprovalStatus};
 pub use jobs::JobRow;
@@ -119,6 +119,100 @@ impl Store {
         events::insert_event(&tx, &envelope)?;
 
         tx.commit().map_err(store_err)
+    }
+
+    /// Atomically creates a new job with runner metadata inside an `IMMEDIATE` SQLite transaction.
+    ///
+    /// - When `single_live_for_workflow` is `true` (e.g. `ask`), rejects creation with
+    ///   `PolicyDenied` if any live job already exists for `(project, workflow)` (no `LIMIT`).
+    /// - When `retry_of` is `Some(orig)`, verifies `orig` belongs to `project` and is `blocked`,
+    ///   transitions `orig` from `blocked -> cancelled` in the same transaction, and emits
+    ///   `Event::JobStatusChanged` so the same blocked job cannot be retried twice.
+    pub fn create_job_with_runner_atomic(
+        &self,
+        project: &ProjectId,
+        job: &JobId,
+        workflow: &str,
+        pid: u32,
+        single_live_for_workflow: bool,
+        retry_of: Option<&JobId>,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_err)?;
+        let ts = now_ms();
+
+        if single_live_for_workflow && jobs::has_live_workflow(&tx, project, workflow)? {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                format!("ya hay un pedido corriendo en {project}"),
+            ));
+        }
+
+        if let Some(orig) = retry_of {
+            let orig_row = jobs::get_job(&tx, orig)?.ok_or_else(|| {
+                MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!("el job '{orig}' no existe en el perfil '{}'", self.profile),
+                )
+            })?;
+            if orig_row.project != *project {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!(
+                        "el job '{orig}' pertenece al proyecto '{}', no a '{project}'",
+                        orig_row.project
+                    ),
+                ));
+            }
+            if orig_row.status != JobStatus::Blocked {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!(
+                        "el job '{orig}' no está bloqueado (estado: {})",
+                        orig_row.status
+                    ),
+                ));
+            }
+            jobs::apply_status_change(&tx, orig, JobStatus::Blocked, JobStatus::Cancelled, ts)?;
+            let cancel_env = EventEnvelope {
+                seq: None,
+                ts_ms: ts,
+                profile: self.profile,
+                project: project.clone(),
+                job: Some(orig.clone()),
+                step: None,
+                event: Event::JobStatusChanged {
+                    from: JobStatus::Blocked,
+                    to: JobStatus::Cancelled,
+                },
+            };
+            events::insert_event(&tx, &cancel_env)?;
+        }
+
+        jobs::insert_job_with_runner(&tx, project, job, workflow, pid, ts)?;
+
+        let envelope = EventEnvelope {
+            seq: None,
+            ts_ms: ts,
+            profile: self.profile,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: None,
+            event: Event::JobCreated {
+                workflow: workflow.to_owned(),
+            },
+        };
+        events::insert_event(&tx, &envelope)?;
+
+        tx.commit().map_err(store_err)
+    }
+
+    /// Returns `true` when any live job exists for `(project, workflow)` without row limits.
+    pub fn has_live_workflow(&self, project: &ProjectId, workflow: &str) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        jobs::has_live_workflow(&conn, project, workflow)
     }
 
     pub fn heartbeat(&self, job: &JobId, pid: u32) -> Result<()> {

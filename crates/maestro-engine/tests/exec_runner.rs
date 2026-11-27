@@ -1352,9 +1352,14 @@ steps:
             _ => None,
         })
         .expect("StepFinished detail expected");
-    assert!(!sf1.contains('\n'));
-    assert!(!sf1.contains('\x07'));
-    assert!(sf1.starts_with("step exceeded turns budget: 11 > 10"));
+    assert_eq!(sf1, "step exceeded turns budget: 11 > 10");
+    for ev in sink1.events() {
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !json.contains("AGENT_SECRET_LINE"),
+            "event log must never persist trailing free agent text: {json}"
+        );
+    }
 
     let sent1 = notifier1.sent();
     assert_eq!(sent1.len(), 1);
@@ -1372,15 +1377,15 @@ steps:
         "ntfy reason must never contain free agent text"
     );
 
-    // 2. Unknown error with long free agent text (> 200 chars): StepFinished capped at 200 chars,
-    // and ntfy reason contains only the lowercased ErrorCode (no free text).
+    // 2. Unknown error with free agent text (> 200 chars): free text is NEVER persisted in
+    // StepFinished.detail (stored as None), and ntfy reason contains only lowercased ErrorCode.
     let mut unknown_fail = fail_role_report(ErrorCode::Unknown, vec![]);
     unknown_fail.result.error_detail = Some(format!("SECRET_FREE_TEXT_{}", "x".repeat(250)));
     let roles2 = Arc::new(FakeRoleBackend::new(vec![unknown_fail]));
-    let (deps2, sink2, _, _, notifier2) = make_deps(shell, roles2);
+    let (deps2, sink2, _, _, notifier2) = make_deps(shell.clone(), roles2);
 
     let r2 = run_job(
-        plan,
+        plan.clone(),
         test_env(&repo, "j-det-2"),
         deps2,
         CancellationToken::new(),
@@ -1390,18 +1395,57 @@ steps:
     let sf2 = sink2
         .events()
         .into_iter()
-        .find_map(|e| match e.event {
-            Event::StepFinished {
-                outcome: Outcome::Failure(ErrorCode::Unknown),
-                detail,
-                ..
-            } => detail,
-            _ => None,
+        .find(|e| {
+            matches!(
+                e.event,
+                Event::StepFinished {
+                    outcome: Outcome::Failure(ErrorCode::Unknown),
+                    ..
+                }
+            )
         })
-        .expect("StepFinished detail expected");
-    assert_eq!(sf2.chars().count(), maestro_core::LOG_LINE_MAX_CHARS);
+        .expect("StepFinished event expected");
+    assert!(
+        matches!(sf2.event, Event::StepFinished { detail: None, .. }),
+        "free agent text must not be persisted in StepFinished.detail, got: {:?}",
+        sf2.event
+    );
+    for ev in sink2.events() {
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !json.contains("SECRET_FREE_TEXT_"),
+            "event log must never persist free agent text: {json}"
+        );
+    }
 
     let sent2 = notifier2.sent();
     assert_eq!(sent2.len(), 1);
     assert_eq!(sent2[0].reason.as_deref(), Some("unknown"));
+
+    // 3. PolicyDenied with adapter stderr / command path must also persist detail = None.
+    let mut policy_fail = fail_role_report(ErrorCode::PolicyDenied, vec![]);
+    policy_fail.result.error_detail =
+        Some("claude permission denied: Bash(cat /etc/secret)".to_owned());
+    let roles3 = Arc::new(FakeRoleBackend::new(vec![policy_fail]));
+    let (deps3, sink3, _, _, notifier3) = make_deps(shell, roles3);
+
+    let r3 = run_job(
+        plan,
+        test_env(&repo, "j-det-3"),
+        deps3,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(r3.status, JobStatus::Blocked);
+    for ev in sink3.events() {
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !json.contains("/etc/secret"),
+            "event log must never persist adapter stderr/paths: {json}"
+        );
+    }
+    assert_eq!(
+        notifier3.sent()[0].reason.as_deref(),
+        Some("permiso denegado")
+    );
 }

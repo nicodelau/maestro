@@ -32,7 +32,7 @@ use ratatui::Terminal;
 use tempfile::tempdir;
 
 use crate::config_loader::load_profile;
-use crate::paths::{write_request_ref, ConfigPaths, REQUEST_GONE_MSG};
+use crate::paths::{write_job_ref, ConfigPaths, REQUEST_GONE_MSG};
 use crate::project_cmd::create_project;
 use crate::tui_runner::{
     build_app, dispatch_ui_commands_with, prepare_log_file, refresh_views_and_launches,
@@ -1261,7 +1261,7 @@ fn key_r_dispatches_retry_spawn_and_enforces_guards() {
 
     let secret_text = "TUI_RETRY_SECRET_9911";
     let req_file = write_request_file(&paths.state_root, &alpha_id, ts, secret_text).unwrap();
-    write_request_ref(&paths, &blocked_job, &req_file).unwrap();
+    write_job_ref(&paths, &blocked_job, Some(&req_file), &[]).unwrap();
 
     let spawner = RecordingSpawner::default();
     let tracker = LaunchTracker::new();
@@ -1332,7 +1332,7 @@ fn key_r_dispatches_retry_spawn_and_enforces_guards() {
     // 3. One-live-ask-per-project rule: if another live `ask` job appears in store before refresh,
     //    dispatching `R` rejects with "ya hay un pedido corriendo en alpha" and spawns nothing.
     let req_file2 = write_request_file(&paths.state_root, &alpha_id, ts + 1, secret_text).unwrap();
-    write_request_ref(&paths, &blocked_job, &req_file2).unwrap();
+    write_job_ref(&paths, &blocked_job, Some(&req_file2), &[]).unwrap();
     let live_job = JobId::new("j20261127-121500-live").unwrap();
     store
         .create_job_with_runner(&alpha_id, &live_job, "ask", 5151)

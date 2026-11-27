@@ -80,29 +80,11 @@ pub fn truncate_log_line(text: &str) -> String {
     text.chars().take(LOG_LINE_MAX_CHARS).collect()
 }
 
-/// Sanitizes a failure detail for `Event::StepFinished`: single line, control chars stripped,
-/// bounded to [`LOG_LINE_MAX_CHARS`] characters.
+/// Sanitizes a failure detail for `Event::StepFinished`: keeps only recognized structured
+/// budget/timeout details (reconstructed purely from parsed integers); returns `None` for any
+/// free agent text, stderr, or arbitrary messages so free text never reaches the event log.
 pub fn sanitize_step_detail(raw: &str) -> Option<String> {
-    let mut cleaned = String::with_capacity(raw.len().min(LOG_LINE_MAX_CHARS));
-    let mut prev_space = true;
-    for ch in raw.chars() {
-        if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
-            }
-        } else if !ch.is_control() {
-            cleaned.push(ch);
-            prev_space = false;
-        }
-    }
-    let bounded = truncate_log_line(&cleaned);
-    let trimmed = bounded.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
+    crate::error::canonical_step_detail(raw)
 }
 
 pub fn now_ms() -> i64 {

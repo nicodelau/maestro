@@ -5,6 +5,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use maestro_core::{ErrorCode, JobId, MaestroError, Profile, ProjectId, Result};
+use serde::{Deserialize, Serialize};
 
 /// Compile-time path to the Maestro workspace root (`crates/maestro-cli/../..`).
 pub const COMPILED_MAESTRO_HOME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -13,7 +14,7 @@ pub const COMPILED_MAESTRO_HOME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..
 pub const REQUEST_GONE_MSG: &str =
     "el pedido original ya no está; volvé a escribirlo con i en la TUI";
 
-const REQUEST_REF_MAX_BYTES: u64 = 4096;
+const REQUEST_REF_MAX_BYTES: u64 = 64 * 1024;
 
 /// Profile-scoped configuration and state roots.
 ///
@@ -261,11 +262,24 @@ fn canonicalize_maestro_dir(path: &Path, source: &str) -> Result<PathBuf> {
     })
 }
 
-/// Result of resolving `<state_root>/requests/<job>.ref`.
+/// Private JSON payload stored inside `<state_root>/requests/<job>.ref` (`0600`).
+///
+/// Never stores raw `request` text: `request_file` is only a relative path inside `requests/`,
+/// and `inputs` contains only non-request `key=value` CLI inputs needed to replay the workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedJobRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inputs: Vec<String>,
+}
+
+/// Resolved contents of `<state_root>/requests/<job>.ref`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RequestRefLookup {
-    Found(PathBuf),
-    Missing,
+pub struct ResolvedJobRef {
+    pub request_file: Option<PathBuf>,
+    pub request_file_missing: bool,
+    pub inputs: Vec<String>,
 }
 
 /// Returns the current process effective UID on Unix without using `unsafe`.
@@ -283,71 +297,151 @@ pub fn current_effective_uid() -> Option<u32> {
     fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 
-/// Records the private request-file reference for `job` in `<state_root>/requests/<job>.ref`
-/// (`0600`, inside `0700` requests dir). Stores only the relative path inside `requests/`, never
-/// the request text, and is never emitted to the event log.
-pub fn write_request_ref(paths: &ConfigPaths, job: &JobId, request_file: &Path) -> Result<PathBuf> {
-    let req_dir = paths.requests_dir();
-    fs::create_dir_all(&req_dir).map_err(|err| {
+/// Ensures `dir` exists as a real directory (never a symlink) with mode `0700` on Unix.
+pub fn ensure_strict_dir(dir: &Path, label: &str) -> Result<()> {
+    reject_symlink_dir(dir, label)?;
+    fs::create_dir_all(dir).map_err(|err| {
         MaestroError::new(
             ErrorCode::StoreError,
-            format!(
-                "failed to create requests dir '{}': {err}",
-                req_dir.display()
-            ),
+            format!("failed to create {label} dir '{}': {err}", dir.display()),
         )
     })?;
+    reject_symlink_dir(dir, label)?;
     #[cfg(unix)]
     {
-        fs::set_permissions(&req_dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
             MaestroError::new(
                 ErrorCode::StoreError,
                 format!(
-                    "failed to set permissions on requests dir '{}': {err}",
-                    req_dir.display()
+                    "failed to set permissions on {label} dir '{}': {err}",
+                    dir.display()
                 ),
             )
         })?;
     }
+    Ok(())
+}
 
-    let canon_dir = fs::canonicalize(&req_dir).map_err(|err| {
+fn reject_symlink_dir(dir: &Path, label: &str) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(MaestroError::new(
+                    ErrorCode::PolicyDenied,
+                    format!("{label} dir '{}' must not be a symlink", dir.display()),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!("{label} path '{}' must be a directory", dir.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(MaestroError::new(
+            ErrorCode::StoreError,
+            format!("failed to inspect {label} dir '{}': {err}", dir.display()),
+        )),
+    }
+}
+
+fn is_request_kv(kv: &str) -> bool {
+    matches!(kv.split_once('='), Some((key, _)) if key.trim() == "request")
+}
+
+/// Records private retry metadata for `job` in `<state_root>/requests/<job>.ref`
+/// (`0600`, inside `0700` non-symlink `requests/`).
+///
+/// Stores only the relative path to `request_file` (never request contents) and non-request
+/// `key=value` inputs, and is never emitted to the event log.
+pub fn write_job_ref(
+    paths: &ConfigPaths,
+    job: &JobId,
+    request_file: Option<&Path>,
+    non_request_inputs: &[String],
+) -> Result<PathBuf> {
+    let req_dir = paths.requests_dir();
+    ensure_strict_dir(&req_dir, "requests")?;
+
+    let rel_request_file = if let Some(rf) = request_file {
+        let rf_meta = fs::symlink_metadata(rf).map_err(|err| {
+            MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!("failed to inspect request file '{}': {err}", rf.display()),
+            )
+        })?;
+        if rf_meta.file_type().is_symlink() {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                format!("request file '{}' must not be a symlink", rf.display()),
+            ));
+        }
+
+        let canon_dir = fs::canonicalize(&req_dir).map_err(|err| {
+            MaestroError::new(
+                ErrorCode::StoreError,
+                format!(
+                    "failed to resolve requests dir '{}': {err}",
+                    req_dir.display()
+                ),
+            )
+        })?;
+        let canon_file = fs::canonicalize(rf).map_err(|err| {
+            MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!("failed to resolve request file '{}': {err}", rf.display()),
+            )
+        })?;
+        let rel = canon_file.strip_prefix(&canon_dir).map_err(|_| {
+            MaestroError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "request file '{}' is outside '{}'",
+                    rf.display(),
+                    req_dir.display()
+                ),
+            )
+        })?;
+        let rel_str = rel.to_str().ok_or_else(|| {
+            MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                "request file path is not valid UTF-8",
+            )
+        })?;
+        if rel_str.is_empty() {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                "request file path must not point to requests directory",
+            ));
+        }
+        Some(rel_str.to_owned())
+    } else {
+        None
+    };
+
+    let filtered_inputs: Vec<String> = non_request_inputs
+        .iter()
+        .filter(|kv| !is_request_kv(kv))
+        .cloned()
+        .collect();
+
+    let payload = SavedJobRef {
+        request_file: rel_request_file,
+        inputs: filtered_inputs,
+    };
+    let mut encoded = serde_json::to_string(&payload).map_err(|err| {
         MaestroError::new(
             ErrorCode::StoreError,
-            format!(
-                "failed to resolve requests dir '{}': {err}",
-                req_dir.display()
-            ),
+            format!("failed to serialize request ref for '{job}': {err}"),
         )
     })?;
-    let canon_file = fs::canonicalize(request_file).map_err(|err| {
-        MaestroError::new(
-            ErrorCode::ConfigInvalid,
-            format!(
-                "failed to resolve request file '{}': {err}",
-                request_file.display()
-            ),
-        )
-    })?;
-    let rel = canon_file.strip_prefix(&canon_dir).map_err(|_| {
-        MaestroError::new(
-            ErrorCode::PolicyDenied,
-            format!(
-                "request file '{}' is outside '{}'",
-                request_file.display(),
-                req_dir.display()
-            ),
-        )
-    })?;
-    let rel_str = rel.to_str().ok_or_else(|| {
-        MaestroError::new(
-            ErrorCode::ConfigInvalid,
-            "request file path is not valid UTF-8",
-        )
-    })?;
-    if rel_str.is_empty() {
+    encoded.push('\n');
+    if encoded.len() as u64 > REQUEST_REF_MAX_BYTES {
         return Err(MaestroError::new(
-            ErrorCode::PolicyDenied,
-            "request file path must not point to requests directory",
+            ErrorCode::ConfigInvalid,
+            format!("request ref for '{job}' exceeds maximum allowed size"),
         ));
     }
 
@@ -379,50 +473,61 @@ pub fn write_request_ref(paths: &ConfigPaths, job: &JobId, request_file: &Path) 
     })?;
     #[cfg(unix)]
     {
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|err| {
-                MaestroError::new(
-                    ErrorCode::StoreError,
-                    format!(
-                        "failed to set permissions on request ref '{}': {err}",
-                        ref_path.display()
-                    ),
-                )
-            })?;
-    }
-    file.write_all(format!("{rel_str}\n").as_bytes())
-        .map_err(|err| {
-            MaestroError::new(
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&ref_path);
+            return Err(MaestroError::new(
                 ErrorCode::StoreError,
                 format!(
-                    "failed to write request ref '{}': {err}",
+                    "failed to set permissions on request ref '{}': {err}",
                     ref_path.display()
                 ),
-            )
-        })?;
-    file.sync_all().map_err(|err| {
-        MaestroError::new(
+            ));
+        }
+    }
+    if let Err(err) = file.write_all(encoded.as_bytes()) {
+        let _ = fs::remove_file(&ref_path);
+        return Err(MaestroError::new(
+            ErrorCode::StoreError,
+            format!(
+                "failed to write request ref '{}': {err}",
+                ref_path.display()
+            ),
+        ));
+    }
+    if let Err(err) = file.sync_all() {
+        let _ = fs::remove_file(&ref_path);
+        return Err(MaestroError::new(
             ErrorCode::StoreError,
             format!("failed to sync request ref '{}': {err}", ref_path.display()),
-        )
-    })?;
+        ));
+    }
 
     Ok(ref_path)
 }
 
 /// Best-effort deletion of `<state_root>/requests/<job>.ref`.
 pub fn remove_request_ref(paths: &ConfigPaths, job: &JobId) {
+    let req_dir = paths.requests_dir();
+    if matches!(fs::symlink_metadata(&req_dir), Ok(meta) if meta.file_type().is_symlink()) {
+        return;
+    }
     let _ = fs::remove_file(paths.request_ref_file(job));
 }
 
-/// Resolves `<state_root>/requests/<job>.ref`, enforcing non-symlink, owner euid, mode `0600`,
-/// and containment inside `<state_root>/requests/`.
-pub fn lookup_request_ref(paths: &ConfigPaths, job: &JobId) -> Result<RequestRefLookup> {
+/// Resolves `<state_root>/requests/<job>.ref`, enforcing non-symlink `requests/` and `.ref`,
+/// owner euid, mode `0600`, and containment inside `<state_root>/requests/`.
+///
+/// Accepts both the current JSON format (`request_file` + non-request `inputs`) and legacy
+/// plain-text single-path `.ref` files.
+pub fn lookup_job_ref(paths: &ConfigPaths, job: &JobId) -> Result<Option<ResolvedJobRef>> {
+    let req_dir = paths.requests_dir();
+    reject_symlink_dir(&req_dir, "requests")?;
+
     let ref_path = paths.request_ref_file(job);
     let lmeta = match fs::symlink_metadata(&ref_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(RequestRefLookup::Missing);
+            return Ok(None);
         }
         Err(err) => {
             return Err(MaestroError::new(
@@ -560,34 +665,71 @@ pub fn lookup_request_ref(paths: &ConfigPaths, job: &JobId) -> Result<RequestRef
     })?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(RequestRefLookup::Missing);
+        return Ok(None);
     }
 
-    let rel = Path::new(trimmed);
-    if rel.is_absolute()
-        || rel.components().any(|c| {
-            matches!(
-                c,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+    let saved: SavedJobRef = if trimmed.starts_with('{') {
+        serde_json::from_str(trimmed).map_err(|err| {
+            MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "referencia de pedido '{}' tiene formato inválido: {err}",
+                    ref_path.display()
+                ),
             )
-        })
-    {
-        return Err(MaestroError::new(
-            ErrorCode::PolicyDenied,
-            "referencia de pedido inválida (ruta fuera de requests/)",
-        ));
-    }
+        })?
+    } else {
+        SavedJobRef {
+            request_file: Some(trimmed.to_owned()),
+            inputs: Vec::new(),
+        }
+    };
 
-    let target = paths.requests_dir().join(rel);
-    match fs::symlink_metadata(&target) {
-        Ok(_) => Ok(RequestRefLookup::Found(target)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(RequestRefLookup::Missing),
-        Err(err) => Err(MaestroError::new(
-            ErrorCode::ConfigInvalid,
-            format!(
-                "no se pudo inspeccionar --request-file '{}': {err}",
-                target.display()
-            ),
-        )),
-    }
+    let (request_file, request_file_missing) = if let Some(rel_str) = saved.request_file {
+        let rel_trimmed = rel_str.trim();
+        let rel = Path::new(rel_trimmed);
+        if rel_trimmed.is_empty()
+            || rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(MaestroError::new(
+                ErrorCode::PolicyDenied,
+                "referencia de pedido inválida (ruta fuera de requests/)",
+            ));
+        }
+
+        let target = req_dir.join(rel);
+        match fs::symlink_metadata(&target) {
+            Ok(_) => (Some(target), false),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (None, true),
+            Err(err) => {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    format!(
+                        "no se pudo inspeccionar --request-file '{}': {err}",
+                        target.display()
+                    ),
+                ));
+            }
+        }
+    } else {
+        (None, false)
+    };
+
+    let inputs = saved
+        .inputs
+        .into_iter()
+        .filter(|kv| !is_request_kv(kv))
+        .collect();
+
+    Ok(Some(ResolvedJobRef {
+        request_file,
+        request_file_missing,
+        inputs,
+    }))
 }

@@ -192,15 +192,29 @@ fn step_finished_detail_serde_compat_and_sanitization() {
     let serialized_none = serde_json::to_string(&decoded_ok).expect("serialize none detail");
     assert!(!serialized_none.contains("detail"));
 
-    // Sanitizer enforces single line, control chars stripped, max 200 chars.
+    // Sanitizer allows only structured budget/timeout details (reconstructed from parsed numbers)
+    // and strips all free agent text, stderr, or paths.
     assert_eq!(
         sanitize_step_detail("step exceeded turns budget: 11 > 10\n\x00\x07extra\tline"),
-        Some("step exceeded turns budget: 11 > 10 extra line".to_owned())
+        Some("step exceeded turns budget: 11 > 10".to_owned())
     );
+    assert_eq!(
+        sanitize_step_detail("step exceeded token budget: 61234 > 60000\nSECRET_TAIL"),
+        Some("step exceeded token budget: 61234 > 60000".to_owned())
+    );
+    assert_eq!(
+        sanitize_step_detail("step timed out after 900000ms\nstderr"),
+        Some("step timed out after 900000ms".to_owned())
+    );
+    assert_eq!(sanitize_step_detail("step timed out after 0ms"), None);
+    assert_eq!(
+        sanitize_step_detail("claude permission denied: Bash(cat /etc/secret)"),
+        None
+    );
+    assert_eq!(sanitize_step_detail("SECRET_FREE_TEXT_123"), None);
     assert_eq!(sanitize_step_detail("   \n\r\t\x00  "), None);
     let long = "é".repeat(LOG_LINE_MAX_CHARS + 50);
-    let bounded = sanitize_step_detail(&long).expect("non-empty bounded detail");
-    assert_eq!(bounded.chars().count(), LOG_LINE_MAX_CHARS);
+    assert_eq!(sanitize_step_detail(&long), None);
 }
 
 #[test]
