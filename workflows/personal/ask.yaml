@@ -14,7 +14,8 @@ steps:
     role: spec
     context: [request]
     mcp: []
-    budget: { tokens: 60000, turns: 10, minutes: 5 }
+    # 0003b (27/11): opus en repos reales (app-link) necesita >10 turnos; cache_read no cuenta (D4)
+    budget: { tokens: 300000, turns: 40, minutes: 15 }
     out: plan.md
 
   - id: approve-plan
@@ -46,5 +47,5 @@ steps:
     role: review
     context: [plan.md, handoff.md, status.txt, diff.patch]
     mcp: []
-    budget: { tokens: 80000, turns: 10, minutes: 5 }
+    budget: { tokens: 200000, turns: 30, minutes: 10 }
     out: review.md
