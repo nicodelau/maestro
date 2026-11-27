@@ -131,6 +131,9 @@ fn projection_resets_failure_and_job_tokens_on_new_job() {
             step: None,
             event: Event::JobCreated {
                 workflow: "wf".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         },
         EventEnvelope {
@@ -186,6 +189,9 @@ fn projection_resets_failure_and_job_tokens_on_new_job() {
             step: None,
             event: Event::JobCreated {
                 workflow: "wf".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         },
         EventEnvelope {

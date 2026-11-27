@@ -93,6 +93,9 @@ fn event_kinds_unique_snake_case() {
     let all_events = [
         Event::JobCreated {
             workflow: "hello-e2e".to_owned(),
+            ticket: None,
+            repos: Vec::new(),
+            cwd_repo: None,
         },
         Event::JobStatusChanged {
             from: JobStatus::Queued,

@@ -7,8 +7,8 @@ use maestro_core::{
     StepStatus,
 };
 use maestro_tui::{
-    App, ArtifactPreview, CreateProjectField, Keymap, ModalState, ProjectView, ResolvedTheme,
-    Session, UiCommand,
+    App, ArtifactPreview, Keymap, ModalState, ProjectModalFocus, ProjectView, RepoDraft, RepoField,
+    ResolvedTheme, Session, UiCommand,
 };
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -254,6 +254,9 @@ fn approval_detail_shows_full_wrapped_summary() {
                 None,
                 Event::JobCreated {
                     workflow: "ask".to_owned(),
+                    ticket: None,
+                    repos: Vec::new(),
+                    cwd_repo: None,
                 },
             ),
             make_env(
@@ -335,6 +338,9 @@ fn step_artifact_preview_shows_plan_handoff_review() {
                 None,
                 Event::JobCreated {
                     workflow: "ask".to_owned(),
+                    ticket: None,
+                    repos: Vec::new(),
+                    cwd_repo: None,
                 },
             ),
             make_env(
@@ -462,37 +468,41 @@ fn create_project_modal_switches_fields_and_has_no_phase1_placeholder() {
     app.handle_key(&mut km, ctrl('a'));
     app.handle_key(&mut km, plain('c'));
     assert!(matches!(
-        app.modal,
-        Some(ModalState::CreateProject {
-            focus: CreateProjectField::Id,
-            ..
-        })
+        &app.modal,
+        Some(ModalState::CreateProject { modal }) if modal.focus == ProjectModalFocus::Id
     ));
 
     let rendered = render_with_size(&app, 100, 30);
     assert!(rendered.contains("NUEVO PROYECTO"));
     assert!(rendered.contains("id:"));
-    assert!(rendered.contains("ruta del repo:"));
-    assert!(rendered.contains("check (opc.):"));
+    assert!(rendered.contains("path:"));
+    assert!(rendered.contains("check:"));
     assert!(!rendered.contains("no disponible en Fase 1"));
 
     type_str(&mut app, &mut km, "nuevo");
     app.handle_key(&mut km, key(KeyCode::Tab));
     assert!(matches!(
-        app.modal,
-        Some(ModalState::CreateProject {
-            focus: CreateProjectField::Repo,
-            ..
-        })
+        &app.modal,
+        Some(ModalState::CreateProject { modal }) if modal.focus == ProjectModalFocus::Name
     ));
-    type_str(&mut app, &mut km, "~/Projects/nuevo");
     app.handle_key(&mut km, key(KeyCode::Tab));
     assert!(matches!(
-        app.modal,
-        Some(ModalState::CreateProject {
-            focus: CreateProjectField::Check,
-            ..
-        })
+        &app.modal,
+        Some(ModalState::CreateProject { modal })
+            if modal.focus == ProjectModalFocus::Repo { row: 0, field: RepoField::Name }
+    ));
+    app.handle_key(&mut km, key(KeyCode::Tab));
+    assert!(matches!(
+        &app.modal,
+        Some(ModalState::CreateProject { modal })
+            if modal.focus == ProjectModalFocus::Repo { row: 0, field: RepoField::Path }
+    ));
+    type_str(&mut app, &mut km, "~/Projects/nuevo");
+    app.handle_key(&mut km, key(KeyCode::Down));
+    assert!(matches!(
+        &app.modal,
+        Some(ModalState::CreateProject { modal })
+            if modal.focus == ProjectModalFocus::Repo { row: 0, field: RepoField::Check }
     ));
     app.handle_key(&mut km, key(KeyCode::Esc));
     assert!(app.modal.is_none());
@@ -509,14 +519,14 @@ fn modal_check_field_is_split_into_argv() {
     app.handle_key(&mut km, plain('c'));
     type_str(&mut app, &mut km, "mi-app");
     app.handle_key(&mut km, key(KeyCode::Tab));
-    type_str(&mut app, &mut km, "~/Projects/mi-app");
     app.handle_key(&mut km, key(KeyCode::Tab));
+    app.handle_key(&mut km, key(KeyCode::Tab));
+    type_str(&mut app, &mut km, "~/Projects/mi-app");
+    app.handle_key(&mut km, key(KeyCode::Down));
     assert!(matches!(
-        app.modal,
-        Some(ModalState::CreateProject {
-            focus: CreateProjectField::Check,
-            ..
-        })
+        &app.modal,
+        Some(ModalState::CreateProject { modal })
+            if modal.focus == ProjectModalFocus::Repo { row: 0, field: RepoField::Check }
     ));
     type_str(&mut app, &mut km, "  cargo   test  --workspace  ");
     app.handle_key(&mut km, key(KeyCode::Enter));
@@ -525,31 +535,32 @@ fn modal_check_field_is_split_into_argv() {
         app.take_commands(),
         vec![UiCommand::CreateProject {
             id: "mi-app".to_owned(),
-            repo: "~/Projects/mi-app".to_owned(),
-            check: Some(vec![
-                "cargo".to_owned(),
-                "test".to_owned(),
-                "--workspace".to_owned(),
-            ]),
+            name: None,
+            repos: vec![RepoDraft {
+                // `*-app` auto-suggests role name `front` per spec 0004 §3.
+                name: "front".to_owned(),
+                path: "~/Projects/mi-app".to_owned(),
+                primary: true,
+                check: Some(vec![
+                    "cargo".to_owned(),
+                    "test".to_owned(),
+                    "--workspace".to_owned(),
+                ]),
+            }],
         }]
     );
 
     // 2. Tab wraps Check -> Id and BackTab cycles backwards; whitespace-only check yields None.
     app.handle_key(&mut km, key(KeyCode::Tab));
     assert!(matches!(
-        app.modal,
-        Some(ModalState::CreateProject {
-            focus: CreateProjectField::Id,
-            ..
-        })
+        &app.modal,
+        Some(ModalState::CreateProject { modal }) if modal.focus == ProjectModalFocus::Id
     ));
     app.handle_key(&mut km, key(KeyCode::BackTab));
     assert!(matches!(
-        app.modal,
-        Some(ModalState::CreateProject {
-            focus: CreateProjectField::Check,
-            ..
-        })
+        &app.modal,
+        Some(ModalState::CreateProject { modal })
+            if modal.focus == ProjectModalFocus::Repo { row: 0, field: RepoField::Check }
     ));
 
     app.handle_key(&mut km, key(KeyCode::Esc));
@@ -557,8 +568,10 @@ fn modal_check_field_is_split_into_argv() {
     app.handle_key(&mut km, plain('c'));
     type_str(&mut app, &mut km, "sin-check");
     app.handle_key(&mut km, key(KeyCode::Tab));
-    type_str(&mut app, &mut km, "~/Projects/sin-check");
     app.handle_key(&mut km, key(KeyCode::Tab));
+    app.handle_key(&mut km, key(KeyCode::Tab));
+    type_str(&mut app, &mut km, "~/Projects/sin-check");
+    app.handle_key(&mut km, key(KeyCode::Down));
     type_str(&mut app, &mut km, "   ");
     app.handle_key(&mut km, key(KeyCode::Enter));
 
@@ -566,8 +579,13 @@ fn modal_check_field_is_split_into_argv() {
         app.take_commands(),
         vec![UiCommand::CreateProject {
             id: "sin-check".to_owned(),
-            repo: "~/Projects/sin-check".to_owned(),
-            check: None,
+            name: None,
+            repos: vec![RepoDraft {
+                name: "sin-check".to_owned(),
+                path: "~/Projects/sin-check".to_owned(),
+                primary: true,
+                check: None,
+            }],
         }]
     );
 }

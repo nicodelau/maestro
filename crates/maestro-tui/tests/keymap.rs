@@ -41,6 +41,9 @@ fn sample_app(running_first: bool) -> App {
                     step: None,
                     event: Event::JobCreated {
                         workflow: "ticket-to-pr".to_owned(),
+                        ticket: None,
+                        repos: Vec::new(),
+                        cwd_repo: None,
                     },
                 },
                 EventEnvelope {

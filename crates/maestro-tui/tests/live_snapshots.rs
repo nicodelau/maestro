@@ -101,6 +101,9 @@ fn snapshot_live_workflow_step_states() {
             None,
             Event::JobCreated {
                 workflow: "hello-e2e".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ),
         make_env(
@@ -211,6 +214,9 @@ fn snapshot_agents_quota_meter_5h_7d() {
             None,
             Event::JobCreated {
                 workflow: "spec-flow".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ),
         make_env(
@@ -267,6 +273,9 @@ fn snapshot_tokens_step_job_today_and_budget() {
             None,
             Event::JobCreated {
                 workflow: "hello-e2e".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ),
         make_env(
@@ -330,6 +339,9 @@ fn snapshot_approval_detail_with_artifact_preview() {
             None,
             Event::JobCreated {
                 workflow: "hello-e2e".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ),
         make_env(
@@ -387,6 +399,9 @@ fn snapshot_permission_approval_lists_denied_tools() {
             None,
             Event::JobCreated {
                 workflow: "hello-e2e".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ),
         make_env(
@@ -434,6 +449,9 @@ fn snapshot_fallback_badge_on_agent_row() {
             None,
             Event::JobCreated {
                 workflow: "spec-flow".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ),
         make_env(

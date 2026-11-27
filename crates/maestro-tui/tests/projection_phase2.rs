@@ -46,6 +46,9 @@ fn apply_incremental_equals_full_fold() {
             None,
             Event::JobCreated {
                 workflow: "hello-e2e".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ),
         make_env(
@@ -197,6 +200,9 @@ fn step_rows_track_status_skip_and_attempts() {
         None,
         Event::JobCreated {
             workflow: "hello-e2e".to_owned(),
+            ticket: None,
+            repos: Vec::new(),
+            cwd_repo: None,
         },
     ));
     view.apply(&make_env(
@@ -420,6 +426,9 @@ fn tokens_step_job_today_per_agent() {
         None,
         Event::JobCreated {
             workflow: "hello-e2e".to_owned(),
+            ticket: None,
+            repos: Vec::new(),
+            cwd_repo: None,
         },
     ));
     view.apply(&make_env(
@@ -448,6 +457,9 @@ fn tokens_step_job_today_per_agent() {
         None,
         Event::JobCreated {
             workflow: "hello-e2e".to_owned(),
+            ticket: None,
+            repos: Vec::new(),
+            cwd_repo: None,
         },
     ));
     view.apply(&make_env(
@@ -499,6 +511,9 @@ fn tokens_step_job_today_per_agent() {
         None,
         Event::JobCreated {
             workflow: "hello-e2e".to_owned(),
+            ticket: None,
+            repos: Vec::new(),
+            cwd_repo: None,
         },
     ));
     view.apply(&make_env(
@@ -581,6 +596,9 @@ fn fallback_marks_agent_row_and_resolved_approval_leaves_list() {
         None,
         Event::JobCreated {
             workflow: "ticket-to-pr".to_owned(),
+            ticket: None,
+            repos: Vec::new(),
+            cwd_repo: None,
         },
     ));
     view.apply(&make_env(
@@ -676,6 +694,9 @@ fn ignores_events_of_other_project() {
             None,
             Event::JobCreated {
                 workflow: "hello-e2e".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ),
         make_env(
@@ -771,6 +792,9 @@ fn ignores_events_of_other_project() {
         None,
         Event::JobCreated {
             workflow: "wf-p1".to_owned(),
+            ticket: None,
+            repos: Vec::new(),
+            cwd_repo: None,
         },
     ));
     let snapshot_before = bound.clone();

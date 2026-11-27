@@ -5,6 +5,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::TabEntry;
+use crate::jira::sanitize_inline;
 use crate::projection::TabBadge;
 use crate::theme::ResolvedTheme;
 
@@ -39,7 +40,16 @@ pub fn render_tabs(
     for (idx, tab) in tabs.iter().enumerate() {
         let num = idx + 1;
         let badge = tab.view.badge.symbol(&theme.icons);
-        let label = format!("{num}:{} ", tab.config.name);
+        let ticket_suffix = tab
+            .view
+            .workflow
+            .as_ref()
+            .and_then(|wf| wf.ticket.as_deref())
+            .map(sanitize_inline)
+            .filter(|k| !k.is_empty())
+            .map(|k| format!(" [{k}]"))
+            .unwrap_or_default();
+        let label = format!("{num}:{}{ticket_suffix} ", tab.config.name);
         let is_active = idx == active;
 
         let name_style = if is_active {

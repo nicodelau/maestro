@@ -45,6 +45,9 @@ pub fn fake_events(profile: Profile, projects: &[ProjectId]) -> Vec<EventEnvelop
             None,
             Event::JobCreated {
                 workflow: "ticket-to-pr".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ));
         seq += 1;
@@ -181,6 +184,9 @@ pub fn fake_events(profile: Profile, projects: &[ProjectId]) -> Vec<EventEnvelop
             None,
             Event::JobCreated {
                 workflow: "ticket-to-pr".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ));
         seq += 1;
@@ -248,6 +254,9 @@ pub fn fake_events(profile: Profile, projects: &[ProjectId]) -> Vec<EventEnvelop
             None,
             Event::JobCreated {
                 workflow: "bugfix-red-green".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ));
         seq += 1;
