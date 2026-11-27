@@ -1,0 +1,38 @@
+{
+  "key": "TASK-7",
+  "fields": {
+    "summary": "Export CSV report",
+    "description": {
+      "type": "doc",
+      "version": 1,
+      "content": [
+        {
+          "type": "paragraph",
+          "content": [{ "type": "text", "text": "Allow downloading monthly summary as CSV." }]
+        },
+        {
+          "type": "heading",
+          "attrs": { "level": 3 },
+          "content": [{ "type": "text", "text": "Acceptance Criteria:" }]
+        },
+        {
+          "type": "orderedList",
+          "content": [
+            {
+              "type": "listItem",
+              "content": [
+                { "type": "paragraph", "content": [{ "type": "text", "text": "UTF-8 with headers" }] }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                { "type": "paragraph", "content": [{ "type": "text", "text": "Sanitize formula cells" }] }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,110 @@
+{
+  "type": "doc",
+  "version": 1,
+  "content": [
+    {
+      "type": "heading",
+      "attrs": { "level": 1 },
+      "content": [{ "type": "text", "text": "Checkout timeout" }]
+    },
+    {
+      "type": "paragraph",
+      "content": [
+        { "type": "text", "text": "Llamar a " },
+        { "type": "text", "text": "GET /api/orders", "marks": [{ "type": "code" }] },
+        { "type": "text", "text": " falla tras 30s." },
+        { "type": "hardBreak" },
+        { "type": "text", "text": "Ver " },
+        {
+          "type": "text",
+          "text": "runbook",
+          "marks": [{ "type": "link", "attrs": { "href": "https://docs.example.com/runbook" } }]
+        },
+        { "type": "text", "text": " y " },
+        {
+          "type": "text",
+          "text": "retry_policy",
+          "marks": [
+            { "type": "code" },
+            { "type": "link", "attrs": { "href": "https://docs.example.com/retry" } }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "heading",
+      "attrs": { "level": 2 },
+      "content": [{ "type": "text", "text": "Pasos" }]
+    },
+    {
+      "type": "bulletList",
+      "content": [
+        {
+          "type": "listItem",
+          "content": [
+            { "type": "paragraph", "content": [{ "type": "text", "text": "Reproducir en staging" }] },
+            {
+              "type": "bulletList",
+              "content": [
+                {
+                  "type": "listItem",
+                  "content": [
+                    { "type": "paragraph", "content": [{ "type": "text", "text": "Con carrito grande" }] }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "listItem",
+          "content": [
+            { "type": "paragraph", "content": [{ "type": "text", "text": "Revisar logs" }] }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "orderedList",
+      "attrs": { "order": 1 },
+      "content": [
+        {
+          "type": "listItem",
+          "content": [
+            { "type": "paragraph", "content": [{ "type": "text", "text": "Agregar índice" }] }
+          ]
+        },
+        {
+          "type": "listItem",
+          "content": [
+            { "type": "paragraph", "content": [{ "type": "text", "text": "Correr tests" }] }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "codeBlock",
+      "attrs": { "language": "sql" },
+      "content": [
+        { "type": "text", "text": "CREATE INDEX idx_orders_user ON orders(user_id);" }
+      ]
+    },
+    {
+      "type": "panel",
+      "attrs": { "panelType": "info" },
+      "content": [
+        {
+          "type": "paragraph",
+          "content": [
+            { "type": "text", "text": "Asignado a " },
+            { "type": "mention", "attrs": { "id": "u1", "text": "@nico" } },
+            { "type": "text", "text": " " },
+            { "type": "status", "attrs": { "text": "URGENTE" } },
+            { "type": "text", "text": " " },
+            { "type": "inlineCard", "attrs": { "url": "https://example.atlassian.net/browse/PROJ-99" } }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -13,6 +13,7 @@ libc.workspace = true
 maestro-adapters = { path = "../maestro-adapters" }
 maestro-core.workspace = true
 maestro-engine = { path = "../maestro-engine" }
+maestro-jira.workspace = true
 maestro-notify.workspace = true
 maestro-router = { path = "../maestro-router" }
 maestro-store = { path = "../maestro-store" }

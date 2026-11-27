@@ -1,0 +1,26 @@
+{
+  "issues": [
+    {
+      "key": "PROJ-123",
+      "fields": {
+        "summary": "Fix checkout timeout",
+        "status": { "name": "In Progress" },
+        "issuetype": { "name": "Bug" },
+        "priority": { "name": "High" },
+        "updated": "2026-11-27T10:15:00.000-0300",
+        "description": null
+      }
+    },
+    {
+      "key": "DEMO-42",
+      "fields": {
+        "summary": "Validar cupón vencido",
+        "status": { "name": "To Do" },
+        "issuetype": { "name": "Story" },
+        "priority": null,
+        "updated": "2026-11-26T18:00:00.000-0300",
+        "description": null
+      }
+    }
+  ]
+}
