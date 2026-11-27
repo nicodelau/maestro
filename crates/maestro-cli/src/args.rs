@@ -141,6 +141,12 @@ pub enum Command {
         #[command(subcommand)]
         action: NotifyCommand,
     },
+
+    /// Query Jira tickets and configure Jira credentials (work profile only).
+    Jira {
+        #[command(subcommand)]
+        action: JiraCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -190,4 +196,46 @@ pub enum ProjectCommand {
 pub enum NotifyCommand {
     /// Send a test ntfy notification and print the subscription URL to stdout.
     Test,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum JiraCommand {
+    /// Configure Jira credentials (reads token from tty without echo into a 0600 file).
+    Login {
+        /// Atlassian account email.
+        #[arg(long)]
+        email: Option<String>,
+
+        /// Jira site host (e.g. `example.atlassian.net`).
+        #[arg(long)]
+        site: Option<String>,
+
+        /// Use a scoped API token via `api.atlassian.com` (default).
+        #[arg(long, conflicts_with = "classic")]
+        scoped: bool,
+
+        /// Use a classic API token directly against `<site>`.
+        #[arg(long, conflicts_with = "scoped")]
+        classic: bool,
+
+        /// Overwrite existing `jira.token` and `jira.toml`.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// List Jira issues matching a JQL query.
+    List {
+        /// Optional JQL query (defaults to configured or assigned issues).
+        #[arg(long)]
+        jql: Option<String>,
+    },
+
+    /// Display a single Jira issue (summary, description, acceptance criteria).
+    Show {
+        /// Jira issue key (e.g. `PROJ-123`).
+        key: String,
+    },
+
+    /// List Jira fields matching `criterio` or `acceptance` to discover `acceptance_field`.
+    Fields,
 }

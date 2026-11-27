@@ -1,0 +1,47 @@
+{
+  "key": "DEMO-42",
+  "fields": {
+    "summary": "Validar cupón vencido",
+    "description": {
+      "type": "doc",
+      "version": 1,
+      "content": [
+        {
+          "type": "paragraph",
+          "content": [{ "type": "text", "text": "Actualmente un cupón vencido se aplica igual." }]
+        },
+        {
+          "type": "heading",
+          "attrs": { "level": 2 },
+          "content": [{ "type": "text", "text": "Criterios de aceptación" }]
+        },
+        {
+          "type": "bulletList",
+          "content": [
+            {
+              "type": "listItem",
+              "content": [
+                { "type": "paragraph", "content": [{ "type": "text", "text": "Rechazar con HTTP 400" }] }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                { "type": "paragraph", "content": [{ "type": "text", "text": "Mostrar mensaje claro" }] }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "heading",
+          "attrs": { "level": 2 },
+          "content": [{ "type": "text", "text": "Notas técnicas" }]
+        },
+        {
+          "type": "paragraph",
+          "content": [{ "type": "text", "text": "Revisar zona horaria UTC." }]
+        }
+      ]
+    }
+  }
+}

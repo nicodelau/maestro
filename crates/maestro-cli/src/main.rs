@@ -2,6 +2,7 @@ mod approve_cmd;
 mod args;
 mod cancel_cmd;
 mod config_loader;
+mod jira_cmd;
 mod jobs_cmd;
 mod notify_cmd;
 mod paths;
@@ -197,6 +198,16 @@ fn run(cli: Cli, profile: maestro_core::Profile) -> Result<ExitCode> {
                 Ok(ExitCode::from(output.exit_code))
             }
         },
+        Some(Command::Jira { action }) => {
+            let output = jira_cmd::run_jira(action, profile, &paths);
+            if !output.stdout.is_empty() {
+                print!("{}", output.stdout);
+            }
+            if !output.stderr.is_empty() {
+                eprint!("{}", output.stderr);
+            }
+            Ok(ExitCode::from(output.exit_code))
+        }
         None => {
             tui_runner::run_tui(&loaded, &paths, cli.project.as_ref(), cli.demo)?;
             Ok(ExitCode::SUCCESS)

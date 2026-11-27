@@ -1,0 +1,42 @@
+{
+  "key": "PROJ-123",
+  "fields": {
+    "summary": "Fix checkout timeout",
+    "description": {
+      "type": "doc",
+      "version": 1,
+      "content": [
+        {
+          "type": "paragraph",
+          "content": [
+            { "type": "text", "text": "El checkout vence por timeout en " },
+            { "type": "text", "text": "POST /orders", "marks": [{ "type": "code" }] }
+          ]
+        }
+      ]
+    },
+    "customfield_10042": {
+      "type": "doc",
+      "version": 1,
+      "content": [
+        {
+          "type": "bulletList",
+          "content": [
+            {
+              "type": "listItem",
+              "content": [
+                { "type": "paragraph", "content": [{ "type": "text", "text": "Responder en menos de 500ms" }] }
+              ]
+            },
+            {
+              "type": "listItem",
+              "content": [
+                { "type": "paragraph", "content": [{ "type": "text", "text": "Agregar test de integración" }] }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

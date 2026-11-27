@@ -906,6 +906,7 @@ dependencies = [
  "maestro-adapters",
  "maestro-core",
  "maestro-engine",
+ "maestro-jira",
  "maestro-notify",
  "maestro-router",
  "maestro-store",
@@ -954,6 +955,20 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "maestro-jira"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "libc",
+ "maestro-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "ureq",
 ]
 
 [[package]]
