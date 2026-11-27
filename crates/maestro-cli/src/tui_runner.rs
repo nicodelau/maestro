@@ -8,7 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -44,19 +44,115 @@ pub struct BackgroundRunSpec {
     pub log_path: PathBuf,
 }
 
+/// Shared exit-code slot filled by the background reaper thread when a spawned runner exits.
+#[derive(Debug, Default, Clone)]
+pub struct ExitSlot {
+    code: Arc<Mutex<Option<i32>>>,
+}
+
+impl ExitSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, exit_code: i32) {
+        if let Ok(mut guard) = self.code.lock() {
+            *guard = Some(exit_code);
+        }
+    }
+
+    pub fn get(&self) -> Option<i32> {
+        self.code.lock().ok().and_then(|guard| *guard)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TrackedLaunch {
+    project: ProjectId,
+    log_path: PathBuf,
+    baseline_seq: i64,
+    saw_job_created: bool,
+    exit_slot: ExitSlot,
+}
+
+/// Tracks detached background `run ask` launches so early exits (code != 0 before `JobCreated`)
+/// are reported in the TUI status line with their log file path.
+#[derive(Debug, Default)]
+pub struct LaunchTracker {
+    launches: Mutex<Vec<TrackedLaunch>>,
+}
+
+impl LaunchTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(
+        &self,
+        project: ProjectId,
+        log_path: PathBuf,
+        baseline_seq: i64,
+        exit_slot: ExitSlot,
+    ) {
+        if let Ok(mut guard) = self.launches.lock() {
+            guard.push(TrackedLaunch {
+                project,
+                log_path,
+                baseline_seq,
+                saw_job_created: false,
+                exit_slot,
+            });
+        }
+    }
+
+    fn mark_job_created(&self, created: &[(ProjectId, i64)]) {
+        if created.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.launches.lock() {
+            for launch in guard.iter_mut() {
+                if created
+                    .iter()
+                    .any(|(proj, seq)| proj == &launch.project && *seq > launch.baseline_seq)
+                {
+                    launch.saw_job_created = true;
+                }
+            }
+            guard.retain(|launch| !launch.saw_job_created);
+        }
+    }
+
+    fn drain_exited(&self) -> Vec<(TrackedLaunch, i32)> {
+        let Ok(mut guard) = self.launches.lock() else {
+            return Vec::new();
+        };
+        let mut exited = Vec::new();
+        let mut still_running = Vec::with_capacity(guard.len());
+        for launch in guard.drain(..) {
+            if let Some(code) = launch.exit_slot.get() {
+                exited.push((launch, code));
+            } else {
+                still_running.push(launch);
+            }
+        }
+        *guard = still_running;
+        exited
+    }
+}
+
 /// Injectable launcher for detached background runs so tests never spawn real processes.
 pub trait BackgroundSpawner: Send + Sync {
-    fn spawn(&self, spec: &BackgroundRunSpec) -> Result<()>;
+    fn spawn(&self, spec: &BackgroundRunSpec) -> Result<ExitSlot>;
 }
 
 /// Production spawner that launches `maestro run ask` in its own session (`setsid`),
 /// with null stdin, stdout/stderr redirected to the profile logs directory (`0700`/`0600`),
-/// and a reaper thread that `wait()`s the child.
+/// and a reaper thread that `wait()`s the child and records its exit code.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DetachedBackgroundSpawner;
 
 impl BackgroundSpawner for DetachedBackgroundSpawner {
-    fn spawn(&self, spec: &BackgroundRunSpec) -> Result<()> {
+    fn spawn(&self, spec: &BackgroundRunSpec) -> Result<ExitSlot> {
         if let Some(parent) = spec.log_path.parent() {
             ensure_strict_dir(parent, "logs")?;
         }
@@ -130,13 +226,19 @@ impl BackgroundSpawner for DetachedBackgroundSpawner {
             )
         })?;
 
+        let exit_slot = ExitSlot::new();
+        let reaper_slot = exit_slot.clone();
         let _ = std::thread::Builder::new()
             .name("maestro-bg-reaper".to_owned())
             .spawn(move || {
-                let _ = child.wait();
+                let exit_code = match child.wait() {
+                    Ok(status) => status.code().unwrap_or(1),
+                    Err(_) => 1,
+                };
+                reaper_slot.set(exit_code);
             });
 
-        Ok(())
+        Ok(exit_slot)
     }
 }
 
@@ -146,6 +248,7 @@ pub struct DispatchContext<'a> {
     pub loaded: &'a LoadedProfile,
     pub paths: &'a ConfigPaths,
     pub spawner: &'a dyn BackgroundSpawner,
+    pub tracker: &'a LaunchTracker,
 }
 
 /// Builds the initial TUI [`App`] state from demo events or from the profile's SQLite event log.
@@ -227,6 +330,7 @@ pub fn run_tui(
         Some(Store::open(&paths.sqlite_db(), loaded.profile.name)?)
     };
     let spawner = DetachedBackgroundSpawner;
+    let tracker = LaunchTracker::new();
 
     enable_raw_mode().map_err(|err| {
         MaestroError::new(
@@ -256,7 +360,7 @@ pub fn run_tui(
 
     loop {
         if let Some(ref db) = store {
-            refresh_views_from_store(&mut app, db);
+            refresh_views_and_launches(&mut app, db, &tracker);
         }
 
         terminal
@@ -287,7 +391,7 @@ pub fn run_tui(
 
             if app.modal.is_some() || app.request_focused {
                 app.handle_key(&mut keymap, key);
-                dispatch_in_loop(&mut app, store.as_ref(), loaded, paths, &spawner);
+                dispatch_in_loop(&mut app, store.as_ref(), loaded, paths, &spawner, &tracker);
                 if app.should_quit {
                     break;
                 }
@@ -307,7 +411,7 @@ pub fn run_tui(
             }
 
             app.apply(action);
-            dispatch_in_loop(&mut app, store.as_ref(), loaded, paths, &spawner);
+            dispatch_in_loop(&mut app, store.as_ref(), loaded, paths, &spawner, &tracker);
             if app.should_quit {
                 break;
             }
@@ -327,6 +431,7 @@ fn dispatch_in_loop(
     loaded: &LoadedProfile,
     paths: &ConfigPaths,
     spawner: &dyn BackgroundSpawner,
+    tracker: &LaunchTracker,
 ) {
     if let Some(db) = store {
         let ctx = DispatchContext {
@@ -334,11 +439,14 @@ fn dispatch_in_loop(
             loaded,
             paths,
             spawner,
+            tracker,
         };
         let errors = dispatch_ui_commands_with(app, &ctx);
         if let Some(last_err) = errors.last() {
             if matches!(app.modal, Some(ModalState::CreateProject { .. })) {
                 app.set_create_project_error(last_err.message.clone());
+            } else if last_err.message.starts_with("ya hay un pedido") {
+                app.set_status_notice(last_err.message.clone());
             } else {
                 app.set_status_notice(format!("error: {}", last_err.message));
             }
@@ -351,7 +459,8 @@ fn dispatch_in_loop(
                         "modo demo: crear proyectos requiere modo en vivo",
                     );
                 }
-                UiCommand::SubmitRequest { .. } => {
+                UiCommand::SubmitRequest { project, .. } => {
+                    app.clear_pending_launch(&project);
                     app.set_status_notice("modo demo: no se lanzan jobs");
                 }
                 UiCommand::Approve { .. }
@@ -373,8 +482,49 @@ impl Drop for TerminalGuard {
 }
 
 /// Incrementally tails new events from `store` for every project tab using `App::apply_events`
-/// without re-folding past events (§7.7).
+/// without re-folding past events (§7.7), then refreshes pending approval summaries from the
+/// `approvals` table so the TUI shows exact commands/rules instead of redacted hashes.
 pub fn refresh_views_from_store(app: &mut App, store: &Store) {
+    let _ = refresh_views_from_store_inner(app, store);
+}
+
+/// Tails store events and reconciles tracked background launches, surfacing early child exit
+/// failures (non-zero exit before any `JobCreated`) in the TUI status line.
+pub fn refresh_views_and_launches(app: &mut App, store: &Store, tracker: &LaunchTracker) {
+    let created = refresh_views_from_store_inner(app, store);
+    tracker.mark_job_created(&created);
+
+    let exited = tracker.drain_exited();
+    for (launch, exit_code) in exited {
+        if exit_code != 0 {
+            let late_created = refresh_views_from_store_inner(app, store);
+            tracker.mark_job_created(&late_created);
+            let saw_late = late_created
+                .iter()
+                .any(|(proj, seq)| proj == &launch.project && *seq > launch.baseline_seq);
+            let job_created = launch.saw_job_created
+                || saw_late
+                || has_job_created_since(store, &launch.project, launch.baseline_seq);
+            if !job_created {
+                app.clear_pending_launch(&launch.project);
+                let notice = format!("falló al arrancar, ver {}", launch.log_path.display());
+                app.set_status_notice(notice.clone());
+                if let Some(tab) = app.tabs.iter_mut().find(|t| t.config.id == launch.project) {
+                    tab.view.push_log_line(notice);
+                } else if let Some(tab) = app.tabs.get_mut(app.active) {
+                    tab.view.push_log_line(notice);
+                }
+            }
+        } else if !launch.saw_job_created
+            && !has_job_created_since(store, &launch.project, launch.baseline_seq)
+        {
+            app.clear_pending_launch(&launch.project);
+        }
+    }
+}
+
+fn refresh_views_from_store_inner(app: &mut App, store: &Store) -> Vec<(ProjectId, i64)> {
+    let mut created_events = Vec::new();
     let tab_count = app.tabs.len();
     for idx in 0..tab_count {
         let project = app.tabs[idx].config.id.clone();
@@ -388,11 +538,54 @@ pub fn refresh_views_from_store(app: &mut App, store: &Store) {
             if count == 0 {
                 break;
             }
+            for ev in &events {
+                if matches!(ev.event, Event::JobCreated { .. }) {
+                    created_events.push((project.clone(), ev.seq.unwrap_or(0)));
+                }
+            }
             app.apply_events(&project, &events);
             if count < EVENT_QUERY_LIMIT || app.tabs[idx].view.last_seq <= after_seq {
                 break;
             }
         }
+        if !app.tabs[idx].view.approvals.is_empty() {
+            if let Ok(pending) = store.pending_approvals(Some(&project)) {
+                for row in pending {
+                    if let Some(apr) = app.tabs[idx]
+                        .view
+                        .approvals
+                        .iter_mut()
+                        .find(|a| a.id == row.id)
+                    {
+                        apr.summary = row.summary;
+                    }
+                }
+            }
+        }
+    }
+    created_events
+}
+
+fn has_job_created_since(store: &Store, project: &ProjectId, baseline_seq: i64) -> bool {
+    let mut cursor = baseline_seq;
+    loop {
+        let Ok(events) = store.events_for_project(project, cursor, EVENT_QUERY_LIMIT) else {
+            return false;
+        };
+        if events.is_empty() {
+            return false;
+        }
+        if events
+            .iter()
+            .any(|env| matches!(env.event, Event::JobCreated { .. }))
+        {
+            return true;
+        }
+        let next_cursor = events.iter().filter_map(|e| e.seq).max().unwrap_or(cursor);
+        if events.len() < EVENT_QUERY_LIMIT || next_cursor <= cursor {
+            return false;
+        }
+        cursor = next_cursor;
     }
 }
 
@@ -432,6 +625,7 @@ pub fn dispatch_ui_commands_with(app: &mut App, ctx: &DispatchContext<'_>) -> Ve
             }
             UiCommand::SubmitRequest { project, text } => {
                 if let Err(err) = submit_request(app, ctx, &project, &text) {
+                    app.clear_pending_launch(&project);
                     if err.message.starts_with("ya hay un pedido") {
                         app.set_status_notice(err.message.clone());
                     } else {
@@ -621,12 +815,12 @@ fn submit_request(
     project: &ProjectId,
     text: &str,
 ) -> Result<()> {
-    refresh_views_from_store(app, ctx.store);
-    let has_live_ask = app
+    refresh_views_and_launches(app, ctx.store, ctx.tracker);
+    let (has_live_ask, baseline_seq) = app
         .tabs
         .iter()
         .find(|t| &t.config.id == project)
-        .is_some_and(|t| t.view.has_live_ask());
+        .map_or((false, 0), |t| (t.view.has_live_ask(), t.view.last_seq));
     if has_live_ask {
         return Err(MaestroError::new(
             ErrorCode::PolicyDenied,
@@ -655,26 +849,41 @@ fn submit_request(
         }
     };
 
+    let mut args = vec![
+        "--profile".to_owned(),
+        ctx.loaded.profile.name.as_str().to_owned(),
+    ];
+    if let Some(maestro_home) = ctx.paths.maestro_home.as_deref() {
+        args.push("--repo".to_owned());
+        args.push(maestro_home.to_string_lossy().into_owned());
+    }
+    args.extend([
+        "run".to_owned(),
+        "ask".to_owned(),
+        "--project".to_owned(),
+        project.as_str().to_owned(),
+        "--request-file".to_owned(),
+        request_file.to_string_lossy().into_owned(),
+    ]);
+
     let spec = BackgroundRunSpec {
         program,
-        args: vec![
-            "--profile".to_owned(),
-            ctx.loaded.profile.name.as_str().to_owned(),
-            "run".to_owned(),
-            "ask".to_owned(),
-            "--project".to_owned(),
-            project.as_str().to_owned(),
-            "--request-file".to_owned(),
-            request_file.to_string_lossy().into_owned(),
-        ],
+        args,
         log_path: log_path.clone(),
     };
 
-    if let Err(err) = ctx.spawner.spawn(&spec) {
-        let _ = fs::remove_file(&request_file);
-        let _ = fs::remove_file(&log_path);
-        return Err(err);
-    }
+    let exit_slot = match ctx.spawner.spawn(&spec) {
+        Ok(slot) => slot,
+        Err(err) => {
+            let _ = fs::remove_file(&request_file);
+            let _ = fs::remove_file(&log_path);
+            return Err(err);
+        }
+    };
+
+    app.mark_launch_pending(project.clone());
+    ctx.tracker
+        .record(project.clone(), log_path, baseline_seq, exit_slot);
 
     app.set_status_notice("job lanzado");
     if let Some(tab) = app.tabs.iter_mut().find(|t| &t.config.id == project) {

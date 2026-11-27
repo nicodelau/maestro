@@ -501,6 +501,7 @@ async fn run_request_file_not_in_events_or_argv() {
     let job_art = repo_dir.join(".maestro").join(job_id.as_str());
     assert!(job_art.join("plan.md").is_file());
     assert!(job_art.join("handoff.md").is_file());
+    assert!(job_art.join("status.txt").is_file());
     assert!(job_art.join("diff.patch").is_file());
     assert!(job_art.join("review.md").is_file());
     assert!(!job_art.join("checks.txt").exists());
@@ -695,6 +696,7 @@ fn ask_workflow_validates_in_both_profiles() {
                 "approve-plan",
                 "implement",
                 "checks",
+                "status",
                 "diff",
                 "review"
             ]
@@ -708,7 +710,7 @@ fn ask_workflow_validates_in_both_profiles() {
             Some(300_000)
         );
         assert_eq!(
-            wf.steps[5].budget.as_ref().and_then(|b| b.tokens),
+            wf.steps[6].budget.as_ref().and_then(|b| b.tokens),
             Some(80_000)
         );
 
@@ -1854,6 +1856,11 @@ async fn ask_workflow_has_diff_before_review() {
             validate_workflow(&root.join(rel_path), &loaded, &paths, Some(&root)).unwrap();
         let wf = validated.workflow();
 
+        let status_idx = wf
+            .steps
+            .iter()
+            .position(|s| s.id.as_str() == "status")
+            .expect("status step must exist");
         let diff_idx = wf
             .steps
             .iter()
@@ -1864,20 +1871,31 @@ async fn ask_workflow_has_diff_before_review() {
             .iter()
             .position(|s| s.id.as_str() == "review")
             .expect("review step must exist");
+        assert!(status_idx < review_idx, "status must precede review");
         assert_eq!(
             diff_idx + 1,
             review_idx,
             "diff must immediately precede review"
         );
+        assert_eq!(
+            wf.steps[status_idx].run.as_deref(),
+            Some("git status --porcelain --untracked-files=all")
+        );
+        assert_eq!(wf.steps[status_idx].out.as_deref(), Some("status.txt"));
         assert_eq!(wf.steps[diff_idx].run.as_deref(), Some("git diff HEAD"));
         assert_eq!(wf.steps[diff_idx].out.as_deref(), Some("diff.patch"));
+        assert!(wf.steps[review_idx]
+            .context
+            .iter()
+            .any(|c| c == "status.txt"));
         assert!(wf.steps[review_idx]
             .context
             .iter()
             .any(|c| c == "diff.patch"));
     }
 
-    // 2. End-to-end: `diff` captures `git diff HEAD` into `diff.patch` and feeds it to `review`.
+    // 2. End-to-end: `status` captures untracked files and `diff` captures `git diff HEAD`,
+    //    feeding both into `review` without touching the git index.
     let home = dir.path().join("home-e2e");
     let paths = isolated_paths(&dir.path().join("e2e"), Profile::Personal);
     let repo_dir = home.join("Projects/diff-proj");
@@ -1885,6 +1903,11 @@ async fn ask_workflow_has_diff_before_review() {
     fs::write(
         repo_dir.join("README.md"),
         "# scratch\nDIFF_MARKER_LINE_42\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.join("new_untracked_file.txt"),
+        "archivo nuevo creado por implement\n",
     )
     .unwrap();
 
@@ -1988,6 +2011,11 @@ async fn ask_workflow_has_diff_before_review() {
 
     let job_id = outcome.job_id.as_ref().expect("job id");
     let job_art = repo_dir.join(".maestro").join(job_id.as_str());
+    let status_out = fs::read_to_string(job_art.join("status.txt")).unwrap();
+    assert!(
+        status_out.contains("?? new_untracked_file.txt"),
+        "status.txt missing untracked file: {status_out}"
+    );
     let patch = fs::read_to_string(job_art.join("diff.patch")).unwrap();
     assert!(
         patch.contains("DIFF_MARKER_LINE_42"),
@@ -1995,12 +2023,15 @@ async fn ask_workflow_has_diff_before_review() {
     );
 
     let review_ckpt = fs::read_to_string(job_art.join("checkpoints/review-1.json")).unwrap();
+    assert!(review_ckpt.contains("status.txt"));
     assert!(review_ckpt.contains("diff.patch"));
 
-    // Review Claude stdin includes the diff.patch context item.
+    // Review Claude stdin includes both status.txt and diff.patch context items.
     let spawned = scripted.spawned();
     assert_eq!(spawned.len(), 3);
     let review_stdin = spawned[2].stdin.as_deref().unwrap_or("");
+    assert!(review_stdin.contains("status.txt"));
+    assert!(review_stdin.contains("new_untracked_file.txt"));
     assert!(review_stdin.contains("diff.patch"));
     assert!(review_stdin.contains("DIFF_MARKER_LINE_42"));
 }
@@ -2115,4 +2146,239 @@ fn project_yaml_mode_0600_and_sensitive_repo_rejected() {
     .unwrap();
     let err_load = load_project_file(&rogue_yaml, &loaded.profile, &loaded.guard).unwrap_err();
     assert_eq!(err_load.code, ErrorCode::PolicyDenied);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_file_deleted_on_early_exit() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let paths = isolated_paths(dir.path(), Profile::Personal);
+    let repo_dir = home.join("Projects/req-early");
+    init_git_repo(&repo_dir);
+
+    let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
+    loaded.guard = loaded.guard.with_home(&home);
+    let project_id = ProjectId::new("req-early").unwrap();
+    create_project(
+        &loaded,
+        &paths,
+        project_id.clone(),
+        "~/Projects/req-early",
+        None,
+        None,
+    )
+    .unwrap();
+
+    fs::create_dir_all(paths.workflows_dir()).unwrap();
+    fs::write(
+        paths.workflows_dir().join("bad-schema.yaml"),
+        "name: bad-schema\nprofile: personal\nsteps: []\n",
+    )
+    .unwrap();
+    fs::write(
+        paths.workflows_dir().join("needs-extra.yaml"),
+        concat!(
+            "name: needs-extra\n",
+            "profile: personal\n",
+            "inputs:\n",
+            "  request: { type: string, required: true }\n",
+            "  ticket: { type: string, required: true }\n",
+            "acceptance:\n",
+            "  - \"¿Termina bien?\"\n",
+            "steps:\n",
+            "  - id: status\n",
+            "    run: git status\n",
+        ),
+    )
+    .unwrap();
+
+    let unknown_project = ProjectId::new("unknown-proj").unwrap();
+    let dup_inputs = vec!["request=duplicado".to_owned()];
+
+    let cases: Vec<(&str, Option<&ProjectId>, &[String], &str)> = vec![
+        ("nonexistent-wf", Some(&project_id), &[], "missing-wf.md"),
+        ("bad-schema", Some(&project_id), &[], "invalid-wf.md"),
+        ("needs-extra", Some(&project_id), &[], "preflight-fail.md"),
+        ("ask", Some(&unknown_project), &[], "unknown-proj.md"),
+        ("ask", Some(&project_id), &dup_inputs, "dup-request.md"),
+    ];
+
+    for (workflow, target_proj, inputs, file_name) in cases {
+        let req_file = write_private_request_file(&paths, file_name, "pedido sensible temporal\n");
+        let agent_spy = Arc::new(FakeExecutor::from_lines(Vec::new(), 0));
+        let agent_for_run = Arc::clone(&agent_spy);
+
+        let outcome = execute_run_with_request_file(
+            RunOptions {
+                workflow,
+                project: target_proj,
+                inputs,
+                cwd: &repo_dir,
+                home: Some(&home),
+                install_signals: false,
+                exit_on_second_signal: false,
+            },
+            Some(&req_file),
+            &loaded,
+            &paths,
+            CancellationToken::new(),
+            move |_job, _art| JobBackends {
+                agent_executor: agent_for_run,
+                shell_executor: Arc::new(FakeExecutor::from_lines(Vec::new(), 0)),
+                transport: Arc::new(RecordingTransport::new()),
+                active_groups: ActiveGroups::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome.exit_code, 2,
+            "expected exit 2 for case {file_name}, stderr: {}",
+            outcome.stderr
+        );
+        assert!(outcome.job_id.is_none());
+        assert_eq!(agent_spy.spawn_count(), 0);
+        assert!(
+            !req_file.exists(),
+            "request file {file_name} must be deleted on early exit"
+        );
+    }
+}
+
+#[test]
+fn project_add_and_new_errors_exit_2() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let xdg_cfg = dir.path().join("xdg-config");
+    let xdg_state = dir.path().join("xdg-state");
+    let plain_dir = home.join("Projects/plain-dir");
+    let valid_repo = home.join("Projects/valid-repo");
+    fs::create_dir_all(&plain_dir).unwrap();
+    fs::create_dir_all(valid_repo.join(".git")).unwrap();
+
+    let run_cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_maestro"))
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("MAESTRO_HOME", repo_root())
+            .args(args)
+            .output()
+            .expect("maestro project command should execute")
+    };
+
+    // 1. Missing path -> exit 2.
+    let missing = run_cli(&[
+        "--profile",
+        "personal",
+        "project",
+        "add",
+        "missing-proj",
+        "~/Projects/no-existe",
+    ]);
+    assert_eq!(
+        missing.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    // 2. Non-git directory -> exit 2.
+    let nongit = run_cli(&[
+        "--profile",
+        "personal",
+        "project",
+        "add",
+        "plain-dir",
+        "~/Projects/plain-dir",
+    ]);
+    assert_eq!(
+        nongit.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&nongit.stderr)
+    );
+
+    // 3. Valid `project new` succeeds (0), then duplicate `new` and `add` both exit 2.
+    let ok = run_cli(&[
+        "--profile",
+        "personal",
+        "project",
+        "new",
+        "valid-repo",
+        "--repo",
+        "~/Projects/valid-repo",
+    ]);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let dup_new = run_cli(&[
+        "--profile",
+        "personal",
+        "project",
+        "new",
+        "valid-repo",
+        "--repo",
+        "~/Projects/valid-repo",
+    ]);
+    assert_eq!(
+        dup_new.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&dup_new.stderr)
+    );
+
+    let dup_add = run_cli(&[
+        "--profile",
+        "personal",
+        "project",
+        "add",
+        "valid-repo",
+        "~/Projects/valid-repo",
+    ]);
+    assert_eq!(
+        dup_add.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&dup_add.stderr)
+    );
+
+    // 4. Sensitive path and disallowed check binary (PolicyDenied) -> exit 2.
+    let sens = run_cli(&[
+        "--profile",
+        "personal",
+        "project",
+        "add",
+        "bad-ssh",
+        "~/.ssh",
+    ]);
+    assert_eq!(
+        sens.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&sens.stderr)
+    );
+
+    let bad_check = run_cli(&[
+        "--profile",
+        "personal",
+        "project",
+        "new",
+        "other-repo",
+        "--repo",
+        "~/Projects/valid-repo",
+        "--check",
+        "rm -rf /",
+    ]);
+    assert_eq!(
+        bad_check.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_check.stderr)
+    );
 }

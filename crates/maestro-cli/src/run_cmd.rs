@@ -143,37 +143,11 @@ where
 {
     let mut stderr = String::new();
 
-    let mut parsed_inputs = match RunInputs::parse_kv(opts.inputs) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            let _ = writeln!(stderr, "error: {err}");
-            return Ok(RunOutcome {
-                exit_code: 2,
-                job_id: None,
-                report: None,
-                stdout: String::new(),
-                stderr,
-            });
-        }
-    };
-
     let mut request_short_sha: Option<String> = None;
-    let mut validated_request_file: Option<PathBuf> = None;
+    let mut request_file_guard: Option<RequestFileGuard> = None;
+    let mut request_body: Option<String> = None;
     if let Some(req_path) = request_file {
-        if parsed_inputs.get("request").is_some() {
-            let _ = writeln!(
-                stderr,
-                "error: duplicate input key 'request' (provided both via --request-file and inputs)"
-            );
-            return Ok(RunOutcome {
-                exit_code: 2,
-                job_id: None,
-                report: None,
-                stdout: String::new(),
-                stderr,
-            });
-        }
-        let (canon_req, trimmed) = match load_and_validate_request_file(req_path, paths) {
+        let (guard, trimmed) = match load_and_validate_request_file(req_path, paths) {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = writeln!(stderr, "error: {err}");
@@ -189,7 +163,38 @@ where
         let digest = sha256_hex(&trimmed);
         let short = digest.get(..12).unwrap_or(&digest).to_owned();
         request_short_sha = Some(short);
-        validated_request_file = Some(canon_req);
+        request_file_guard = Some(guard);
+        request_body = Some(trimmed);
+    }
+
+    let mut parsed_inputs = match RunInputs::parse_kv(opts.inputs) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}");
+            return Ok(RunOutcome {
+                exit_code: 2,
+                job_id: None,
+                report: None,
+                stdout: String::new(),
+                stderr,
+            });
+        }
+    };
+
+    if let Some(trimmed) = request_body {
+        if parsed_inputs.get("request").is_some() {
+            let _ = writeln!(
+                stderr,
+                "error: duplicate input key 'request' (provided both via --request-file and inputs)"
+            );
+            return Ok(RunOutcome {
+                exit_code: 2,
+                job_id: None,
+                report: None,
+                stdout: String::new(),
+                stderr,
+            });
+        }
         parsed_inputs.insert("request", trimmed);
     }
 
@@ -413,9 +418,9 @@ where
         report.status,
         JobStatus::Done | JobStatus::Blocked | JobStatus::Cancelled
     ) {
-        if let Some(ref req_path) = validated_request_file {
-            let _ = fs::remove_file(req_path);
-        }
+        drop(request_file_guard.take());
+    } else if let Some(ref mut guard) = request_file_guard {
+        guard.disarm();
     }
 
     bg_shutdown.cancel();
@@ -462,6 +467,29 @@ fn status_to_exit_code(status: JobStatus) -> u8 {
     }
 }
 
+/// RAII guard that deletes a validated `--request-file` on drop unless explicitly disarmed.
+struct RequestFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl RequestFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for RequestFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Validates and reads `--request-file` under spec 0003 §4:
 /// - must be a regular, non-symlink file inside `<state_root>/requests/`;
 /// - on Unix, must be owned by the current effective UID and have exact mode `0600`;
@@ -469,7 +497,7 @@ fn status_to_exit_code(status: JobStatus) -> u8 {
 fn load_and_validate_request_file(
     req_path: &Path,
     paths: &ConfigPaths,
-) -> Result<(PathBuf, String)> {
+) -> Result<(RequestFileGuard, String)> {
     let lmeta = fs::symlink_metadata(req_path).map_err(|err| {
         MaestroError::new(
             ErrorCode::ConfigInvalid,
@@ -641,7 +669,7 @@ fn load_and_validate_request_file(
         ));
     }
 
-    Ok((canon_file, trimmed.to_owned()))
+    Ok((RequestFileGuard::new(canon_file), trimmed.to_owned()))
 }
 
 #[cfg(unix)]
