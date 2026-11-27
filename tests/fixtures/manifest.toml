@@ -242,3 +242,13 @@ cli_version = "1.5.18"
 requested_model = "gemini-4-neon-xhigh"
 exit_code = 3
 synthetic = false
+
+[[fixture]]
+id = "agy/permission-denied-command-done"
+stdout = "agy/permission-denied-command-done.jsonl"
+stderr = "agy/permission-denied-command-done.stderr.txt"
+agent = "agy"
+cli_version = "1.5.18"
+requested_model = "gemini-4-hydrogen-medium"
+exit_code = 0
+synthetic = false
