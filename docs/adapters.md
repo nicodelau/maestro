@@ -71,7 +71,7 @@ Este documento describe el contrato de `maestro-adapters` para invocar y parsear
 - **Mapeo de salida (fail-closed):**
   1. `Timeout` / `Cancelled` del supervisor.
   2. Stream sin `result` o con JSON inválido → `OUTPUT_INVALID`.
-  3. `result.denied_actions` no vacío → `POLICY_DENIED` (incluso cuando `exit == 0` y `result.status == "SUCCESS"`, p. ej. auto-denegación de `run_command` en modo headless; se registran en `permission_denials` sin exponer parámetros).
+  3. `result.denied_actions` no vacío → `POLICY_DENIED` (incluso cuando `exit == 0` y `result.status == "SUCCESS"`, p. ej. auto-denegación de `run_command` en modo headless; se registran en `permission_denials` sin exponer parámetros). Cuando `result.denied_actions` incluye entradas `command`, el parser deriva en memoria (`denied_tool_rules`, `#[serde(skip)]`) los `CommandLine` exactos (en orden y deduplicados) de los pasos `run_command` que terminaron en `DONE` sin clave `output` o en `ERROR` con mensaje de denegación (los comandos que sí corrieron traen `output` en `DONE` y se excluyen).
   4. `exit == 0 && result.status == "SUCCESS"` → `Success` **solo si** `init.init.model == requested_model`; si difiere → `ADAPTER_UNSUPPORTED`.
   5. `result.status == "ERROR"` y `result.error` empieza con `"invalid model selection"` → `ADAPTER_UNSUPPORTED`.
   6. Cualquier otro caso → `UNKNOWN` (en Fase 2 nunca se infiere `QUOTA_EXHAUSTED` para agy, riesgo R5). Si `stderr` contiene una línea `AGY_ERROR:` JSON con `status == "RESOURCE_EXHAUSTED"` o `error_code == 429`, el código sigue siendo `UNKNOWN`, pero `error_detail` se fija en `"agy quota exhausted (429)"` y `on_fail` no reintenta el paso.

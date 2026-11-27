@@ -20,6 +20,7 @@ pub struct AgyStreamParser {
     result_error: Option<String>,
     usage: TokenUsage,
     permission_denials: Vec<String>,
+    has_command_denial: bool,
     denied_commands: Vec<String>,
     saw_result: bool,
     invalid_json: bool,
@@ -38,6 +39,7 @@ impl AgyStreamParser {
             result_error: None,
             usage: TokenUsage::default(),
             permission_denials: Vec::new(),
+            has_command_denial: false,
             denied_commands: Vec::new(),
             saw_result: false,
             invalid_json: false,
@@ -50,6 +52,18 @@ impl AgyStreamParser {
                 if !conv_id.is_empty() {
                     self.external_session_id = Some(conv_id.to_string());
                 }
+            }
+        }
+    }
+
+    fn record_denied_command(&mut self, value: &Value) {
+        if let Some(cmd) = value
+            .pointer("/step_update/tool_info/parameters/CommandLine")
+            .and_then(Value::as_str)
+        {
+            let normalized = normalize_single_line(cmd);
+            if !normalized.is_empty() && !self.denied_commands.contains(&normalized) {
+                self.denied_commands.push(normalized);
             }
         }
     }
@@ -130,30 +144,8 @@ impl StreamParser for AgyStreamParser {
                     let activity = truncate_activity(&format!("{tool_name} {state}"));
                     events.push(AgentEvent::Activity(activity));
 
-                    if tool_name == "run_command" && state.eq_ignore_ascii_case("ERROR") {
-                        let error_msg = value
-                            .pointer("/step_update/tool_info/error/message")
-                            .and_then(Value::as_str);
-                        let is_denied_error = match error_msg {
-                            Some(msg) => {
-                                let lower = msg.to_ascii_lowercase();
-                                lower.contains("denied") || lower.contains("permission")
-                            }
-                            None => true,
-                        };
-                        if is_denied_error {
-                            if let Some(cmd) = value
-                                .pointer("/step_update/tool_info/parameters/CommandLine")
-                                .and_then(Value::as_str)
-                            {
-                                let normalized = normalize_single_line(cmd);
-                                if !normalized.is_empty()
-                                    && !self.denied_commands.contains(&normalized)
-                                {
-                                    self.denied_commands.push(normalized);
-                                }
-                            }
-                        }
+                    if tool_name == "run_command" && is_denied_run_command_step(&value, state) {
+                        self.record_denied_command(&value);
                     }
                 }
 
@@ -199,6 +191,9 @@ impl StreamParser for AgyStreamParser {
 
                     if let Some(denied) = res.get("denied_actions").and_then(Value::as_array) {
                         for item in denied {
+                            if is_command_denied_action(item) {
+                                self.has_command_denial = true;
+                            }
                             self.permission_denials.push(format_denied_action(item));
                         }
                     }
@@ -281,10 +276,10 @@ impl StreamParser for AgyStreamParser {
             ))
         };
 
-        let denied_tool_rules = if self.permission_denials.is_empty() {
-            Vec::new()
-        } else {
+        let denied_tool_rules = if self.has_command_denial {
             self.denied_commands
+        } else {
+            Vec::new()
         };
 
         ExecutionResult {
@@ -305,6 +300,40 @@ impl StreamParser for AgyStreamParser {
             error_detail,
         }
     }
+}
+
+fn is_denied_run_command_step(value: &Value, state: &str) -> bool {
+    if state.eq_ignore_ascii_case("DONE") {
+        let has_output = value
+            .pointer("/step_update/tool_info/output")
+            .or_else(|| value.pointer("/step_update/output"))
+            .is_some_and(|v| !v.is_null());
+        return !has_output;
+    }
+    if state.eq_ignore_ascii_case("ERROR") {
+        let error_msg = value
+            .pointer("/step_update/tool_info/error/message")
+            .and_then(Value::as_str);
+        return match error_msg {
+            Some(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("denied") || lower.contains("permission")
+            }
+            None => true,
+        };
+    }
+    false
+}
+
+fn is_command_denied_action(item: &Value) -> bool {
+    if let Some(text) = item.as_str() {
+        let s = text.trim().to_ascii_lowercase();
+        return s == "command" || s.starts_with("command (") || s.starts_with("command(");
+    }
+    let Some(action) = item.get("action").and_then(Value::as_str) else {
+        return false;
+    };
+    action.trim().eq_ignore_ascii_case("command")
 }
 
 fn normalize_single_line(raw: &str) -> String {

@@ -180,5 +180,87 @@ fn agy_denied_actions_is_policy_denied() {
     assert!(!res.is_success());
     assert_eq!(res.outcome, Outcome::Failure(ErrorCode::PolicyDenied));
     assert_eq!(res.permission_denials, vec!["command (Bash)"]);
+    assert_eq!(res.denied_tool_rules, vec!["cargo --version"]);
     assert!(res.stderr_tail.contains("auto-denied"));
+}
+
+#[test]
+fn agy_denied_command_done_state_yields_exact_command() {
+    let res = parse_fixture(
+        "agy/permission-denied-command-done.jsonl",
+        Some("agy/permission-denied-command-done.stderr.txt"),
+        "gemini-4-hydrogen-medium",
+        ExitStatusInfo::exited(0),
+    );
+    assert!(!res.is_success());
+    assert_eq!(res.outcome, Outcome::Failure(ErrorCode::PolicyDenied));
+    assert_eq!(res.permission_denials, vec!["command (Bash)"]);
+    assert_eq!(
+        res.denied_tool_rules,
+        vec!["printf probe > /tmp/agyprobe/p.txt"]
+    );
+    assert!(res.stderr_tail.contains("auto-denied"));
+
+    let serialized = serde_json::to_string(&res).expect("serialize ExecutionResult");
+    assert!(!serialized.contains("printf probe"));
+}
+
+#[test]
+fn agy_command_that_ran_is_not_listed_as_denied() {
+    let adapter = AgyAdapter;
+
+    // A command that really ran ends in DONE with an `output` key and must not be listed,
+    // while denied commands (DONE without `output`) keep order and are deduped.
+    let mut parser = adapter.new_parser("gemini-4-hydrogen-medium");
+    for line in [
+        r#"{"event":"init","conversation_id":"conv-ran","init":{"model":"gemini-4-hydrogen-medium"}}"#,
+        r#"{"event":"step_update","step_update":{"conversation_id":"conv-ran","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git status"}}}}"#,
+        r#"{"event":"step_update","step_update":{"conversation_id":"conv-ran","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git status"},"output":"On branch main\n"}}}"#,
+        r#"{"event":"step_update","step_update":{"conversation_id":"conv-ran","step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"true"},"output":""}}}"#,
+        r#"{"event":"step_update","step_update":{"conversation_id":"conv-ran","step_index":4,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"}}}}"#,
+        r#"{"event":"step_update","step_update":{"conversation_id":"conv-ran","step_index":5,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo   test\n"}}}}"#,
+        r#"{"event":"step_update","step_update":{"conversation_id":"conv-ran","step_index":6,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo clippy"}}}}"#,
+        r#"{"event":"result","result":{"conversation_id":"conv-ran","status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}}"#,
+    ] {
+        let _ = parser.feed_line(line);
+    }
+    let res = parser.finish(ExitStatusInfo::exited(0), "", 100);
+    assert_eq!(res.outcome, Outcome::Failure(ErrorCode::PolicyDenied));
+    assert_eq!(res.denied_tool_rules, vec!["cargo test", "cargo clippy"]);
+
+    // Only a command that ran (DONE with output) yields no denied_tool_rules.
+    let mut ran_only = adapter.new_parser("gemini-4-hydrogen-medium");
+    for line in [
+        r#"{"event":"init","conversation_id":"conv-ok","init":{"model":"gemini-4-hydrogen-medium"}}"#,
+        r#"{"event":"step_update","step_update":{"conversation_id":"conv-ok","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo ok"},"output":"ok\n"}}}"#,
+        r#"{"event":"result","result":{"conversation_id":"conv-ok","status":"SUCCESS","response":"ok","denied_actions":[{"action":"command","display_name":"Bash"}]}}"#,
+    ] {
+        let _ = ran_only.feed_line(line);
+    }
+    let ran_only_res = ran_only.finish(ExitStatusInfo::exited(0), "", 50);
+    assert_eq!(
+        ran_only_res.outcome,
+        Outcome::Failure(ErrorCode::PolicyDenied)
+    );
+    assert!(ran_only_res.denied_tool_rules.is_empty());
+
+    // Collected run_command steps are ignored unless result.denied_actions has command entries.
+    let mut non_cmd = adapter.new_parser("gemini-4-hydrogen-medium");
+    for line in [
+        r#"{"event":"init","conversation_id":"conv-noncmd","init":{"model":"gemini-4-hydrogen-medium"}}"#,
+        r#"{"event":"step_update","step_update":{"conversation_id":"conv-noncmd","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo check"}}}}"#,
+        r#"{"event":"result","result":{"conversation_id":"conv-noncmd","status":"SUCCESS","response":"","denied_actions":[{"action":"write_file","display_name":"WriteFile"}]}}"#,
+    ] {
+        let _ = non_cmd.feed_line(line);
+    }
+    let non_cmd_res = non_cmd.finish(ExitStatusInfo::exited(0), "", 50);
+    assert_eq!(
+        non_cmd_res.outcome,
+        Outcome::Failure(ErrorCode::PolicyDenied)
+    );
+    assert_eq!(
+        non_cmd_res.permission_denials,
+        vec!["write_file (WriteFile)"]
+    );
+    assert!(non_cmd_res.denied_tool_rules.is_empty());
 }
