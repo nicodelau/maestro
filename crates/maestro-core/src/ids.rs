@@ -104,6 +104,10 @@ impl ProjectId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub(crate) fn placeholder() -> Self {
+        Self("default".to_owned())
+    }
 }
 
 impl fmt::Display for ProjectId {

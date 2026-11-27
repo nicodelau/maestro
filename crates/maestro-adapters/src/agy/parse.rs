@@ -20,6 +20,7 @@ pub struct AgyStreamParser {
     result_error: Option<String>,
     usage: TokenUsage,
     permission_denials: Vec<String>,
+    denied_commands: Vec<String>,
     saw_result: bool,
     invalid_json: bool,
 }
@@ -37,6 +38,7 @@ impl AgyStreamParser {
             result_error: None,
             usage: TokenUsage::default(),
             permission_denials: Vec::new(),
+            denied_commands: Vec::new(),
             saw_result: false,
             invalid_json: false,
         }
@@ -127,6 +129,32 @@ impl StreamParser for AgyStreamParser {
                         .unwrap_or("UNKNOWN");
                     let activity = truncate_activity(&format!("{tool_name} {state}"));
                     events.push(AgentEvent::Activity(activity));
+
+                    if tool_name == "run_command" && state.eq_ignore_ascii_case("ERROR") {
+                        let error_msg = value
+                            .pointer("/step_update/tool_info/error/message")
+                            .and_then(Value::as_str);
+                        let is_denied_error = match error_msg {
+                            Some(msg) => {
+                                let lower = msg.to_ascii_lowercase();
+                                lower.contains("denied") || lower.contains("permission")
+                            }
+                            None => true,
+                        };
+                        if is_denied_error {
+                            if let Some(cmd) = value
+                                .pointer("/step_update/tool_info/parameters/CommandLine")
+                                .and_then(Value::as_str)
+                            {
+                                let normalized = normalize_single_line(cmd);
+                                if !normalized.is_empty()
+                                    && !self.denied_commands.contains(&normalized)
+                                {
+                                    self.denied_commands.push(normalized);
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if let Some(delta) = value
@@ -189,6 +217,7 @@ impl StreamParser for AgyStreamParser {
         stderr_tail: &str,
         duration_ms: u64,
     ) -> ExecutionResult {
+        let model_matches = self.model_reported.as_deref() == Some(self.requested_model.as_str());
         let outcome = if exit.timed_out {
             Outcome::Failure(ErrorCode::Timeout)
         } else if exit.cancelled {
@@ -196,9 +225,13 @@ impl StreamParser for AgyStreamParser {
         } else if !self.saw_result || self.invalid_json {
             Outcome::Failure(ErrorCode::OutputInvalid)
         } else if !self.permission_denials.is_empty() {
-            Outcome::Failure(ErrorCode::PolicyDenied)
+            if self.result_status.as_deref() == Some("SUCCESS") && !model_matches {
+                Outcome::Failure(ErrorCode::AdapterUnsupported)
+            } else {
+                Outcome::Failure(ErrorCode::PolicyDenied)
+            }
         } else if exit.code == Some(0) && self.result_status.as_deref() == Some("SUCCESS") {
-            if self.model_reported.as_deref() == Some(self.requested_model.as_str()) {
+            if model_matches {
                 Outcome::Success
             } else {
                 Outcome::Failure(ErrorCode::AdapterUnsupported)
@@ -228,7 +261,8 @@ impl StreamParser for AgyStreamParser {
             Some("missing result event in agy stream".to_string())
         } else if outcome == Outcome::Failure(ErrorCode::PolicyDenied) {
             let denied = self.permission_denials.join(", ");
-            Some(format!("agy denied actions: {denied}"))
+            let status_tag = self.result_status.as_deref().unwrap_or("UNKNOWN");
+            Some(format!("agy denied actions ({status_tag}): {denied}"))
         } else if outcome == Outcome::Failure(ErrorCode::Unknown)
             && is_agy_quota_exhausted_stderr(stderr_tail)
         {
@@ -247,6 +281,12 @@ impl StreamParser for AgyStreamParser {
             ))
         };
 
+        let denied_tool_rules = if self.permission_denials.is_empty() {
+            Vec::new()
+        } else {
+            self.denied_commands
+        };
+
         ExecutionResult {
             agent: AgentKind::Agy,
             outcome,
@@ -258,13 +298,17 @@ impl StreamParser for AgyStreamParser {
             usage: self.usage,
             quota: None,
             permission_denials: self.permission_denials,
-            denied_tool_rules: Vec::new(),
+            denied_tool_rules,
             list_price_equivalent_usd: None,
             duration_ms,
             stderr_tail: truncate_stderr_tail(stderr_tail),
             error_detail,
         }
     }
+}
+
+fn normalize_single_line(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn is_agy_quota_exhausted_stderr(stderr_tail: &str) -> bool {

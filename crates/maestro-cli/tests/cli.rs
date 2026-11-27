@@ -22,7 +22,7 @@ use clap::Parser;
 use maestro_core::Profile;
 use tempfile::tempdir;
 
-use crate::args::{Cli, Command as CliCommand, ProjectCommand};
+use crate::args::{resolve_profile_from, Cli, Command as CliCommand, ProjectCommand};
 use crate::config_loader::load_profile;
 use crate::paths::ConfigPaths;
 use crate::validate_cmd::run_validate;
@@ -46,13 +46,20 @@ fn isolated_paths(root: &Path, profile: Profile) -> ConfigPaths {
 
 #[test]
 fn cli_requires_profile_flag() {
-    assert!(Cli::try_parse_from(["maestro"]).is_err());
-    assert!(Cli::try_parse_from(["maestro", "validate", "wf.yaml"]).is_err());
-    assert!(Cli::try_parse_from(["maestro", "project", "list"]).is_err());
+    let bare = Cli::try_parse_from(["maestro"]).unwrap();
+    assert!(bare.profile.is_none());
+    assert!(resolve_profile_from(bare.profile, None).is_err());
+
+    let val = Cli::try_parse_from(["maestro", "validate", "wf.yaml"]).unwrap();
+    assert!(resolve_profile_from(val.profile, None).is_err());
+
+    let plist = Cli::try_parse_from(["maestro", "project", "list"]).unwrap();
+    assert!(resolve_profile_from(plist.profile, None).is_err());
+
     assert!(Cli::try_parse_from(["maestro", "--profile", "staging"]).is_err());
 
     let parsed = Cli::try_parse_from(["maestro", "--profile", "personal", "--demo"]).unwrap();
-    assert_eq!(parsed.profile, Profile::Personal);
+    assert_eq!(parsed.profile, Some(Profile::Personal));
     assert!(parsed.demo);
     assert!(parsed.command.is_none());
 
@@ -67,7 +74,7 @@ fn cli_requires_profile_flag() {
         "~/code/work-example",
     ])
     .unwrap();
-    assert_eq!(parsed_new.profile, Profile::Work);
+    assert_eq!(parsed_new.profile, Some(Profile::Work));
     assert!(matches!(
         parsed_new.command,
         Some(CliCommand::Project {
@@ -80,6 +87,7 @@ fn cli_requires_profile_flag() {
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("cfg"))
         .env("XDG_STATE_HOME", dir.path().join("state"))
+        .env_remove("MAESTRO_PROFILE")
         .output()
         .expect("maestro binary should execute");
     assert!(!output.status.success());

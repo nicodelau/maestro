@@ -1,7 +1,11 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use maestro_core::{EventEnvelope, JobId, JobStatus, Profile, ProjectConfig, ProjectId, Theme};
+use maestro_core::{
+    Event, EventEnvelope, JobId, JobStatus, Profile, ProjectConfig, ProjectId, Theme,
+};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::Frame;
 
@@ -14,6 +18,9 @@ use crate::session::{Session, SESSION_VERSION};
 use crate::theme::ResolvedTheme;
 use crate::widgets;
 
+/// Duration a newly spawned `ask` launch blocks a duplicate submit before `JobCreated` arrives.
+pub const PENDING_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone)]
 pub struct TabEntry {
     pub config: ProjectConfig,
@@ -21,12 +28,50 @@ pub struct TabEntry {
     pub approval_focus: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateProjectField {
+    Id,
+    Repo,
+    Check,
+}
+
+impl CreateProjectField {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Id => Self::Repo,
+            Self::Repo => Self::Check,
+            Self::Check => Self::Id,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Id => Self::Check,
+            Self::Repo => Self::Id,
+            Self::Check => Self::Repo,
+        }
+    }
+}
+
+/// Splits the optional check command input on whitespace into an argv vector.
+pub fn split_check_argv(raw: &str) -> Option<Vec<String>> {
+    let argv: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+    if argv.is_empty() {
+        None
+    } else {
+        Some(argv)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ModalState {
     Picker(ProjectPicker),
     CreateProject {
-        name: String,
+        id: String,
         repo: String,
+        check: String,
+        focus: CreateProjectField,
+        error: Option<String>,
     },
     Rename {
         project: ProjectId,
@@ -47,6 +92,7 @@ pub enum ModalState {
         job_id: JobId,
     },
     ConfirmQuit,
+    Help,
 }
 
 /// Root TUI application state.
@@ -61,7 +107,11 @@ pub struct App {
     pub modal: Option<ModalState>,
     pub should_quit: bool,
     pub live: bool,
+    pub request_focused: bool,
+    pub request_input: String,
+    pub status_notice: Option<String>,
     pending_commands: Vec<UiCommand>,
+    pending_launches: BTreeMap<ProjectId, Instant>,
     artifact_preview: Option<Arc<dyn ArtifactPreview>>,
 }
 
@@ -76,7 +126,11 @@ impl std::fmt::Debug for App {
             .field("modal", &self.modal)
             .field("should_quit", &self.should_quit)
             .field("live", &self.live)
+            .field("request_focused", &self.request_focused)
+            .field("request_input_len", &self.request_input.len())
+            .field("status_notice", &self.status_notice)
             .field("pending_commands", &self.pending_commands)
+            .field("pending_launches", &self.pending_launches.len())
             .field("has_artifact_preview", &self.artifact_preview.is_some())
             .finish()
     }
@@ -131,7 +185,11 @@ impl App {
             modal: None,
             should_quit: false,
             live: false,
+            request_focused: false,
+            request_input: String::new(),
+            status_notice: None,
             pending_commands: Vec::new(),
+            pending_launches: BTreeMap::new(),
             artifact_preview: None,
         }
     }
@@ -149,8 +207,83 @@ impl App {
         self.artifact_preview = Some(p);
     }
 
+    pub fn set_status_notice(&mut self, msg: impl Into<String>) {
+        self.status_notice = Some(msg.into());
+    }
+
+    pub fn clear_status_notice(&mut self) {
+        self.status_notice = None;
+    }
+
+    pub fn mark_launch_pending(&mut self, project: ProjectId) {
+        self.mark_launch_pending_at(project, Instant::now());
+    }
+
+    pub fn mark_launch_pending_at(&mut self, project: ProjectId, at: Instant) {
+        self.pending_launches.insert(project, at);
+    }
+
+    pub fn clear_pending_launch(&mut self, project: &ProjectId) {
+        self.pending_launches.remove(project);
+    }
+
+    pub fn has_pending_launch(&self, project: &ProjectId) -> bool {
+        self.has_pending_launch_at(project, Instant::now())
+    }
+
+    pub fn has_pending_launch_at(&self, project: &ProjectId, now: Instant) -> bool {
+        self.pending_launches
+            .get(project)
+            .is_some_and(|started| now.saturating_duration_since(*started) < PENDING_LAUNCH_TIMEOUT)
+    }
+
+    pub fn prune_expired_launches(&mut self, now: Instant) {
+        self.pending_launches
+            .retain(|_, started| now.saturating_duration_since(*started) < PENDING_LAUNCH_TIMEOUT);
+    }
+
+    pub fn set_create_project_error(&mut self, msg: impl Into<String>) {
+        if let Some(ModalState::CreateProject { error, .. }) = &mut self.modal {
+            *error = Some(msg.into());
+        }
+    }
+
+    /// Synchronizes the open project list with `projects` (preserving existing views) and focuses
+    /// `focus_id`.
+    pub fn refresh_projects_and_focus(
+        &mut self,
+        projects: Vec<ProjectConfig>,
+        focus_id: &ProjectId,
+    ) {
+        for cfg in projects {
+            if let Some(existing) = self.tabs.iter_mut().find(|t| t.config.id == cfg.id) {
+                existing.config = cfg;
+            } else {
+                let id = cfg.id.clone();
+                self.tabs.push(TabEntry {
+                    config: cfg,
+                    view: ProjectView::for_project(id),
+                    approval_focus: 0,
+                });
+            }
+        }
+
+        if let Some(pos) = self.tabs.iter().position(|t| &t.config.id == focus_id) {
+            if self.tabs.len() > 1 && pos != self.active && self.active < self.tabs.len() {
+                self.last = Some(self.active);
+            }
+            self.active = pos;
+        }
+    }
+
     pub fn apply_events(&mut self, project: &ProjectId, events: &[EventEnvelope]) {
         self.live = true;
+        if events
+            .iter()
+            .any(|e| &e.project == project && matches!(e.event, Event::JobCreated { .. }))
+        {
+            self.pending_launches.remove(project);
+        }
         for tab in &mut self.tabs {
             if &tab.config.id == project {
                 tab.view.apply_events(project, events);
@@ -181,10 +314,58 @@ impl App {
             self.handle_modal_key(key);
             return Action::None;
         }
+        if self.request_focused {
+            self.handle_request_key(key);
+            return Action::None;
+        }
         let action = keymap.handle(key);
         let ret = action.clone();
         self.apply(action);
         ret
+    }
+
+    pub fn handle_request_key(&mut self, key: KeyEvent) {
+        if !self.request_focused {
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.request_focused = false;
+                self.request_input.clear();
+            }
+            KeyCode::Backspace => {
+                self.request_input.pop();
+            }
+            KeyCode::Enter => {
+                let text = self.request_input.trim().to_owned();
+                self.request_focused = false;
+                self.request_input.clear();
+                if !text.is_empty() {
+                    let now = Instant::now();
+                    self.prune_expired_launches(now);
+                    let active = self
+                        .active_tab()
+                        .map(|t| (t.config.id.clone(), t.view.has_live_ask()));
+                    if let Some((project, has_live)) = active {
+                        if has_live || self.has_pending_launch_at(&project, now) {
+                            self.status_notice =
+                                Some(format!("ya hay un pedido corriendo en {project}"));
+                        } else {
+                            self.mark_launch_pending_at(project.clone(), now);
+                            self.pending_commands
+                                .push(UiCommand::SubmitRequest { project, text });
+                        }
+                    }
+                }
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.request_input.push(c);
+            }
+            _ => {}
+        }
     }
 
     pub fn apply(&mut self, a: Action) {
@@ -232,8 +413,11 @@ impl App {
             }
             Action::CreateProject => {
                 self.modal = Some(ModalState::CreateProject {
-                    name: String::new(),
+                    id: String::new(),
                     repo: String::new(),
+                    check: String::new(),
+                    focus: CreateProjectField::Id,
+                    error: None,
                 });
             }
             Action::Rename => {
@@ -265,7 +449,7 @@ impl App {
                 self.should_quit = true;
             }
             Action::Passthrough(key) => {
-                if self.modal.is_none() {
+                if self.modal.is_none() && !self.request_focused {
                     self.handle_passthrough_key(key);
                 }
             }
@@ -274,10 +458,28 @@ impl App {
     }
 
     fn handle_passthrough_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('?')
+            && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+        {
+            self.modal = Some(ModalState::Help);
+            return;
+        }
         if key.modifiers != KeyModifiers::NONE {
             return;
         }
         match key.code {
+            KeyCode::Char('i') => {
+                if self.active_tab().is_some() {
+                    self.request_focused = true;
+                    self.status_notice = None;
+                }
+            }
+            KeyCode::Enter => {
+                if self.active_tab().is_some() && self.focused_approval().is_none() {
+                    self.request_focused = true;
+                    self.status_notice = None;
+                }
+            }
             KeyCode::Up => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     let len = tab.view.approvals.len();
@@ -348,6 +550,91 @@ impl App {
                 self.should_quit = true;
             }
             (ModalState::ConfirmQuit, _) | (_, KeyCode::Esc) => {}
+            (ModalState::Help, KeyCode::Char('?'))
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) => {}
+            (ModalState::CreateProject { focus, .. }, KeyCode::Tab | KeyCode::Down) => {
+                *focus = focus.next();
+                self.modal = Some(modal);
+            }
+            (ModalState::CreateProject { focus, .. }, KeyCode::BackTab | KeyCode::Up) => {
+                *focus = focus.prev();
+                self.modal = Some(modal);
+            }
+            (
+                ModalState::CreateProject {
+                    id,
+                    repo,
+                    check,
+                    focus,
+                    error,
+                },
+                KeyCode::Backspace,
+            ) => {
+                match focus {
+                    CreateProjectField::Id => {
+                        id.pop();
+                    }
+                    CreateProjectField::Repo => {
+                        repo.pop();
+                    }
+                    CreateProjectField::Check => {
+                        check.pop();
+                    }
+                }
+                *error = None;
+                self.modal = Some(modal);
+            }
+            (
+                ModalState::CreateProject {
+                    id,
+                    repo,
+                    check,
+                    focus,
+                    error,
+                },
+                KeyCode::Char(c),
+            ) if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                match focus {
+                    CreateProjectField::Id => id.push(c),
+                    CreateProjectField::Repo => repo.push(c),
+                    CreateProjectField::Check => check.push(c),
+                }
+                *error = None;
+                self.modal = Some(modal);
+            }
+            (
+                ModalState::CreateProject {
+                    id,
+                    repo,
+                    check,
+                    error,
+                    ..
+                },
+                KeyCode::Enter,
+            ) => {
+                let id_trimmed = id.trim().to_owned();
+                let repo_trimmed = repo.trim().to_owned();
+                let check_argv = split_check_argv(check);
+                if id_trimmed.is_empty() {
+                    *error = Some("el id del proyecto no puede estar vacío".to_owned());
+                } else if ProjectId::new(&id_trimmed).is_err() {
+                    *error = Some(format!(
+                        "id inválido '{id_trimmed}': usar minúsculas, números y '-' (ej: mi-app)"
+                    ));
+                } else if repo_trimmed.is_empty() {
+                    *error = Some("la ruta del repo no puede estar vacía".to_owned());
+                } else {
+                    *error = None;
+                    self.pending_commands.push(UiCommand::CreateProject {
+                        id: id_trimmed,
+                        repo: repo_trimmed,
+                        check: check_argv,
+                    });
+                }
+                self.modal = Some(modal);
+            }
             (ModalState::Picker(picker), KeyCode::Up) => {
                 picker.move_up();
                 self.modal = Some(modal);
@@ -436,6 +723,8 @@ impl App {
         if self.tabs.is_empty() {
             self.active = 0;
             self.last = None;
+            self.request_focused = false;
+            self.request_input.clear();
         } else {
             if self.active >= self.tabs.len() {
                 self.active = self.tabs.len() - 1;
@@ -482,11 +771,15 @@ impl App {
         let has_active_approvals =
             self.live && active_tab.is_some_and(|t| !t.view.approvals.is_empty());
         let approvals_height = if has_active_approvals {
-            if inner.height >= 18 {
-                6
-            } else {
-                4
-            }
+            let extra = self.focused_approval().map_or(0, |apr| {
+                let avail_w = usize::from(inner.width.max(20));
+                let approx_len = 36 + apr.id.len() + apr.summary.chars().count();
+                let summary_lines = approx_len.div_ceil(avail_w).max(1);
+                u16::try_from(summary_lines.saturating_sub(1)).unwrap_or(3)
+            });
+            let base = if inner.height >= 18 { 6 } else { 4 };
+            let cap = inner.height.saturating_sub(14).max(base);
+            base.saturating_add(extra).min(cap)
         } else {
             2
         };
@@ -504,7 +797,24 @@ impl App {
         widgets::tabs::render_tabs(f, rows[0], &self.tabs, self.active, &self.theme);
 
         if self.zoom {
-            widgets::log::render_log(f, rows[1], active_tab, true, &self.theme);
+            if self.request_focused {
+                let zoomed_rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(4), Constraint::Length(3)])
+                    .split(rows[1]);
+                widgets::log::render_log(f, zoomed_rows[0], active_tab, true, &self.theme);
+                widgets::request::render_request(
+                    f,
+                    zoomed_rows[1],
+                    active_tab,
+                    self.request_focused,
+                    &self.request_input,
+                    self.status_notice.as_deref(),
+                    &self.theme,
+                );
+            } else {
+                widgets::log::render_log(f, rows[1], active_tab, true, &self.theme);
+            }
         } else {
             let cols = Layout::default()
                 .direction(Direction::Horizontal)
@@ -526,21 +836,43 @@ impl App {
                 6
             };
 
+            let pedido_height = if cols[1].height >= 12 { 3 } else { 1 };
             let right = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(wf_height), Constraint::Min(4)])
+                .constraints([
+                    Constraint::Length(wf_height),
+                    Constraint::Min(4),
+                    Constraint::Length(pedido_height),
+                ])
                 .split(cols[1]);
 
             if self.live {
                 widgets::agents::render_agents_live(f, left[0], active_tab, &self.theme);
                 widgets::tokens::render_tokens_live(f, left[1], active_tab, &self.theme);
                 widgets::workflow::render_workflow_live(f, right[0], active_tab, &self.theme);
+                widgets::log::render_log_and_artifact(
+                    f,
+                    right[1],
+                    active_tab,
+                    false,
+                    self.artifact_preview.as_deref(),
+                    &self.theme,
+                );
             } else {
                 widgets::agents::render_agents(f, left[0], active_tab, &self.theme);
                 widgets::tokens::render_tokens(f, left[1], active_tab, &self.theme);
                 widgets::workflow::render_workflow(f, right[0], active_tab, &self.theme);
+                widgets::log::render_log(f, right[1], active_tab, false, &self.theme);
             }
-            widgets::log::render_log(f, right[1], active_tab, false, &self.theme);
+            widgets::request::render_request(
+                f,
+                right[2],
+                active_tab,
+                self.request_focused,
+                &self.request_input,
+                self.status_notice.as_deref(),
+                &self.theme,
+            );
         }
 
         if self.live {

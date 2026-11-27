@@ -11,9 +11,9 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use maestro_core::{
-    now_ms, truncate_log_line, AgentKind, Control, ControlOrigin, ControlQueue, ControlRow,
-    ErrorCode, Event, EventEnvelope, EventSink, IdempotencyLedger, IdempotencyState, JobId,
-    MaestroError, Profile, ProjectId, Result, SessionRegistry, StepId, LOG_LINE_MAX_CHARS,
+    now_ms, sha256_hex, truncate_log_line, AgentKind, Control, ControlOrigin, ControlQueue,
+    ControlRow, ErrorCode, Event, EventEnvelope, EventSink, IdempotencyLedger, IdempotencyState,
+    JobId, MaestroError, Profile, ProjectId, Result, SessionRegistry, StepId, LOG_LINE_MAX_CHARS,
 };
 use rusqlite::Connection;
 
@@ -166,8 +166,8 @@ impl Store {
     }
 }
 
-fn require_job<'a>(e: &'a EventEnvelope, kind: &str) -> Result<&'a JobId> {
-    e.job.as_ref().ok_or_else(|| {
+fn require_job_id<'a>(job: Option<&'a JobId>, kind: &str) -> Result<&'a JobId> {
+    job.ok_or_else(|| {
         MaestroError::new(
             ErrorCode::WorkflowInvalid,
             format!("{kind} event requires a job id"),
@@ -175,15 +175,46 @@ fn require_job<'a>(e: &'a EventEnvelope, kind: &str) -> Result<&'a JobId> {
     })
 }
 
-fn require_job_and_step<'a>(e: &'a EventEnvelope, kind: &str) -> Result<(&'a JobId, &'a StepId)> {
-    let job_id = require_job(e, kind)?;
-    let step_id = e.step.as_ref().ok_or_else(|| {
+fn require_job_and_step_ids<'a>(
+    job: Option<&'a JobId>,
+    step: Option<&'a StepId>,
+    kind: &str,
+) -> Result<(&'a JobId, &'a StepId)> {
+    let job_id = require_job_id(job, kind)?;
+    let step_id = step.ok_or_else(|| {
         MaestroError::new(
             ErrorCode::WorkflowInvalid,
             format!("{kind} event requires a step id"),
         )
     })?;
     Ok((job_id, step_id))
+}
+
+fn redact_approval_summary_for_event(summary: &str) -> String {
+    if let Some(rest) = summary.strip_prefix("comando: ") {
+        let digest = sha256_hex(rest);
+        let short = digest.get(..8).unwrap_or(&digest);
+        return format!("comando: <sha256:{short}>");
+    }
+    if let Some(rest) = summary.strip_prefix("permiso: ") {
+        let redacted = rest
+            .split(", ")
+            .map(redact_tool_rule_entry)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("permiso: {redacted}");
+    }
+    summary.to_owned()
+}
+
+fn redact_tool_rule_entry(entry: &str) -> String {
+    if let Some((name, rest)) = entry.split_once('(') {
+        let spec = rest.strip_suffix(')').unwrap_or(rest);
+        let digest = sha256_hex(spec);
+        let short = digest.get(..8).unwrap_or(&digest);
+        return format!("{name}(<sha256:{short}>)");
+    }
+    entry.to_owned()
 }
 
 impl EventSink for Store {
@@ -207,10 +238,15 @@ impl EventSink for Store {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(store_err)?;
 
-        match &e.event {
+        let job_ref = e.job.as_ref();
+        let step_ref = e.step.as_ref();
+        let project_ref = &e.project;
+        let ts_ms = e.ts_ms;
+
+        match &mut e.event {
             Event::JobCreated { workflow } => {
-                let job_id = require_job(&e, "job_created")?;
-                let inserted = jobs::ensure_job_exists(&tx, &e.project, job_id, workflow, e.ts_ms)?;
+                let job_id = require_job_id(job_ref, "job_created")?;
+                let inserted = jobs::ensure_job_exists(&tx, project_ref, job_id, workflow, ts_ms)?;
                 if !inserted {
                     let existing = events::find_job_created_seq(&tx, job_id)?;
                     if let Some(existing_seq) = existing {
@@ -220,33 +256,38 @@ impl EventSink for Store {
                 }
             }
             Event::JobStatusChanged { from, to } => {
-                let job_id = require_job(&e, "job_status_changed")?;
-                jobs::apply_status_change(&tx, job_id, *from, *to, e.ts_ms)?;
+                let job_id = require_job_id(job_ref, "job_status_changed")?;
+                jobs::apply_status_change(&tx, job_id, *from, *to, ts_ms)?;
             }
             Event::StepStatusChanged { from, to } => {
-                let (job_id, step_id) = require_job_and_step(&e, "step_status_changed")?;
-                steps::apply_step_status_change(&tx, job_id, step_id, *from, *to, e.ts_ms)?;
+                let (job_id, step_id) =
+                    require_job_and_step_ids(job_ref, step_ref, "step_status_changed")?;
+                steps::apply_step_status_change(&tx, job_id, step_id, *from, *to, ts_ms)?;
             }
             Event::StepSkipped { .. } => {
-                let (job_id, step_id) = require_job_and_step(&e, "step_skipped")?;
-                steps::apply_step_skipped(&tx, job_id, step_id, e.ts_ms)?;
+                let (job_id, step_id) =
+                    require_job_and_step_ids(job_ref, step_ref, "step_skipped")?;
+                steps::apply_step_skipped(&tx, job_id, step_id, ts_ms)?;
             }
             Event::TokenUsage { usage, .. } => {
-                if let (Some(job_id), Some(step_id)) = (e.job.as_ref(), e.step.as_ref()) {
-                    steps::apply_token_usage(&tx, job_id, step_id, usage, e.ts_ms)?;
+                if let (Some(job_id), Some(step_id)) = (job_ref, step_ref) {
+                    steps::apply_token_usage(&tx, job_id, step_id, usage, ts_ms)?;
                 }
             }
             Event::AgentInit { agent, model, .. } => {
-                if let (Some(job_id), Some(step_id)) = (e.job.as_ref(), e.step.as_ref()) {
-                    steps::apply_agent_init(&tx, job_id, step_id, *agent, model, e.ts_ms)?;
+                if let (Some(job_id), Some(step_id)) = (job_ref, step_ref) {
+                    steps::apply_agent_init(&tx, job_id, step_id, *agent, model, ts_ms)?;
                 }
             }
             Event::ApprovalRequested { id, summary } => {
-                let (job_id, step_id) = require_job_and_step(&e, "approval_requested")?;
-                approvals::insert_approval(&tx, id, job_id, step_id, summary, e.ts_ms)?;
+                let (job_id, step_id) =
+                    require_job_and_step_ids(job_ref, step_ref, "approval_requested")?;
+                let bounded = truncate_log_line(summary);
+                approvals::insert_approval(&tx, id, job_id, step_id, &bounded, ts_ms)?;
+                *summary = redact_approval_summary_for_event(&bounded);
             }
             Event::ApprovalResolved { id, approved } => {
-                approvals::resolve_approval(&tx, id, *approved, e.ts_ms)?;
+                approvals::resolve_approval(&tx, id, *approved, ts_ms)?;
             }
             _ => {}
         }

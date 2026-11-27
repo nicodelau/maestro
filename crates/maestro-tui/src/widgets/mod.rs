@@ -3,6 +3,7 @@ pub mod approvals;
 pub mod dialogs;
 pub mod frame;
 pub mod log;
+pub mod request;
 pub mod tabs;
 pub mod tokens;
 pub mod workflow;

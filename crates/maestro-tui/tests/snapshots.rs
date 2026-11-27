@@ -23,20 +23,10 @@ fn buffer_text(buf: &Buffer) -> String {
 }
 
 fn make_project(id: &str, profile: Profile) -> ProjectConfig {
-    ProjectConfig {
-        id: ProjectId::new(id).unwrap(),
-        name: id.to_owned(),
-        profile,
-        repo: format!("~/Projects/{id}"),
-        default_branch: "main".to_owned(),
-        workflows: vec!["ticket-to-pr".to_owned()],
-        router: None,
-        mcp: vec![],
-        budget: None,
-        layout: "default".to_owned(),
-        memory: None,
-        notify: None,
-    }
+    let yaml = format!(
+        "id: {id}\nname: {id}\nprofile: {profile}\nrepo: ~/Projects/{id}\nworkflows: [ticket-to-pr]\n"
+    );
+    ProjectConfig::from_yaml(&yaml).unwrap()
 }
 
 fn demo_app(profile: Profile, names: &[&str]) -> App {

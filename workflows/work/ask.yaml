@@ -1,0 +1,50 @@
+name: ask
+profile: work
+inputs:
+  request: { type: string, required: true, description: "Pedido para el proyecto" }
+  check: { type: argv, default: "", description: "Comando opcional de verificación del proyecto (lista argv)" }
+defaults:
+  budget: { minutes: 15 }
+acceptance:
+  - "¿El plan fue aprobado antes de implementar?"
+  - "¿Los cambios cumplen el pedido y pasan la revisión?"
+
+steps:
+  - id: plan
+    role: spec
+    context: [request]
+    mcp: []
+    budget: { tokens: 60000, turns: 10, minutes: 5 }
+    out: plan.md
+
+  - id: approve-plan
+    approval: { show: plan.md, action: "Aprobar plan (plan.md)", notify: ntfy }
+
+  - id: implement
+    role: implement
+    context: [plan.md, request]
+    budget: { tokens: 300000, minutes: 15 }
+    out: handoff.md
+
+  - id: checks
+    when: ${inputs.check} != ""
+    run: ${check}
+    budget: { minutes: 10 }
+    out: checks.txt
+
+  - id: status
+    run: git status --porcelain --untracked-files=all
+    budget: { minutes: 2 }
+    out: status.txt
+
+  - id: diff
+    run: git diff HEAD
+    budget: { minutes: 2 }
+    out: diff.patch
+
+  - id: review
+    role: review
+    context: [plan.md, handoff.md, status.txt, diff.patch]
+    mcp: []
+    budget: { tokens: 80000, turns: 10, minutes: 5 }
+    out: review.md

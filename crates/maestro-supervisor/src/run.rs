@@ -458,10 +458,15 @@ impl Supervisor {
             apply_store_error(&mut result, err);
         }
 
+        let step_finished_outcome = if is_agy_command_only_success(&result) {
+            Outcome::Success
+        } else {
+            result.outcome
+        };
         if let Err(err) = self.emit(
             &req,
             Event::StepFinished {
-                outcome: result.outcome,
+                outcome: step_finished_outcome,
                 exit_code: result.exit.code,
             },
         ) {
@@ -645,6 +650,29 @@ fn redact_allowed_tool_entry(entry: &str) -> String {
         }
     }
     entry.to_owned()
+}
+
+fn is_agy_command_only_success(result: &ExecutionResult) -> bool {
+    if result.agent != AgentKind::Agy
+        || result.outcome != Outcome::Failure(ErrorCode::PolicyDenied)
+        || result.permission_denials.is_empty()
+        || result.exit.code != Some(0)
+        || result.exit.timed_out
+        || result.exit.cancelled
+    {
+        return false;
+    }
+    if !result
+        .error_detail
+        .as_deref()
+        .is_some_and(|d| d.contains("(SUCCESS)"))
+    {
+        return false;
+    }
+    result.permission_denials.iter().all(|d| {
+        let trimmed = d.trim();
+        trimmed == "command" || trimmed.starts_with("command (") || trimmed.starts_with("command(")
+    })
 }
 
 fn apply_store_error(result: &mut ExecutionResult, err: MaestroError) {

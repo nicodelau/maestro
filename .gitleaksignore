@@ -1,2 +1,3 @@
 393f1a51b7405e38d1075d237059f579444bd59a:crates/maestro-cli/tests/e2e_phase2.rs:generic-api-key:448
 e08b9c4ccb9ae3986bddd2f20071c8843840f81a:crates/maestro-store/tests/store_v2.rs:generic-api-key:577
+969920c9121557b0e61e0a7ecb217eb47f380c4a:crates/maestro-cli/tests/usage.rs:generic-api-key:308

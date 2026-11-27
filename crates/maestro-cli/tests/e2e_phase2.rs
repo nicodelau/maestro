@@ -253,6 +253,7 @@ async fn e2e_no_spawned_argv_contains_forbidden_tokens_or_tmux() {
         project_id.clone(),
         "~/Projects/scratch",
         None,
+        None,
     )
     .unwrap();
     let loaded = load_profile(Profile::Personal, &paths).unwrap();
@@ -437,6 +438,7 @@ async fn e2e_event_log_has_no_prompt_response_or_topic() {
         &paths,
         project_id.clone(),
         "~/Projects/scratch",
+        None,
         None,
     )
     .unwrap();

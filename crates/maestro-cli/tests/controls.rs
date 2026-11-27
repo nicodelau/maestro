@@ -255,6 +255,7 @@ fn setup_sleep_workflow_env(dir: &Path) -> (ConfigPaths, PathBuf, PathBuf, Proje
         project_id.clone(),
         "~/Projects/scratch",
         None,
+        None,
     )
     .unwrap();
 
