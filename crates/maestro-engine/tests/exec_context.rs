@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
-use maestro_core::ErrorCode;
+use maestro_adapters::{Adapter, AgyAdapter};
+use maestro_core::{AgentKind, ErrorCode, ExitStatusInfo, Outcome};
+use maestro_engine::exec::approval::format_permission_approval_summary;
 use maestro_engine::exec::context::{
-    build_context_bundle, read_repo_file, ContextRequest, ITEM_MAX_BYTES,
+    build_context_bundle, read_repo_file, role_template, ContextRequest, ITEM_MAX_BYTES,
 };
 use maestro_engine::{InputSpec, Role};
 use tempfile::tempdir;
@@ -168,4 +171,36 @@ async fn context_diff_and_test_failures_trim() {
     assert!(bundle.prompt.contains("+two"));
     assert!(bundle.prompt.contains("line1\nline2"));
     assert!(!bundle.prompt.contains("line3"));
+}
+
+#[test]
+fn prompts_forbid_shell_commands_for_implement_and_spec() {
+    let implement = role_template(Role::Implement);
+    assert!(implement.contains("file edit/write tools"));
+    assert!(implement.contains("run_command"));
+
+    let spec = role_template(Role::Spec);
+    assert!(spec.contains("file edits"));
+    assert!(spec.contains("shell commands"));
+}
+
+#[test]
+fn agy_done_command_denial_fixture_formats_exact_command_summary() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/agy/permission-denied-command-done.jsonl");
+    let stdout = fs::read_to_string(fixture).expect("read agy fixture");
+
+    let mut parser = AgyAdapter.new_parser("gemini-4-hydrogen-medium");
+    for line in stdout.lines() {
+        let _ = parser.feed_line(line);
+    }
+    let res = parser.finish(ExitStatusInfo::exited(0), "", 500);
+
+    assert_eq!(res.outcome, Outcome::Failure(ErrorCode::PolicyDenied));
+    let summary = format_permission_approval_summary(
+        AgentKind::Agy,
+        &res.permission_denials,
+        &res.denied_tool_rules,
+    );
+    assert_eq!(summary, "comando: printf probe > /tmp/agyprobe/p.txt");
 }
