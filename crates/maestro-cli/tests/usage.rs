@@ -489,7 +489,10 @@ async fn run_request_file_not_in_events_or_argv() {
     let approved_id = approver.await.unwrap();
     assert!(approved_id.contains(".approve-plan."));
     assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
-    assert_eq!(outcome.report.as_ref().map(|r| r.status), Some(JobStatus::Done));
+    assert_eq!(
+        outcome.report.as_ref().map(|r| r.status),
+        Some(JobStatus::Done)
+    );
     assert!(!outcome.stdout.contains(secret_request));
     assert!(!outcome.stderr.contains(secret_request));
     assert!(!req_file.exists(), "request file must be deleted on done");
@@ -525,7 +528,10 @@ async fn run_request_file_not_in_events_or_argv() {
     let mut saw_checks_skipped = false;
     for ev in &events {
         let json = serde_json::to_string(ev).unwrap();
-        assert!(!json.contains(secret_request), "event log leaked request text: {json}");
+        assert!(
+            !json.contains(secret_request),
+            "event log leaked request text: {json}"
+        );
         if let Event::LogLine { text, .. } = &ev.event {
             if text.contains(&expected_sha_log) {
                 saw_short_sha = true;
@@ -543,12 +549,19 @@ async fn run_request_file_not_in_events_or_argv() {
         }
     }
     assert!(saw_short_sha, "expected short sha256 log entry in events");
-    assert!(saw_checks_skipped, "expected checks step to be skipped when project.check is empty");
+    assert!(
+        saw_checks_skipped,
+        "expected checks step to be skipped when project.check is empty"
+    );
 
     // Now set `check: ["test", "-f", "README.md"]` on the project YAML and verify `checks` runs.
     let proj_yaml = paths.project_file(&project_id);
     let existing = fs::read_to_string(&proj_yaml).unwrap();
-    fs::write(&proj_yaml, format!("{existing}check:\n  - test\n  - -f\n  - README.md\n")).unwrap();
+    fs::write(
+        &proj_yaml,
+        format!("{existing}check:\n  - test\n  - -f\n  - README.md\n"),
+    )
+    .unwrap();
     let req_file2 = write_private_request_file(
         &paths,
         "20261126-scratch-aa02.md",
@@ -658,7 +671,11 @@ fn ask_workflow_validates_in_both_profiles() {
         let wf_path = root.join(rel_path);
 
         let out = run_validate(&wf_path, &loaded, &paths, Some(&root), false);
-        assert_eq!(out.exit_code, 0, "{rel_path} failed validation: {}", out.stderr);
+        assert_eq!(
+            out.exit_code, 0,
+            "{rel_path} failed validation: {}",
+            out.stderr
+        );
         assert!(
             out.stderr.is_empty(),
             "expected zero warnings for {rel_path}, got: {}",
@@ -673,18 +690,40 @@ fn ask_workflow_validates_in_both_profiles() {
         let step_ids: Vec<&str> = wf.steps.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             step_ids,
-            vec!["plan", "approve-plan", "implement", "checks", "diff", "review"]
+            vec![
+                "plan",
+                "approve-plan",
+                "implement",
+                "checks",
+                "diff",
+                "review"
+            ]
         );
-        assert_eq!(wf.steps[0].budget.as_ref().and_then(|b| b.tokens), Some(60_000));
-        assert_eq!(wf.steps[2].budget.as_ref().and_then(|b| b.tokens), Some(300_000));
-        assert_eq!(wf.steps[5].budget.as_ref().and_then(|b| b.tokens), Some(80_000));
+        assert_eq!(
+            wf.steps[0].budget.as_ref().and_then(|b| b.tokens),
+            Some(60_000)
+        );
+        assert_eq!(
+            wf.steps[2].budget.as_ref().and_then(|b| b.tokens),
+            Some(300_000)
+        );
+        assert_eq!(
+            wf.steps[5].budget.as_ref().and_then(|b| b.tokens),
+            Some(80_000)
+        );
 
         // Preflight succeeds with empty check (skipped) and with allowlisted check argv list.
         let mut inputs_empty = RunInputs::default();
         inputs_empty.insert("request", "Agregar test");
         let (plan_empty, pf_warns) = preflight(&validated, inputs_empty, &loaded.guard).unwrap();
         assert!(pf_warns.is_empty());
-        assert_eq!(plan_empty.resolved_inputs().get("check").map(String::as_str), Some(""));
+        assert_eq!(
+            plan_empty
+                .resolved_inputs()
+                .get("check")
+                .map(String::as_str),
+            Some("")
+        );
 
         let mut inputs_check = RunInputs::default();
         inputs_check.insert("request", "Agregar test");
@@ -720,7 +759,11 @@ async fn agy_success_with_only_command_denials_continues_with_warning() {
 
     // Overlay agy.neon -> gemini-4-hydrogen-medium so we replay the real captured fixture directly.
     fs::create_dir_all(&paths.config_root).unwrap();
-    fs::write(paths.router_yaml(), "models:\n  agy.neon: gemini-4-hydrogen-medium\n").unwrap();
+    fs::write(
+        paths.router_yaml(),
+        "models:\n  agy.neon: gemini-4-hydrogen-medium\n",
+    )
+    .unwrap();
 
     let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
     loaded.guard = loaded.guard.with_home(&home);
@@ -815,7 +858,10 @@ async fn agy_success_with_only_command_denials_continues_with_warning() {
     .unwrap();
 
     assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
-    assert_eq!(outcome.report.as_ref().map(|r| r.status), Some(JobStatus::Done));
+    assert_eq!(
+        outcome.report.as_ref().map(|r| r.status),
+        Some(JobStatus::Done)
+    );
     assert_eq!(scripted.spawned().len(), 2);
 
     // Only maestro's own `checks` step ran (`test -f README.md`), never agy's denied `cargo --version`.
@@ -825,7 +871,10 @@ async fn agy_success_with_only_command_denials_continues_with_warning() {
     assert_eq!(specs[0].args, vec!["-f", "README.md"]);
 
     let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
-    assert!(store.pending_approvals(Some(&project_id)).unwrap().is_empty());
+    assert!(store
+        .pending_approvals(Some(&project_id))
+        .unwrap()
+        .is_empty());
 
     let events = store.events_for_project(&project_id, 0, 500).unwrap();
     assert!(
@@ -1009,15 +1058,27 @@ fn maestro_profile_env_fallback_and_clear_error() {
         resolve_profile_from(Some(Profile::Work), Some("personal")).unwrap(),
         Profile::Work
     );
-    assert_eq!(resolve_profile_from(None, Some("personal")).unwrap(), Profile::Personal);
-    assert_eq!(resolve_profile_from(None, Some("work")).unwrap(), Profile::Work);
+    assert_eq!(
+        resolve_profile_from(None, Some("personal")).unwrap(),
+        Profile::Personal
+    );
+    assert_eq!(
+        resolve_profile_from(None, Some("work")).unwrap(),
+        Profile::Work
+    );
 
     let err_missing = resolve_profile_from(None, None).unwrap_err();
     assert_eq!(err_missing.code, ErrorCode::ConfigInvalid);
-    assert_eq!(err_missing.message, "falta --profile work|personal (o MAESTRO_PROFILE)");
+    assert_eq!(
+        err_missing.message,
+        "falta --profile work|personal (o MAESTRO_PROFILE)"
+    );
 
     let err_blank = resolve_profile_from(None, Some("   ")).unwrap_err();
-    assert_eq!(err_blank.message, "falta --profile work|personal (o MAESTRO_PROFILE)");
+    assert_eq!(
+        err_blank.message,
+        "falta --profile work|personal (o MAESTRO_PROFILE)"
+    );
 
     let err_invalid = resolve_profile_from(None, Some("staging")).unwrap_err();
     assert_eq!(err_invalid.code, ErrorCode::ConfigInvalid);
@@ -1230,7 +1291,11 @@ async fn agy_command_denials_without_check_wait_for_approval() {
     init_git_repo(&repo_dir);
 
     fs::create_dir_all(&paths.config_root).unwrap();
-    fs::write(paths.router_yaml(), "models:\n  agy.neon: gemini-4-hydrogen-medium\n").unwrap();
+    fs::write(
+        paths.router_yaml(),
+        "models:\n  agy.neon: gemini-4-hydrogen-medium\n",
+    )
+    .unwrap();
 
     let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
     loaded.guard = loaded.guard.with_home(&home);
@@ -1608,7 +1673,8 @@ async fn request_file_outside_requests_dir_or_bad_mode_exits_2() {
         .unwrap();
 
         assert_eq!(
-            outcome.exit_code, 2,
+            outcome.exit_code,
+            2,
             "expected exit 2 for {}, got stderr: {}",
             bad_path.display(),
             outcome.stderr
@@ -1730,7 +1796,10 @@ async fn request_file_deleted_when_job_ends() {
         blocked_out.report.as_ref().map(|r| r.status),
         Some(JobStatus::Blocked)
     );
-    assert!(!req_blocked.exists(), "request file must be deleted when job blocks");
+    assert!(
+        !req_blocked.exists(),
+        "request file must be deleted when job blocks"
+    );
 
     // 2. Cancelled -> request file deleted.
     let req_cancel = write_private_request_file(&paths, "cancel-req.md", "pedido cancelado\n");
@@ -1763,7 +1832,10 @@ async fn request_file_deleted_when_job_ends() {
         cancel_out.report.as_ref().map(|r| r.status),
         Some(JobStatus::Cancelled)
     );
-    assert!(!req_cancel.exists(), "request file must be deleted when job is cancelled");
+    assert!(
+        !req_cancel.exists(),
+        "request file must be deleted when job is cancelled"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1792,10 +1864,17 @@ async fn ask_workflow_has_diff_before_review() {
             .iter()
             .position(|s| s.id.as_str() == "review")
             .expect("review step must exist");
-        assert_eq!(diff_idx + 1, review_idx, "diff must immediately precede review");
+        assert_eq!(
+            diff_idx + 1,
+            review_idx,
+            "diff must immediately precede review"
+        );
         assert_eq!(wf.steps[diff_idx].run.as_deref(), Some("git diff HEAD"));
         assert_eq!(wf.steps[diff_idx].out.as_deref(), Some("diff.patch"));
-        assert!(wf.steps[review_idx].context.iter().any(|c| c == "diff.patch"));
+        assert!(wf.steps[review_idx]
+            .context
+            .iter()
+            .any(|c| c == "diff.patch"));
     }
 
     // 2. End-to-end: `diff` captures `git diff HEAD` into `diff.patch` and feeds it to `review`.
@@ -1803,7 +1882,11 @@ async fn ask_workflow_has_diff_before_review() {
     let paths = isolated_paths(&dir.path().join("e2e"), Profile::Personal);
     let repo_dir = home.join("Projects/diff-proj");
     init_git_repo(&repo_dir);
-    fs::write(repo_dir.join("README.md"), "# scratch\nDIFF_MARKER_LINE_42\n").unwrap();
+    fs::write(
+        repo_dir.join("README.md"),
+        "# scratch\nDIFF_MARKER_LINE_42\n",
+    )
+    .unwrap();
 
     let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
     loaded.guard = loaded.guard.with_home(&home);
@@ -1906,7 +1989,10 @@ async fn ask_workflow_has_diff_before_review() {
     let job_id = outcome.job_id.as_ref().expect("job id");
     let job_art = repo_dir.join(".maestro").join(job_id.as_str());
     let patch = fs::read_to_string(job_art.join("diff.patch")).unwrap();
-    assert!(patch.contains("DIFF_MARKER_LINE_42"), "diff.patch missing diff: {patch}");
+    assert!(
+        patch.contains("DIFF_MARKER_LINE_42"),
+        "diff.patch missing diff: {patch}"
+    );
 
     let review_ckpt = fs::read_to_string(job_art.join("checkpoints/review-1.json")).unwrap();
     assert!(review_ckpt.contains("diff.patch"));
@@ -1964,17 +2050,13 @@ fn project_yaml_mode_0600_and_sensitive_repo_rejected() {
     let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
     loaded.guard = loaded.guard.with_home(&home);
     let ok_id = ProjectId::new("good-repo").unwrap();
-    let created = create_project(
-        &loaded,
-        &paths,
-        ok_id,
-        "~/Projects/good-repo",
-        None,
-        None,
-    )
-    .unwrap();
+    let created =
+        create_project(&loaded, &paths, ok_id, "~/Projects/good-repo", None, None).unwrap();
     let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "project YAML must be mode 0600, got {mode:04o}");
+    assert_eq!(
+        mode, 0o600,
+        "project YAML must be mode 0600, got {mode:04o}"
+    );
 
     // 2. Symlinks to sensitive directories (~/.ssh, ~/.gnupg, ~/.aws, /etc, /) are rejected even
     //    if they live under ~/Projects/ and even if fake .git exists inside them.

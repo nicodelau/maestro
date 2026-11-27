@@ -122,7 +122,10 @@ fn assert_ts_project_rand_name(path: &Path, project: &str, ext: &str) {
         !parts[0].is_empty() && parts[0].chars().all(|c| c.is_ascii_digit()),
         "expected numeric timestamp prefix in '{name}'"
     );
-    assert_eq!(parts[1], project, "expected project '{project}' in '{name}'");
+    assert_eq!(
+        parts[1], project,
+        "expected project '{project}' in '{name}'"
+    );
     assert!(
         !parts[2].is_empty() && parts[2].chars().all(|c| c.is_ascii_hexdigit()),
         "expected hex random suffix in '{name}'"
@@ -290,7 +293,9 @@ fn create_project_modal_shows_error_and_stays_open() {
         app.modal,
         Some(ModalState::CreateProject { error: Some(_), .. })
     ));
-    assert!(!paths.project_file(&ProjectId::new("gamma").unwrap()).exists());
+    assert!(!paths
+        .project_file(&ProjectId::new("gamma").unwrap())
+        .exists());
     assert_eq!(app.tabs.len(), 1);
 }
 

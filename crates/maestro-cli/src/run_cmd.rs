@@ -114,6 +114,7 @@ pub async fn run_foreground(
 
 /// Executes a workflow with injectable backends and cancellation token (used by both production
 /// foreground runs and deterministic tests).
+#[allow(dead_code)] // used by integration tests (tests/run.rs) via #[path]
 pub async fn execute_run_with<F>(
     opts: RunOptions<'_>,
     loaded: &LoadedProfile,

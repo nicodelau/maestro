@@ -902,6 +902,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "insta",
+ "libc",
  "maestro-adapters",
  "maestro-core",
  "maestro-engine",

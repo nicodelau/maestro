@@ -102,7 +102,10 @@ pub fn create_project(
     let canon_expanded = fs::canonicalize(&expanded).map_err(|err| {
         MaestroError::new(
             ErrorCode::ConfigInvalid,
-            format!("no se pudo resolver la ruta '{}': {err}", expanded.display()),
+            format!(
+                "no se pudo resolver la ruta '{}': {err}",
+                expanded.display()
+            ),
         )
     })?;
     if is_sensitive_repo_path(&canon_expanded, home.as_deref()) {

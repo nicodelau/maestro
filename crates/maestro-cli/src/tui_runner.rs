@@ -70,7 +70,10 @@ impl BackgroundSpawner for DetachedBackgroundSpawner {
         let stdout_file = opts.open(&spec.log_path).map_err(|err| {
             MaestroError::new(
                 ErrorCode::StoreError,
-                format!("failed to open log file '{}': {err}", spec.log_path.display()),
+                format!(
+                    "failed to open log file '{}': {err}",
+                    spec.log_path.display()
+                ),
             )
         })?;
         #[cfg(unix)]
@@ -600,14 +603,8 @@ fn create_project_from_modal(
         )
     })?;
     let repo = raw_repo.trim();
-    let _created = project_cmd::create_project(
-        ctx.loaded,
-        ctx.paths,
-        project_id.clone(),
-        repo,
-        None,
-        check,
-    )?;
+    let _created =
+        project_cmd::create_project(ctx.loaded, ctx.paths, project_id.clone(), repo, None, check)?;
 
     let (projects, _load_errors) = config_loader::load_projects(ctx.paths, ctx.loaded);
     let repo_roots = build_repo_roots(&projects);
