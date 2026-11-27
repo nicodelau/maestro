@@ -54,6 +54,7 @@ fn base_invocation<'a>(mcp_config: Option<&'a Path>) -> Invocation<'a> {
         allowed_tools: &[],
         permission_mode: Some("default"),
         cwd: Path::new("/tmp/project"),
+        repos: &[],
     }
 }
 

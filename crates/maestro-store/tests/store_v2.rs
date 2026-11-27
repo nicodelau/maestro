@@ -56,7 +56,7 @@ fn open_new_db_creates_schema_v2() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("maestro.sqlite");
     let store = Store::open(&db_path, Profile::Personal).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
     drop(store);
 
     let conn = Connection::open(&db_path).unwrap();
@@ -67,7 +67,7 @@ fn open_new_db_creates_schema_v2() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "2");
+    assert_eq!(version, "3");
 
     for table in [
         "meta",
@@ -113,6 +113,9 @@ fn open_v1_db_migrates_preserving_events_and_jobs() {
         .unwrap();
         let payload = serde_json::to_string(&Event::JobCreated {
             workflow: "hello-e2e".to_owned(),
+            ticket: None,
+            repos: Vec::new(),
+            cwd_repo: None,
         })
         .unwrap();
         conn.execute(
@@ -124,7 +127,7 @@ fn open_v1_db_migrates_preserving_events_and_jobs() {
     }
 
     let store = Store::open(&db_path, Profile::Personal).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
 
     let job_row = store.job(&j).unwrap().unwrap();
     assert_eq!(job_row.status, JobStatus::Running);
@@ -137,7 +140,10 @@ fn open_v1_db_migrates_preserving_events_and_jobs() {
     assert_eq!(
         events[0].event,
         Event::JobCreated {
-            workflow: "hello-e2e".to_owned()
+            workflow: "hello-e2e".to_owned(),
+            ticket: None,
+            repos: Vec::new(),
+            cwd_repo: None,
         }
     );
 }
@@ -634,6 +640,9 @@ fn job_created_event_inserts_row_idempotently_without_duplicate() {
             None,
             Event::JobCreated {
                 workflow: "hello-e2e".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ))
         .unwrap();
@@ -648,6 +657,9 @@ fn job_created_event_inserts_row_idempotently_without_duplicate() {
             None,
             Event::JobCreated {
                 workflow: "hello-e2e".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ))
         .unwrap();
@@ -673,6 +685,9 @@ fn job_created_event_inserts_row_idempotently_without_duplicate() {
             None,
             Event::JobCreated {
                 workflow: "hello-e2e".to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         ))
         .unwrap();

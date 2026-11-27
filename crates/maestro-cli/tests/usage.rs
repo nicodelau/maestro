@@ -60,7 +60,7 @@ use crate::approve_cmd::run_approval_decision;
 use crate::args::{resolve_profile_from, Cli, Command as CliCommand, ProjectCommand};
 use crate::config_loader::{load_profile, load_project_file};
 use crate::paths::ConfigPaths;
-use crate::project_cmd::create_project;
+use crate::project_cmd::{create_project, RepoInput};
 use crate::run_cmd::{
     execute_run_with, execute_run_with_request_file, RunOptions, REQUEST_FILE_MAX_BYTES,
 };
@@ -113,6 +113,15 @@ fn isolated_paths(root: &Path, profile: Profile) -> ConfigPaths {
     )
     .expect("isolated XDG paths should resolve")
     .with_maestro_home(repo_root())
+}
+
+fn single_repo(path: &str, check: Option<Vec<String>>) -> Vec<RepoInput> {
+    vec![RepoInput {
+        name: None,
+        path: path.to_owned(),
+        primary: true,
+        check,
+    }]
 }
 
 fn write_private_request_file(paths: &ConfigPaths, name: &str, body: &str) -> PathBuf {
@@ -190,12 +199,16 @@ fn project_add_alias_creates_yaml() {
                 ProjectCommand::Add {
                     id,
                     path,
+                    repos,
+                    primary,
                     name,
                     check,
                 },
         }) => {
             assert_eq!(id.as_str(), "mi-app");
-            assert_eq!(path, "~/Projects/mi-app");
+            assert_eq!(path.as_deref(), Some("~/Projects/mi-app"));
+            assert!(repos.is_empty());
+            assert!(primary.is_none());
             assert!(name.is_none());
             assert!(check.is_none());
         }
@@ -241,7 +254,7 @@ fn project_add_alias_creates_yaml() {
     let cfg = ProjectConfig::from_yaml(&raw).unwrap();
     assert_eq!(cfg.id.as_str(), "mi-app");
     assert_eq!(cfg.profile, Profile::Personal);
-    assert_eq!(cfg.repo, "~/Projects/mi-app");
+    assert_eq!(cfg.repo.as_deref(), Some("~/Projects/mi-app"));
     assert!(cfg.check.is_none());
 
     // Backwards-compatible optional `check` argv list parses cleanly when present.
@@ -271,9 +284,8 @@ fn create_project_rejects_missing_nongit_and_duplicate() {
         &loaded,
         &paths,
         missing_id.clone(),
-        "~/Projects/no-existe",
         None,
-        None,
+        single_repo("~/Projects/no-existe", None),
     )
     .unwrap_err();
     assert_eq!(err_missing.code, ErrorCode::ConfigInvalid);
@@ -292,9 +304,8 @@ fn create_project_rejects_missing_nongit_and_duplicate() {
         &loaded,
         &paths,
         nongit_id.clone(),
-        "~/Projects/plain-dir",
         None,
-        None,
+        single_repo("~/Projects/plain-dir", None),
     )
     .unwrap_err();
     assert_eq!(err_nongit.code, ErrorCode::ConfigInvalid);
@@ -313,9 +324,8 @@ fn create_project_rejects_missing_nongit_and_duplicate() {
         &loaded,
         &paths,
         valid_id.clone(),
-        "~/Projects/valid-repo",
         None,
-        None,
+        single_repo("~/Projects/valid-repo", None),
     )
     .unwrap();
     assert!(created.is_file());
@@ -325,9 +335,8 @@ fn create_project_rejects_missing_nongit_and_duplicate() {
         &loaded,
         &paths,
         valid_id,
-        "~/Projects/valid-repo",
         None,
-        None,
+        single_repo("~/Projects/valid-repo", None),
     )
     .unwrap_err();
     assert_eq!(err_dup.code, ErrorCode::ConfigInvalid);
@@ -342,8 +351,14 @@ fn create_project_rejects_missing_nongit_and_duplicate() {
     fs::create_dir_all(&wt_repo).unwrap();
     fs::write(wt_repo.join(".git"), "gitdir: /tmp/fake-gitdir\n").unwrap();
     let wt_id = ProjectId::new("wt-repo").unwrap();
-    let created_wt =
-        create_project(&loaded, &paths, wt_id, "~/Projects/wt-repo", None, None).unwrap();
+    let created_wt = create_project(
+        &loaded,
+        &paths,
+        wt_id,
+        None,
+        single_repo("~/Projects/wt-repo", None),
+    )
+    .unwrap();
     assert!(created_wt.is_file());
 }
 
@@ -362,9 +377,8 @@ async fn run_request_file_not_in_events_or_argv() {
         &loaded,
         &paths,
         project_id.clone(),
-        "~/Projects/scratch",
         None,
-        None,
+        single_repo("~/Projects/scratch", None),
     )
     .unwrap();
 
@@ -392,11 +406,15 @@ async fn run_request_file_not_in_events_or_argv() {
         Some(CliCommand::Run {
             workflow,
             project,
+            ticket,
+            repos,
             request_file,
             inputs,
         }) => {
             assert_eq!(workflow, "ask");
             assert_eq!(project.as_ref().map(ProjectId::as_str), Some("scratch"));
+            assert!(ticket.is_none());
+            assert!(repos.is_none());
             assert_eq!(request_file.as_deref(), Some(req_file.as_path()));
             assert!(inputs.is_empty());
         }
@@ -459,6 +477,8 @@ async fn run_request_file_not_in_events_or_argv() {
             RunOptions {
                 workflow: "ask",
                 project: Some(&project_id),
+                ticket: None,
+                repos: None,
                 inputs: &[],
                 cwd: &repo_dir,
                 home: Some(&home),
@@ -501,8 +521,8 @@ async fn run_request_file_not_in_events_or_argv() {
     let job_art = repo_dir.join(".maestro").join(job_id.as_str());
     assert!(job_art.join("plan.md").is_file());
     assert!(job_art.join("handoff.md").is_file());
-    assert!(job_art.join("status.txt").is_file());
-    assert!(job_art.join("diff.patch").is_file());
+    assert!(job_art.join("status-scratch.txt").is_file());
+    assert!(job_art.join("diff-scratch.patch").is_file());
     assert!(job_art.join("review.md").is_file());
     assert!(!job_art.join("checks.txt").exists());
 
@@ -620,6 +640,8 @@ async fn run_request_file_not_in_events_or_argv() {
             RunOptions {
                 workflow: "ask",
                 project: Some(&project_id),
+                ticket: None,
+                repos: None,
                 inputs: &[],
                 cwd: &repo_dir,
                 home: Some(&home),
@@ -775,13 +797,15 @@ async fn agy_success_with_only_command_denials_continues_with_warning() {
         &loaded,
         &paths,
         project_id.clone(),
-        "~/Projects/scratch",
         None,
-        Some(vec![
-            "test".to_owned(),
-            "-f".to_owned(),
-            "README.md".to_owned(),
-        ]),
+        single_repo(
+            "~/Projects/scratch",
+            Some(vec![
+                "test".to_owned(),
+                "-f".to_owned(),
+                "README.md".to_owned(),
+            ]),
+        ),
     )
     .unwrap();
 
@@ -840,6 +864,8 @@ async fn agy_success_with_only_command_denials_continues_with_warning() {
         RunOptions {
             workflow: "agy-cmd-warn",
             project: Some(&project_id),
+            ticket: None,
+            repos: None,
             inputs: &[],
             cwd: &repo_dir,
             home: Some(&home),
@@ -957,9 +983,8 @@ async fn agy_denied_command_summary_has_exact_command() {
         &loaded,
         &paths,
         project_id.clone(),
-        "~/Projects/scratch",
         None,
-        None,
+        single_repo("~/Projects/scratch", None),
     )
     .unwrap();
 
@@ -1014,6 +1039,8 @@ async fn agy_denied_command_summary_has_exact_command() {
             RunOptions {
                 workflow: "agy-cmd-err",
                 project: Some(&project_id),
+                ticket: None,
+                repos: None,
                 inputs: &[],
                 cwd: &repo_dir,
                 home: Some(&home),
@@ -1036,13 +1063,13 @@ async fn agy_denied_command_summary_has_exact_command() {
     .unwrap();
 
     let (apr_id, observed_summary) = watcher.await.unwrap();
-    assert_eq!(observed_summary, "comando: cargo --version");
+    assert_eq!(observed_summary, "[scratch] comando: cargo --version");
     assert!(observed_summary.chars().count() <= 200);
     assert_eq!(outcome.exit_code, 3);
 
     let store = Store::open(&paths.sqlite_db(), Profile::Personal).unwrap();
     let stored_apr = store.approval(&apr_id).unwrap().expect("approval row");
-    assert_eq!(stored_apr.summary, "comando: cargo --version");
+    assert_eq!(stored_apr.summary, "[scratch] comando: cargo --version");
 
     let events = store.events_for_project(&project_id, 0, 500).unwrap();
     for ev in &events {
@@ -1171,9 +1198,8 @@ async fn check_argv_validated_against_allowlist_and_not_resplit() {
             &loaded,
             &paths,
             bad_id,
-            "~/Projects/argv-repo",
             None,
-            Some(bad_check.clone()),
+            single_repo("~/Projects/argv-repo", Some(bad_check.clone())),
         )
         .unwrap_err();
         assert_eq!(
@@ -1196,9 +1222,8 @@ async fn check_argv_validated_against_allowlist_and_not_resplit() {
         &loaded,
         &paths,
         project_id.clone(),
-        "~/Projects/argv-repo",
         None,
-        Some(check_argv.clone()),
+        single_repo("~/Projects/argv-repo", Some(check_argv.clone())),
     )
     .unwrap();
 
@@ -1250,6 +1275,8 @@ async fn check_argv_validated_against_allowlist_and_not_resplit() {
         RunOptions {
             workflow: "only-checks",
             project: Some(&project_id),
+            ticket: None,
+            repos: None,
             inputs: &[],
             cwd: &repo_dir,
             home: Some(&home),
@@ -1307,9 +1334,8 @@ async fn agy_command_denials_without_check_wait_for_approval() {
         &loaded,
         &paths,
         project_id.clone(),
-        "~/Projects/no-check",
         None,
-        None,
+        single_repo("~/Projects/no-check", None),
     )
     .unwrap();
 
@@ -1384,6 +1410,8 @@ async fn agy_command_denials_without_check_wait_for_approval() {
             RunOptions {
                 workflow: "agy-no-check",
                 project: Some(&project_id),
+                ticket: None,
+                repos: None,
                 inputs: &[],
                 cwd: &repo_dir,
                 home: Some(&home),
@@ -1406,7 +1434,7 @@ async fn agy_command_denials_without_check_wait_for_approval() {
     .unwrap();
 
     let summary = approver.await.unwrap();
-    assert_eq!(summary, "comando: cargo --version");
+    assert_eq!(summary, "[no-check] comando: cargo --version");
     assert_eq!(outcome.exit_code, 3);
     assert_eq!(
         outcome.report.as_ref().map(|r| r.status),
@@ -1442,13 +1470,15 @@ async fn agy_mixed_denials_follow_0002() {
         &loaded,
         &paths,
         project_id.clone(),
-        "~/Projects/mixed-deny",
         None,
-        Some(vec![
-            "test".to_owned(),
-            "-f".to_owned(),
-            "README.md".to_owned(),
-        ]),
+        single_repo(
+            "~/Projects/mixed-deny",
+            Some(vec![
+                "test".to_owned(),
+                "-f".to_owned(),
+                "README.md".to_owned(),
+            ]),
+        ),
     )
     .unwrap();
 
@@ -1512,6 +1542,8 @@ async fn agy_mixed_denials_follow_0002() {
             RunOptions {
                 workflow: "agy-mixed",
                 project: Some(&project_id),
+                ticket: None,
+                repos: None,
                 inputs: &[],
                 cwd: &repo_dir,
                 home: Some(&home),
@@ -1576,6 +1608,8 @@ async fn agy_mixed_denials_follow_0002() {
             RunOptions {
                 workflow: "agy-mixed",
                 project: Some(&project_id),
+                ticket: None,
+                repos: None,
                 inputs: &[],
                 cwd: &repo_dir,
                 home: Some(&home),
@@ -1617,9 +1651,8 @@ async fn request_file_outside_requests_dir_or_bad_mode_exits_2() {
         &loaded,
         &paths,
         project_id.clone(),
-        "~/Projects/req-sec",
         None,
-        None,
+        single_repo("~/Projects/req-sec", None),
     )
     .unwrap();
 
@@ -1654,6 +1687,8 @@ async fn request_file_outside_requests_dir_or_bad_mode_exits_2() {
             RunOptions {
                 workflow: "ask",
                 project: Some(&project_id),
+                ticket: None,
+                repos: None,
                 inputs: &[],
                 cwd: &repo_dir,
                 home: Some(&home),
@@ -1725,9 +1760,8 @@ async fn request_file_deleted_when_job_ends() {
         &loaded,
         &paths,
         project_id.clone(),
-        "~/Projects/req-del",
         None,
-        None,
+        single_repo("~/Projects/req-del", None),
     )
     .unwrap();
 
@@ -1771,6 +1805,8 @@ async fn request_file_deleted_when_job_ends() {
             RunOptions {
                 workflow: "ask",
                 project: Some(&project_id),
+                ticket: None,
+                repos: None,
                 inputs: &[],
                 cwd: &repo_dir,
                 home: Some(&home),
@@ -1811,6 +1847,8 @@ async fn request_file_deleted_when_job_ends() {
         RunOptions {
             workflow: "ask",
             project: Some(&project_id),
+            ticket: None,
+            repos: None,
             inputs: &[],
             cwd: &repo_dir,
             home: Some(&home),
@@ -1881,17 +1919,23 @@ async fn ask_workflow_has_diff_before_review() {
             wf.steps[status_idx].run.as_deref(),
             Some("git status --porcelain --untracked-files=all")
         );
-        assert_eq!(wf.steps[status_idx].out.as_deref(), Some("status.txt"));
+        assert_eq!(
+            wf.steps[status_idx].out.as_deref(),
+            Some("status-${repo}.txt")
+        );
         assert_eq!(wf.steps[diff_idx].run.as_deref(), Some("git diff HEAD"));
-        assert_eq!(wf.steps[diff_idx].out.as_deref(), Some("diff.patch"));
+        assert_eq!(
+            wf.steps[diff_idx].out.as_deref(),
+            Some("diff-${repo}.patch")
+        );
         assert!(wf.steps[review_idx]
             .context
             .iter()
-            .any(|c| c == "status.txt"));
+            .any(|c| c == "status-${repo}.txt"));
         assert!(wf.steps[review_idx]
             .context
             .iter()
-            .any(|c| c == "diff.patch"));
+            .any(|c| c == "diff-${repo}.patch"));
     }
 
     // 2. End-to-end: `status` captures untracked files and `diff` captures `git diff HEAD`,
@@ -1918,9 +1962,8 @@ async fn ask_workflow_has_diff_before_review() {
         &loaded,
         &paths,
         project_id.clone(),
-        "~/Projects/diff-proj",
         None,
-        None,
+        single_repo("~/Projects/diff-proj", None),
     )
     .unwrap();
 
@@ -1979,6 +2022,8 @@ async fn ask_workflow_has_diff_before_review() {
             RunOptions {
                 workflow: "ask",
                 project: Some(&project_id),
+                ticket: None,
+                repos: None,
                 inputs: &[],
                 cwd: &repo_dir,
                 home: Some(&home),
@@ -2011,28 +2056,28 @@ async fn ask_workflow_has_diff_before_review() {
 
     let job_id = outcome.job_id.as_ref().expect("job id");
     let job_art = repo_dir.join(".maestro").join(job_id.as_str());
-    let status_out = fs::read_to_string(job_art.join("status.txt")).unwrap();
+    let status_out = fs::read_to_string(job_art.join("status-diff-proj.txt")).unwrap();
     assert!(
         status_out.contains("?? new_untracked_file.txt"),
-        "status.txt missing untracked file: {status_out}"
+        "status-diff-proj.txt missing untracked file: {status_out}"
     );
-    let patch = fs::read_to_string(job_art.join("diff.patch")).unwrap();
+    let patch = fs::read_to_string(job_art.join("diff-diff-proj.patch")).unwrap();
     assert!(
         patch.contains("DIFF_MARKER_LINE_42"),
-        "diff.patch missing diff: {patch}"
+        "diff-diff-proj.patch missing diff: {patch}"
     );
 
     let review_ckpt = fs::read_to_string(job_art.join("checkpoints/review-1.json")).unwrap();
-    assert!(review_ckpt.contains("status.txt"));
-    assert!(review_ckpt.contains("diff.patch"));
+    assert!(review_ckpt.contains("status-diff-proj.txt"));
+    assert!(review_ckpt.contains("diff-diff-proj.patch"));
 
-    // Review Claude stdin includes both status.txt and diff.patch context items.
+    // Review Claude stdin includes both status-diff-proj.txt and diff-diff-proj.patch context items.
     let spawned = scripted.spawned();
     assert_eq!(spawned.len(), 3);
     let review_stdin = spawned[2].stdin.as_deref().unwrap_or("");
-    assert!(review_stdin.contains("status.txt"));
+    assert!(review_stdin.contains("status-diff-proj.txt"));
     assert!(review_stdin.contains("new_untracked_file.txt"));
-    assert!(review_stdin.contains("diff.patch"));
+    assert!(review_stdin.contains("diff-diff-proj.patch"));
     assert!(review_stdin.contains("DIFF_MARKER_LINE_42"));
 }
 
@@ -2081,8 +2126,14 @@ fn project_yaml_mode_0600_and_sensitive_repo_rejected() {
     let mut loaded = load_profile(Profile::Personal, &paths).unwrap();
     loaded.guard = loaded.guard.with_home(&home);
     let ok_id = ProjectId::new("good-repo").unwrap();
-    let created =
-        create_project(&loaded, &paths, ok_id, "~/Projects/good-repo", None, None).unwrap();
+    let created = create_project(
+        &loaded,
+        &paths,
+        ok_id,
+        None,
+        single_repo("~/Projects/good-repo", None),
+    )
+    .unwrap();
     let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
     assert_eq!(
         mode, 0o600,
@@ -2120,7 +2171,14 @@ fn project_yaml_mode_0600_and_sensitive_repo_rejected() {
         ("sens-root-direct", "/"),
     ] {
         let id = ProjectId::new(slug).unwrap();
-        let err = create_project(&loaded, &paths, id.clone(), repo_arg, None, None).unwrap_err();
+        let err = create_project(
+            &loaded,
+            &paths,
+            id.clone(),
+            None,
+            single_repo(repo_arg, None),
+        )
+        .unwrap_err();
         assert_eq!(
             err.code,
             ErrorCode::PolicyDenied,
@@ -2163,9 +2221,8 @@ async fn request_file_deleted_on_early_exit() {
         &loaded,
         &paths,
         project_id.clone(),
-        "~/Projects/req-early",
         None,
-        None,
+        single_repo("~/Projects/req-early", None),
     )
     .unwrap();
 
@@ -2212,6 +2269,8 @@ async fn request_file_deleted_on_early_exit() {
             RunOptions {
                 workflow,
                 project: target_proj,
+                ticket: None,
+                repos: None,
                 inputs,
                 cwd: &repo_dir,
                 home: Some(&home),

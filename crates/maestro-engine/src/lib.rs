@@ -9,11 +9,12 @@ pub mod when;
 
 pub use context_ref::{parse_builtin_context_ref, resolve_context_ref, ContextRef};
 pub use exec::{
-    preflight, run_job, JobDeps, JobEnv, JobReport, PreflightIssue, RunInputs, RunPlan,
+    preflight, preflight_with_repos, run_job, JobDeps, JobEnv, JobRepo, JobReport, PreflightIssue,
+    RunInputs, RunPlan,
 };
 pub use model::{
-    ApprovalShow, ApprovalSpec, BudgetSpec, FanoutSpec, FanoutStepSpec, InputSpec, NotifyMode,
-    OnConflictSpec, OnFailSpec, Role, Step, StepKind, Workflow, WorkflowDefaults,
+    ApprovalShow, ApprovalSpec, BudgetSpec, FanoutSpec, FanoutStepSpec, ForEachRepo, InputSpec,
+    NotifyMode, OnConflictSpec, OnFailSpec, Role, Step, StepKind, Workflow, WorkflowDefaults,
 };
 pub use plan::{Plan, PlannedStep, ValidatedWorkflow};
 pub use schema::{

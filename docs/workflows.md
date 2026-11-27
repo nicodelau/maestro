@@ -38,22 +38,23 @@ Cada paso debe tener un `id` (`^[a-z][a-z0-9-]{0,62}$`) y exactamente uno de:
 
 ## Condiciones (`when`), contexto (`context`) y `on_fail`
 
-- `when`: `${<step>.<campo>} (==|!=) (true|false|<int>|"<str>")` o `${inputs.<nombre>} (==|!=) "<str>"`, donde `<step>` debe ser un paso declarado anteriormente y `<nombre>` un input declarado. Si referencia un campo inexistente, falla cerrado (`WORKFLOW_INVALID`).
-- `context`: artefacto `out` de un paso previo, una clave de `inputs`, o un builtin (`diff`, `repo:<path>`, `test_failures:trim(<n>)`). Topes: 32 KiB por ítem (se trunca con warning) y 128 KiB en total (`BUDGET_EXCEEDED`). `repo:` bloquea `.git/` y archivos sensibles (`.env*`, `*.pem`, `*.key`, `id_*`, `*secret*`).
+- `when`: `${<step>.<campo>} (==|!=) (true|false|<int>|"<str>")`, `${inputs.<nombre>} (==|!=) "<str>"`, o `${job.has_check} == true` (verdadero si algún repo del job define `check`). Si referencia un campo inexistente, falla cerrado (`WORKFLOW_INVALID`).
+- `for_each_repo: job`: disponible en pasos `run`. Ejecuta el comando en cada repo del job. Con `run: ${repo.check}`, corre el `check` de cada repo del job que tenga uno (corre todos aunque alguno falle, escribe `checks.txt` incluso en fallo, y falla el paso si alguno falló). Con `out` parametrizado (`status-${repo}.txt`, `diff-${repo}.patch`), genera un artefacto por repo (tope de 32 KiB por artefacto con `[truncado]`) que `context` expande respetando el tope total de 128 KiB.
+- `context`: artefacto `out` de un paso previo (incluidas plantillas `${repo}` de pasos `for_each_repo: job`), una clave de `inputs`, o un builtin (`diff`, `repo:<path>`, `test_failures:trim(<n>)`). Topes: 32 KiB por ítem (se trunca con warning) y 128 KiB en total (`BUDGET_EXCEEDED`). `repo:` bloquea `.git/` y archivos sensibles (`.env*`, `*.pem`, `*.key`, `id_*`, `*secret*`).
 - `on_fail`: `{ retry_with: <step>, max: 1, context?: [...] }`. El máximo efectivo es 1 y nunca reintenta `BUDGET_EXCEEDED`, `CANCELLED` ni `POLICY_DENIED`.
 - `acceptance` (top-level y por paso): cada criterio debe ser no vacío y terminar en `?` (regla SÍ/NO).
 
 ## Workflow `ask` (uso diario)
 
-Disponible en `workflows/work/ask.yaml` y `workflows/personal/ask.yaml` para lanzar pedidos desde la TUI (`i`/`Enter`) o por CLI (`maestro run ask --project <id> --request-file <state_root>/requests/<archivo>.md`):
+Disponible en `workflows/work/ask.yaml` y `workflows/personal/ask.yaml` para lanzar pedidos desde la TUI (`i`/`Enter`) o por CLI (`maestro run ask --project <id> [--ticket KEY] [--repos a,b] --request-file <state_root>/requests/<archivo>.md`):
 
 1. `plan` (`role: spec`, 60k tokens) → `plan.md` corto (≤ 60 líneas).
 2. `approve-plan` (aprobación humana mostrando `plan.md`, `notify: ntfy`).
-3. `implement` (`role: implement`, 300k tokens) con `plan.md` + `request` → `handoff.md`. Bajo D8, si `agy` termina `SUCCESS` y solo se denegaron acciones `command`, continúa con `Warning` únicamente si el workflow tiene un paso posterior `checks` con `check` no vacío; en cualquier otro caso (sin `check`, denegación mixta o no-`SUCCESS`) sigue el camino de 0002 (`waiting_approval` → reintento único → `blocked`).
-4. `checks` (`run: ${check}`, `when: ${inputs.check} != ""`) auto-completado desde el campo opcional `check: [...]` (lista argv) del YAML del proyecto; se saltea si está vacío y se ejecuta sin re-partir respetando la allowlist.
-5. `status` (`run: git status --porcelain --untracked-files=all`) → `status.txt` (sin tocar el índice, para que `review` vea archivos nuevos sin trackear).
-6. `diff` (`run: git diff HEAD`) → `diff.patch` (respetando los topes de contexto de 0002 §5.6).
-7. `review` (`role: review`, 80k tokens) sobre `plan.md`, `handoff.md`, `status.txt` y `diff.patch` → `review.md`.
+3. `implement` (`role: implement`, 300k tokens) con `plan.md` + `request` → `handoff.md`. Bajo D8, si `agy` termina `SUCCESS` y solo se denegaron acciones `command`, continúa con `Warning` únicamente si el workflow tiene un paso posterior `checks` y algún repo del job tiene `check` no vacío; en cualquier otro caso (sin `check`, denegación mixta o no-`SUCCESS`) sigue el camino de 0002 (`waiting_approval` → reintento único → `blocked`).
+4. `checks` (`for_each_repo: job`, `when: ${job.has_check} == true`, `run: ${repo.check}`) corre el `check` de cada repo del job en su carpeta, escribe `checks.txt` incluso si falla alguno, y falla el paso si alguno falló.
+5. `status` (`for_each_repo: job`, `run: git status --porcelain --untracked-files=all`) → `status-<repo>.txt` por cada repo del job.
+6. `diff` (`for_each_repo: job`, `run: git diff HEAD`) → `diff-<repo>.patch` por cada repo del job (tope de 32 KiB por repo).
+7. `review` (`role: review`, 80k tokens) sobre `plan.md`, `handoff.md`, `status-${repo}.txt` y `diff-${repo}.patch` (expandidos por repo del job, hasta 128 KiB totales) → `review.md`.
 
 ## Validación por CLI
 

@@ -59,7 +59,7 @@ use crate::args::{Cli, Command as CliCommand};
 use crate::config_loader::load_profile;
 use crate::jobs_cmd::run_jobs;
 use crate::paths::ConfigPaths;
-use crate::project_cmd::create_project;
+use crate::project_cmd::{create_project, RepoInput};
 use crate::run_cmd::{
     execute_run_with, resolve_project_with_home, resolve_workflow_spec, RunOptions,
 };
@@ -131,8 +131,19 @@ fn register_personal_project(
     let mut loaded = load_profile(Profile::Personal, paths).expect("load personal profile");
     loaded.guard = loaded.guard.with_home(home);
     let project_id = ProjectId::new(id).expect("valid project id");
-    create_project(&loaded, paths, project_id.clone(), repo_spec, None, None)
-        .expect("create project yaml");
+    create_project(
+        &loaded,
+        paths,
+        project_id.clone(),
+        None,
+        vec![RepoInput {
+            name: None,
+            path: repo_spec.to_owned(),
+            primary: true,
+            check: None,
+        }],
+    )
+    .expect("create project yaml");
     project_id
 }
 
@@ -219,11 +230,15 @@ async fn run_parses_kv_inputs_rejects_duplicates() {
         Some(CliCommand::Run {
             workflow,
             project,
+            ticket,
+            repos,
             request_file,
             inputs,
         }) => {
             assert_eq!(workflow, "hello-e2e");
             assert_eq!(project.as_ref().map(ProjectId::as_str), Some("scratch"));
+            assert!(ticket.is_none());
+            assert!(repos.is_none());
             assert!(request_file.is_none());
             assert_eq!(inputs, vec!["task=create hello.txt with a=b", "env=dev"]);
         }
@@ -257,6 +272,8 @@ async fn run_parses_kv_inputs_rejects_duplicates() {
         RunOptions {
             workflow: "hello-e2e",
             project: None,
+            ticket: None,
+            repos: None,
             inputs: &dup_inputs,
             cwd: dir.path(),
             home: Some(&home),
@@ -290,6 +307,8 @@ async fn run_parses_kv_inputs_rejects_duplicates() {
         RunOptions {
             workflow: "hello-e2e",
             project: None,
+            ticket: None,
+            repos: None,
             inputs: &bad_inputs,
             cwd: dir.path(),
             home: Some(&home),
@@ -329,6 +348,8 @@ async fn run_invalid_workflow_exits_2_spawns_nothing() {
         RunOptions {
             workflow: "crates/maestro-engine/tests/fixtures/invalid/many.yaml",
             project: None,
+            ticket: None,
+            repos: None,
             inputs: &[],
             cwd: &repo_root(),
             home: Some(&home),
@@ -384,6 +405,8 @@ async fn run_invalid_workflow_exits_2_spawns_nothing() {
         RunOptions {
             workflow: "needs-input",
             project: None,
+            ticket: None,
+            repos: None,
             inputs: &[],
             cwd: dir.path(),
             home: Some(&home),
@@ -503,6 +526,8 @@ async fn run_hello_e2e_scripted_reaches_done() {
             RunOptions {
                 workflow: "hello-e2e",
                 project: Some(&project_id),
+                ticket: None,
+                repos: None,
                 inputs: &[],
                 cwd: &repo_dir,
                 home: Some(&home),
@@ -629,6 +654,8 @@ async fn run_exit_codes_blocked_3_cancelled_4() {
         RunOptions {
             workflow: "badmodel",
             project: Some(&project_id),
+            ticket: None,
+            repos: None,
             inputs: &[],
             cwd: &repo_dir,
             home: Some(&home),
@@ -684,6 +711,8 @@ async fn run_exit_codes_blocked_3_cancelled_4() {
         RunOptions {
             workflow: "badmodel",
             project: Some(&project_id),
+            ticket: None,
+            repos: None,
             inputs: &[],
             cwd: &repo_dir,
             home: Some(&home),
@@ -727,6 +756,8 @@ async fn run_unknown_project_exits_2() {
         RunOptions {
             workflow: "hello-e2e",
             project: Some(&missing_project),
+            ticket: None,
+            repos: None,
             inputs: &[],
             cwd: &not_a_repo,
             home: Some(&home),
@@ -761,6 +792,8 @@ async fn run_unknown_project_exits_2() {
         RunOptions {
             workflow: "hello-e2e",
             project: None,
+            ticket: None,
+            repos: None,
             inputs: &[],
             cwd: &not_a_repo,
             home: Some(&home),

@@ -270,6 +270,7 @@ fn claude_cmd_has_permission_mode_default_allowed_tools_and_max_turns() {
         allowed_tools: &tools,
         permission_mode: None,
         cwd: Path::new("/tmp/project"),
+        repos: &[],
     };
     let spec = adapter
         .build_command(&inv, &sessions)
@@ -346,12 +347,13 @@ fn claude_denials_derive_exact_rules_from_tool_input() {
     }
 
     // Exact in-memory rules derived from tool_input; out-of-repo, comma & metachar denials omitted.
+    // Per 0004 §11.5 / F6, Write and Edit both derive exact `Edit(//<canonical>)` rules.
     assert_eq!(
         res.denied_tool_rules,
         vec![
             "Bash(cargo test --workspace)",
-            "Write(src/lib.rs)",
-            "Edit(src/main.rs)",
+            "Edit(//repo/src/lib.rs)",
+            "Edit(//repo/src/main.rs)",
         ]
     );
 
@@ -376,6 +378,7 @@ fn claude_denials_derive_exact_rules_from_tool_input() {
         allowed_tools: &res.denied_tool_rules,
         permission_mode: Some("default"),
         cwd: Path::new("/repo"),
+        repos: &[],
     };
     let spec = adapter
         .build_command(&inv, &sessions)
@@ -383,7 +386,7 @@ fn claude_denials_derive_exact_rules_from_tool_input() {
     assert!(spec.args.windows(2).any(|w| {
         w == [
             "--allowedTools",
-            "Bash(cargo test --workspace),Write(src/lib.rs),Edit(src/main.rs)",
+            "Bash(cargo test --workspace),Edit(//repo/src/lib.rs),Edit(//repo/src/main.rs)",
         ]
     }));
 

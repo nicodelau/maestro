@@ -128,6 +128,12 @@ pub struct OnConflictSpec {
     pub context: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForEachRepo {
+    Job,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
     Run,
@@ -142,6 +148,8 @@ pub struct Step {
     pub id: StepId,
     #[serde(default)]
     pub run: Option<String>,
+    #[serde(default)]
+    pub for_each_repo: Option<ForEachRepo>,
     #[serde(default)]
     pub role: Option<Role>,
     #[serde(default)]

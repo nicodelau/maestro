@@ -167,6 +167,10 @@
           "pattern": "^[a-z][a-z0-9-]{0,62}$"
         },
         "run": { "type": "string", "minLength": 1 },
+        "for_each_repo": {
+          "type": "string",
+          "enum": ["job"]
+        },
         "role": { "$ref": "#/$defs/role" },
         "approval": { "$ref": "#/$defs/approval" },
         "fanout": { "$ref": "#/$defs/fanout" },

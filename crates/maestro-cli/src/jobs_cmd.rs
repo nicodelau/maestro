@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use maestro_core::{ProjectId, Result};
 use maestro_store::Store;
 
-/// Rendered output for `maestro --profile <p> jobs [--project <id>]` (§4.9).
+/// Rendered output for `maestro --profile <p> jobs [--project <id>] [--ticket <KEY>]` (§4.9 / 0004 §11.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobsOutput {
     pub stdout: String,
@@ -12,7 +12,20 @@ pub struct JobsOutput {
 
 /// Formats recent jobs and pending approvals for the active profile (optionally filtered by project).
 pub fn run_jobs(store: &Store, project: Option<&ProjectId>, limit: usize) -> Result<JobsOutput> {
-    let jobs = store.jobs(project, limit)?;
+    run_jobs_filtered(store, project, None, limit)
+}
+
+/// Formats recent jobs and pending approvals optionally filtered by project and/or Jira ticket key.
+pub fn run_jobs_filtered(
+    store: &Store,
+    project: Option<&ProjectId>,
+    ticket: Option<&str>,
+    limit: usize,
+) -> Result<JobsOutput> {
+    let jobs = match ticket {
+        Some(tk) => store.jobs_for_ticket(tk, project, limit)?,
+        None => store.jobs(project, limit)?,
+    };
     let approvals = store.pending_approvals(project)?;
 
     let mut stdout = String::new();
@@ -27,11 +40,19 @@ pub fn run_jobs(store: &Store, project: Option<&ProjectId>, limit: usize) -> Res
                 .iter()
                 .map(|s| s.tokens_total)
                 .sum();
-            let _ = writeln!(
-                stdout,
-                "  {}\t{}\t{}\t{}\ttokens={}",
-                job.job, job.project, job.workflow, job.status, tokens
-            );
+            if let Some(tk) = &job.ticket_key {
+                let _ = writeln!(
+                    stdout,
+                    "  {}\t{}\t{}\t{}\t{}\ttokens={}",
+                    tk, job.job, job.project, job.workflow, job.status, tokens
+                );
+            } else {
+                let _ = writeln!(
+                    stdout,
+                    "  {}\t{}\t{}\t{}\ttokens={}",
+                    job.job, job.project, job.workflow, job.status, tokens
+                );
+            }
         }
     }
 

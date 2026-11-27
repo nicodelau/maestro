@@ -13,8 +13,9 @@ pub mod state;
 
 pub use budget::{countable_tokens, BudgetParts, StepBudget, DEFAULT_STEP_MINUTES};
 pub use config::{
-    AgyLimits, Allowlist, ClaudeLimits, ProfileConfig, ProjectBudget, ProjectConfig, ProjectMemory,
-    ProjectNotify, Theme, ThemeIcons, MAX_AGY_PROCS_HARD_CAP,
+    slugify_repo_name, validate_repo_name, validate_ticket_key, AgyLimits, Allowlist, ClaudeLimits,
+    ProfileConfig, ProjectBudget, ProjectConfig, ProjectMemory, ProjectNotify, RepoConfig, Theme,
+    ThemeIcons, MAX_AGY_PROCS_HARD_CAP, MAX_PROJECT_REPOS,
 };
 pub use error::{ErrorCode, MaestroError, Result};
 pub use event::{
@@ -25,12 +26,12 @@ pub use execution::{
     truncate_stderr_tail, AgentKind, ExecutionResult, ExitStatusInfo, Outcome, QuotaSnapshot,
     TokenUsage, STDERR_TAIL_MAX_BYTES,
 };
-pub use guard::{is_sensitive_repo_path, ProfileGuard};
+pub use guard::{expand_tilde, is_sensitive_repo_path, normalize_lexical, ProfileGuard};
 pub use ids::{approval_id, JobId, ProjectId, StepId};
 pub use notify::{NotifyEvent, NotifyKind};
 pub use ports::{
     Control, ControlOrigin, ControlQueue, ControlRow, IdempotencyLedger, IdempotencyState,
-    Notifier, ResumeRequest, RoleBackend, RoleReport, RoleRequest,
+    Notifier, RepoMount, ResumeRequest, RoleBackend, RoleReport, RoleRequest,
 };
 pub use profile::Profile;
 pub use redact::{sha256_hex, RedactedArgv};

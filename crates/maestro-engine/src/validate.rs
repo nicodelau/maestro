@@ -211,6 +211,7 @@ fn validate_semantics(
         }
 
         let parsed_when = validate_step_when(step, idx, workflow, &prior_step_ids, issues);
+        validate_step_for_each_repo(step, idx, issues);
         validate_step_run(step, idx, workflow, ctx, issues);
         validate_step_idempotency(step, idx, issues);
         validate_step_mcp(step, idx, ctx, issues);
@@ -275,7 +276,9 @@ fn validate_step_when(
     match parse_when(when_raw) {
         Ok(expr) => {
             let WhenExpr::Cmp { path, .. } = &expr;
-            if path.len() == 2 && path[0] == "inputs" {
+            if path.len() == 2 && path[0] == "job" && path[1] == "has_check" {
+                // Built-in job predicate (0004 E11 / D8).
+            } else if path.len() == 2 && path[0] == "inputs" {
                 let input_name = &path[1];
                 if !workflow.inputs.contains_key(input_name) {
                     issues.push(ValidationIssue {
@@ -312,6 +315,16 @@ fn validate_step_when(
     }
 }
 
+fn validate_step_for_each_repo(step: &Step, idx: usize, issues: &mut Vec<ValidationIssue>) {
+    if step.for_each_repo.is_some() && step.run.is_none() {
+        issues.push(ValidationIssue {
+            rule: Rule::Schema,
+            pointer: format!("/steps/{idx}/for_each_repo"),
+            message: "'for_each_repo' is only allowed on 'run' steps".to_owned(),
+        });
+    }
+}
+
 fn validate_step_run(
     step: &Step,
     idx: usize,
@@ -322,6 +335,9 @@ fn validate_step_run(
     let Some(cmd) = &step.run else {
         return;
     };
+    if step.for_each_repo.is_some() && matches!(cmd.trim(), "${repo.check}" | "${check}") {
+        return;
+    }
     if let Some(input_name) = extract_whole_input_ref(cmd) {
         if workflow
             .inputs

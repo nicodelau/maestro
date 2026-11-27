@@ -97,6 +97,14 @@ pub enum Command {
         #[arg(long, value_parser = parse_project_id)]
         project: Option<ProjectId>,
 
+        /// Optional Jira ticket key (`^[A-Z][A-Z0-9]+-[0-9]+$`).
+        #[arg(long, value_name = "KEY")]
+        ticket: Option<String>,
+
+        /// Comma-separated subset of project repo names to include in the job.
+        #[arg(long, value_name = "REPO[,REPO...]")]
+        repos: Option<String>,
+
         /// Read workflow input `request` from a file without logging it in argv or events.
         #[arg(long, value_name = "PATH")]
         request_file: Option<PathBuf>,
@@ -130,6 +138,10 @@ pub enum Command {
         /// Filter jobs and pending approvals to a single project.
         #[arg(long, value_parser = parse_project_id)]
         project: Option<ProjectId>,
+
+        /// Filter jobs by Jira ticket key.
+        #[arg(long, value_name = "KEY")]
+        ticket: Option<String>,
 
         /// Maximum number of recent jobs to display.
         #[arg(long, default_value_t = 20)]
@@ -167,14 +179,22 @@ pub enum ProjectCommand {
         check: Option<String>,
     },
 
-    /// Positional alias for `project new <id> --repo <path>`.
+    /// Register a new project using either legacy positional `<path>` or repeatable `--repo [name=]path`.
     Add {
         /// Project identifier (`^[a-z0-9][a-z0-9-]{0,62}$`).
         #[arg(value_parser = parse_project_id)]
         id: ProjectId,
 
-        /// Repository path (must match profile allowlist.repos).
-        path: String,
+        /// Legacy positional repository path (mutually exclusive with `--repo`).
+        path: Option<String>,
+
+        /// Repeatable repository entry: `--repo name=path` or `--repo path`.
+        #[arg(long = "repo", value_name = "[NAME=]PATH")]
+        repos: Vec<String>,
+
+        /// Name of the primary repo (defaults to the first repo).
+        #[arg(long, value_name = "NAME")]
+        primary: Option<String>,
 
         /// Optional display name (defaults to `<id>`).
         #[arg(long)]
@@ -183,6 +203,53 @@ pub enum ProjectCommand {
         /// Optional check command (space-separated argv, validated against profile allowlist).
         #[arg(long)]
         check: Option<String>,
+    },
+
+    /// Manage repositories of an existing project (`add`, `rm`, `list`).
+    Repo {
+        #[command(subcommand)]
+        action: ProjectRepoCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectRepoCommand {
+    /// Add a repository to an existing project.
+    Add {
+        /// Project identifier.
+        #[arg(value_parser = parse_project_id)]
+        id: ProjectId,
+
+        /// Repo name (`^[a-z0-9][a-z0-9-]{0,30}$`).
+        name: String,
+
+        /// Repository path.
+        path: String,
+
+        /// Designate this repo as the project's primary repo.
+        #[arg(long)]
+        primary: bool,
+
+        /// Optional check command (space-separated argv, validated against profile allowlist).
+        #[arg(long)]
+        check: Option<String>,
+    },
+
+    /// Remove a repository from an existing project.
+    Rm {
+        /// Project identifier.
+        #[arg(value_parser = parse_project_id)]
+        id: ProjectId,
+
+        /// Repo name to remove.
+        name: String,
+    },
+
+    /// List repositories configured for a project.
+    List {
+        /// Project identifier.
+        #[arg(value_parser = parse_project_id)]
+        id: ProjectId,
     },
 }
 

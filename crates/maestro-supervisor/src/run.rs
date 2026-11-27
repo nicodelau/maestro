@@ -6,7 +6,7 @@ use maestro_adapters::{Adapter, AgentEvent, Invocation};
 use maestro_core::{
     countable_tokens, now_ms, sha256_hex, AgentKind, ErrorCode, Event, EventEnvelope, EventSink,
     ExecutionResult, ExitStatusInfo, JobId, MaestroError, Outcome, ProfileGuard, ProjectId,
-    SessionRegistry, StepId, TokenUsage,
+    RepoMount, SessionRegistry, StepId, TokenUsage,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -60,6 +60,7 @@ pub struct StepRun {
     pub mcp_servers: Vec<String>,
     pub timeout: Duration,
     pub cwd: PathBuf,
+    pub repos: Vec<RepoMount>,
 }
 
 /// Coordinates permits, pre-spawn policy checks, MCP files, streaming, timeouts, and event logging.
@@ -220,6 +221,7 @@ impl Supervisor {
             allowed_tools,
             permission_mode,
             cwd: &req.cwd,
+            repos: &req.repos,
         };
 
         let mut spec = match req.adapter.build_command(&inv, self.sessions.as_ref()) {
@@ -295,7 +297,15 @@ impl Supervisor {
             };
         }
 
-        let mut parser = req.adapter.new_parser(&req.model_slug);
+        let mut job_roots: Vec<PathBuf> = vec![req.cwd.clone()];
+        for repo in &req.repos {
+            if repo.in_job && repo.path != req.cwd {
+                job_roots.push(repo.path.clone());
+            }
+        }
+        let mut parser = req
+            .adapter
+            .new_parser_with_roots(&req.model_slug, &job_roots);
         let deadline = tokio::time::sleep(spec.hard_timeout);
         tokio::pin!(deadline);
 

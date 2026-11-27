@@ -61,7 +61,7 @@ fn open_creates_current_schema_and_meta_profile() {
         })
         .unwrap();
 
-    assert_eq!(version, "2");
+    assert_eq!(version, "3");
     assert_eq!(profile, "personal");
 
     for table in ["meta", "events", "jobs", "agent_sessions"] {

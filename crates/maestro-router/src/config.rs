@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use maestro_core::{AgentKind, ErrorCode, MaestroError, Result, MAX_AGY_PROCS_HARD_CAP};
@@ -221,80 +222,25 @@ impl<'de> Deserialize<'de> for RouterConfig {
     }
 }
 
-const ALLOWED_BARE_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
-
-/// Validates a single `--allowedTools` entry according to §5.1 / §6.2 / criterion 39.
+/// Validates a single `--allowedTools` entry according to §5.1 / §6.2 / 0004 §11.5 / F6.
 ///
 /// Rejects empty values, bare tools outside the closed read-only allowlist (`Read`, `Grep`, `Glob`),
 /// `*` outside a non-empty trailing `:*` suffix, wildcards/out-of-repo paths in file-editing tools,
 /// commas, newlines, and `bypass`.
+/// Accepts `Edit(//<canonical-path>)` when it resolves strictly inside one of `job_roots`.
+pub fn validate_allowed_tool_for(tool: &str, job_roots: &[PathBuf]) -> Result<()> {
+    maestro_adapters::validate_allowed_tool_for(tool, job_roots).map_err(|err| {
+        let code = if err.code == ErrorCode::PolicyDenied {
+            ErrorCode::ConfigInvalid
+        } else {
+            err.code
+        };
+        MaestroError::new(code, format!("forbidden allowed tool '{tool}'"))
+    })
+}
+
 pub fn validate_allowed_tool(tool: &str) -> Result<()> {
-    let trimmed = tool.trim();
-    let deny = || {
-        MaestroError::new(
-            ErrorCode::ConfigInvalid,
-            format!("forbidden allowed tool '{tool}'"),
-        )
-    };
-
-    if trimmed.is_empty()
-        || trimmed.contains(',')
-        || trimmed.contains('\n')
-        || trimmed.contains('\r')
-        || trimmed.contains('\0')
-        || trimmed.to_ascii_lowercase().contains("bypass")
-    {
-        return Err(deny());
-    }
-
-    if !trimmed.contains('(') && !trimmed.contains(')') {
-        if ALLOWED_BARE_TOOLS.contains(&trimmed) {
-            return Ok(());
-        }
-        return Err(deny());
-    }
-
-    let Some((name_raw, rest)) = trimmed.split_once('(') else {
-        return Err(deny());
-    };
-    let Some(spec_raw) = rest.strip_suffix(')') else {
-        return Err(deny());
-    };
-
-    let name = name_raw.trim();
-    let spec = spec_raw.trim();
-    if name.is_empty()
-        || name.contains('*')
-        || name.chars().any(char::is_whitespace)
-        || spec.is_empty()
-        || spec.contains('(')
-        || spec.contains(')')
-    {
-        return Err(deny());
-    }
-
-    if let Some(prefix) = spec.strip_suffix(":*") {
-        let prefix_trimmed = prefix.trim();
-        if prefix_trimmed.is_empty() || prefix_trimmed.contains('*') {
-            return Err(deny());
-        }
-    } else if spec.contains('*') {
-        return Err(deny());
-    }
-
-    if (name.eq_ignore_ascii_case("write")
-        || name.eq_ignore_ascii_case("edit")
-        || name.eq_ignore_ascii_case("multiedit")
-        || name.eq_ignore_ascii_case("notebookedit"))
-        && (spec.contains('*')
-            || spec.starts_with('/')
-            || spec.starts_with('~')
-            || spec.split('/').any(|seg| seg == ".."))
-    {
-        return Err(deny());
-    }
-
-    Ok(())
+    validate_allowed_tool_for(tool, &[])
 }
 
 impl RouterConfig {

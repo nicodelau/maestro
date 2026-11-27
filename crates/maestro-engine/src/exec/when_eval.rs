@@ -23,6 +23,10 @@ pub fn eval_when_with_inputs(
     inputs: &BTreeMap<String, String>,
 ) -> Result<bool> {
     let WhenExpr::Cmp { path, op, literal } = expr;
+    if path.len() == 2 && path[0] == "job" && path[1] == "has_check" {
+        let has_check = inputs.get("job.has_check").is_some_and(|v| v == "true");
+        return compare_value(&EvalValue::Bool(has_check), *op, literal);
+    }
     if path.len() == 2 && path[0] == "inputs" {
         let input_name = &path[1];
         let raw = inputs

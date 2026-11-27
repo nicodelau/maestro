@@ -51,17 +51,20 @@ async fn context_bundle_inlines_refs_with_caps_and_blocks_sensitive_repo_files()
     let input_specs = BTreeMap::new();
     let resolved_inputs = BTreeMap::new();
 
+    let expanded_outputs = BTreeMap::new();
     let bundle = build_context_bundle(ContextRequest {
         role: Role::Summarize,
         skill: Some("my-skill"),
         refs: &refs,
         extra_refs: &[],
         prior_outputs: &prior,
+        expanded_outputs: &expanded_outputs,
         input_specs: &input_specs,
         resolved_inputs: &resolved_inputs,
         repo_root: &repo,
         job_dir: &job_dir,
         last_run_failure: None,
+        job_repos: &[],
     })
     .await
     .unwrap();
@@ -90,11 +93,13 @@ async fn context_bundle_inlines_refs_with_caps_and_blocks_sensitive_repo_files()
         refs: &too_many_refs,
         extra_refs: &[],
         prior_outputs: &prior,
+        expanded_outputs: &expanded_outputs,
         input_specs: &input_specs,
         resolved_inputs: &resolved_inputs,
         repo_root: &repo,
         job_dir: &job_dir,
         last_run_failure: None,
+        job_repos: &[],
     })
     .await
     .err()
@@ -153,17 +158,20 @@ async fn context_diff_and_test_failures_trim() {
     let resolved_inputs = BTreeMap::new();
     let refs = vec!["diff".to_owned(), "test_failures:trim(2)".to_owned()];
 
+    let expanded_outputs = BTreeMap::new();
     let bundle = build_context_bundle(ContextRequest {
         role: Role::Implement,
         skill: None,
         refs: &refs,
         extra_refs: &[],
         prior_outputs: &prior,
+        expanded_outputs: &expanded_outputs,
         input_specs: &input_specs,
         resolved_inputs: &resolved_inputs,
         repo_root: &repo,
         job_dir: &job_dir,
         last_run_failure: Some("line1\nline2\nline3\nline4"),
+        job_repos: &[],
     })
     .await
     .unwrap();

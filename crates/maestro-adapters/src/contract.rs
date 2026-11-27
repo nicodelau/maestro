@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use maestro_core::{
-    AgentKind, ExecutionResult, ExitStatusInfo, QuotaSnapshot, Result, SessionRegistry, TokenUsage,
+    AgentKind, ExecutionResult, ExitStatusInfo, QuotaSnapshot, RepoMount, Result, SessionRegistry,
+    TokenUsage,
 };
 
 #[derive(Debug, Clone)]
@@ -16,6 +17,7 @@ pub struct Invocation<'a> {
     pub allowed_tools: &'a [String],
     pub permission_mode: Option<&'a str>,
     pub cwd: &'a Path,
+    pub repos: &'a [RepoMount],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +60,15 @@ pub trait Adapter: Send + Sync {
         sessions: &dyn SessionRegistry,
     ) -> Result<CommandSpec>;
     fn new_parser(&self, requested_model: &str) -> Box<dyn StreamParser>;
+
+    fn new_parser_with_roots(
+        &self,
+        requested_model: &str,
+        job_roots: &[PathBuf],
+    ) -> Box<dyn StreamParser> {
+        let _ = job_roots;
+        self.new_parser(requested_model)
+    }
 }
 
 pub trait StreamParser: Send {

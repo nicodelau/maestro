@@ -3,11 +3,13 @@ mod controls;
 mod events;
 mod idempotency;
 mod jobs;
+mod locks;
 mod migrate;
 mod sessions;
 mod steps;
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use maestro_core::{
@@ -15,10 +17,11 @@ use maestro_core::{
     ControlRow, ErrorCode, Event, EventEnvelope, EventSink, IdempotencyLedger, IdempotencyState,
     JobId, MaestroError, Profile, ProjectId, Result, SessionRegistry, StepId, LOG_LINE_MAX_CHARS,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 pub use approvals::{ApprovalRow, ApprovalStatus};
-pub use jobs::JobRow;
+pub use jobs::{JobRow, QUEUED_NO_HEARTBEAT_STALE_MS};
+pub use locks::{LockConflict, RepoLockRow};
 use migrate::store_err;
 pub use steps::StepRow;
 
@@ -84,6 +87,9 @@ impl Store {
             step: None,
             event: Event::JobCreated {
                 workflow: workflow.to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         };
         events::insert_event(&tx, &envelope)?;
@@ -113,11 +119,137 @@ impl Store {
             step: None,
             event: Event::JobCreated {
                 workflow: workflow.to_owned(),
+                ticket: None,
+                repos: Vec::new(),
+                cwd_repo: None,
             },
         };
         events::insert_event(&tx, &envelope)?;
 
         tx.commit().map_err(store_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_job_locked(
+        &self,
+        project: &ProjectId,
+        job: &JobId,
+        workflow: &str,
+        runner_pid: u32,
+        ticket: Option<&str>,
+        repos: &[(String, PathBuf)],
+        cwd_repo: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_err)?;
+        let ts = now_ms();
+
+        if let Some(tk) = ticket {
+            if let Some(existing_job) = jobs::live_job_for_ticket(&tx, tk)? {
+                return Err(MaestroError::new(
+                    ErrorCode::TicketBusy,
+                    format!("ya hay un job vivo para {tk} ({existing_job})"),
+                ));
+            }
+        }
+
+        locks::check_locks_available(&tx, repos)?;
+
+        let repo_names: Vec<String> = repos.iter().map(|(n, _)| n.clone()).collect();
+        let repo_paths: BTreeMap<String, PathBuf> =
+            repos.iter().map(|(n, p)| (n.clone(), p.clone())).collect();
+
+        jobs::insert_job_v3(
+            &tx,
+            project,
+            job,
+            workflow,
+            Some(runner_pid),
+            Some(ts),
+            ts,
+            ticket,
+            &repo_names,
+            cwd_repo,
+            &repo_paths,
+        )?;
+
+        locks::insert_repo_locks_in_tx(&tx, job, project, ticket, repos, ts)?;
+
+        let envelope = EventEnvelope {
+            seq: None,
+            ts_ms: ts,
+            profile: self.profile,
+            project: project.clone(),
+            job: Some(job.clone()),
+            step: None,
+            event: Event::JobCreated {
+                workflow: workflow.to_owned(),
+                ticket: ticket.map(str::to_owned),
+                repos: repo_names,
+                cwd_repo: cwd_repo.map(str::to_owned),
+            },
+        };
+        events::insert_event(&tx, &envelope)?;
+
+        tx.commit().map_err(store_err)
+    }
+
+    pub fn acquire_repo_locks(
+        &self,
+        job: &JobId,
+        project: &ProjectId,
+        ticket: Option<&str>,
+        repos: &[(String, PathBuf)],
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_err)?;
+        let ts = now_ms();
+        locks::check_locks_available(&tx, repos)?;
+        locks::insert_repo_locks_in_tx(&tx, job, project, ticket, repos, ts)?;
+        tx.commit().map_err(store_err)
+    }
+
+    pub fn release_repo_locks(&self, job: &JobId) -> Result<()> {
+        let conn = self.lock_conn()?;
+        locks::release_repo_locks_conn(&conn, job)
+    }
+
+    pub fn live_job_for_ticket(&self, ticket_key: &str) -> Result<Option<JobId>> {
+        let conn = self.lock_conn()?;
+        jobs::live_job_for_ticket(&conn, ticket_key)
+    }
+
+    pub fn repo_locks(&self) -> Result<Vec<RepoLockRow>> {
+        let conn = self.lock_conn()?;
+        locks::list_repo_locks(&conn)
+    }
+
+    pub fn is_repo_locked(&self, canonical_path: &Path) -> Result<Option<RepoLockRow>> {
+        let conn = self.lock_conn()?;
+        locks::get_repo_lock(&conn, canonical_path)
+    }
+
+    pub fn jobs_for_ticket(
+        &self,
+        ticket: &str,
+        project: Option<&ProjectId>,
+        limit: usize,
+    ) -> Result<Vec<JobRow>> {
+        let conn = self.lock_conn()?;
+        jobs::list_jobs_filtered(&conn, project, Some(ticket), limit)
+    }
+
+    pub fn last_blocked_job_for_repo(
+        &self,
+        project: &ProjectId,
+        repo_name: &str,
+    ) -> Result<Option<JobId>> {
+        let conn = self.lock_conn()?;
+        jobs::last_blocked_job_for_repo(&conn, project, repo_name)
     }
 
     pub fn heartbeat(&self, job: &JobId, pid: u32) -> Result<()> {
@@ -191,30 +323,55 @@ fn require_job_and_step_ids<'a>(
 }
 
 fn redact_approval_summary_for_event(summary: &str) -> String {
-    if let Some(rest) = summary.strip_prefix("comando: ") {
+    let (prefix, body) = match summary.strip_prefix('[') {
+        Some(rest) => match rest.split_once("] ") {
+            Some((repo, after)) if !repo.is_empty() && !repo.contains('[') => (Some(repo), after),
+            _ => (None, summary),
+        },
+        None => (None, summary),
+    };
+
+    let redacted_body = if let Some(rest) = body.strip_prefix("comando: ") {
         let digest = sha256_hex(rest);
         let short = digest.get(..8).unwrap_or(&digest);
-        return format!("comando: <sha256:{short}>");
-    }
-    if let Some(rest) = summary.strip_prefix("permiso: ") {
+        format!("comando: <sha256:{short}>")
+    } else if let Some(rest) = body.strip_prefix("permiso: ") {
         let redacted = rest
             .split(", ")
             .map(redact_tool_rule_entry)
             .collect::<Vec<_>>()
             .join(", ");
-        return format!("permiso: {redacted}");
+        format!("permiso: {redacted}")
+    } else {
+        body.to_owned()
+    };
+
+    match prefix {
+        Some(repo) => format!("[{repo}] {redacted_body}"),
+        None => redacted_body,
     }
-    summary.to_owned()
 }
 
 fn redact_tool_rule_entry(entry: &str) -> String {
-    if let Some((name, rest)) = entry.split_once('(') {
+    let (prefix, body) = match entry.strip_prefix('[') {
+        Some(rest) => match rest.split_once("] ") {
+            Some((repo, after)) if !repo.is_empty() && !repo.contains('[') => (Some(repo), after),
+            _ => (None, entry),
+        },
+        None => (None, entry),
+    };
+    let redacted = if let Some((name, rest)) = body.split_once('(') {
         let spec = rest.strip_suffix(')').unwrap_or(rest);
         let digest = sha256_hex(spec);
         let short = digest.get(..8).unwrap_or(&digest);
-        return format!("{name}(<sha256:{short}>)");
+        format!("{name}(<sha256:{short}>)")
+    } else {
+        body.to_owned()
+    };
+    match prefix {
+        Some(repo) => format!("[{repo}] {redacted}"),
+        None => redacted,
     }
-    entry.to_owned()
 }
 
 impl EventSink for Store {
@@ -244,9 +401,23 @@ impl EventSink for Store {
         let ts_ms = e.ts_ms;
 
         match &mut e.event {
-            Event::JobCreated { workflow } => {
+            Event::JobCreated {
+                workflow,
+                ticket,
+                repos,
+                cwd_repo,
+            } => {
                 let job_id = require_job_id(job_ref, "job_created")?;
-                let inserted = jobs::ensure_job_exists(&tx, project_ref, job_id, workflow, ts_ms)?;
+                let inserted = jobs::ensure_job_exists(
+                    &tx,
+                    project_ref,
+                    job_id,
+                    workflow,
+                    ts_ms,
+                    ticket.as_deref(),
+                    repos,
+                    cwd_repo.as_deref(),
+                )?;
                 if !inserted {
                     let existing = events::find_job_created_seq(&tx, job_id)?;
                     if let Some(existing_seq) = existing {
@@ -258,6 +429,9 @@ impl EventSink for Store {
             Event::JobStatusChanged { from, to } => {
                 let job_id = require_job_id(job_ref, "job_status_changed")?;
                 jobs::apply_status_change(&tx, job_id, *from, *to, ts_ms)?;
+                if to.is_terminal() {
+                    locks::release_repo_locks_in_tx(&tx, job_id)?;
+                }
             }
             Event::StepStatusChanged { from, to } => {
                 let (job_id, step_id) =

@@ -63,6 +63,9 @@ fn event_envelope_json_roundtrip_all_kinds() {
     let events = [
         Event::JobCreated {
             workflow: "side-project-feature".to_owned(),
+            ticket: None,
+            repos: Vec::new(),
+            cwd_repo: None,
         },
         Event::JobStatusChanged {
             from: JobStatus::Queued,

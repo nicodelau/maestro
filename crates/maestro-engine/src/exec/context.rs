@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use maestro_core::{sha256_hex, ErrorCode, MaestroError, Result};
 use tokio::process::Command;
@@ -53,11 +53,13 @@ pub struct ContextRequest<'a> {
     pub refs: &'a [String],
     pub extra_refs: &'a [String],
     pub prior_outputs: &'a HashSet<String>,
+    pub expanded_outputs: &'a BTreeMap<String, Vec<String>>,
     pub input_specs: &'a BTreeMap<String, InputSpec>,
     pub resolved_inputs: &'a BTreeMap<String, String>,
     pub repo_root: &'a Path,
     pub job_dir: &'a Path,
     pub last_run_failure: Option<&'a str>,
+    pub job_repos: &'a [(String, PathBuf)],
 }
 
 pub async fn build_context_bundle(req: ContextRequest<'_>) -> Result<ContextBundle> {
@@ -70,10 +72,35 @@ pub async fn build_context_bundle(req: ContextRequest<'_>) -> Result<ContextBund
         prompt.push_str(skill);
     }
 
-    let mut all_refs: Vec<&str> = req.refs.iter().map(String::as_str).collect();
+    if !req.job_repos.is_empty() {
+        prompt.push_str("\n\n--- Repos del job ---\n");
+        for (name, path) in req.job_repos {
+            let (branch, head) = git_branch_and_head(path).await;
+            prompt.push_str(&format!("- {name} | branch: {branch} | head: {head}\n"));
+        }
+        prompt.push_str("Nombrá archivos como <repo>:<ruta/relativa>.");
+        if matches!(req.role, Role::Implement | Role::FanoutWorker) {
+            prompt.push_str(" Trabajá solo en los repos del job; no toques otros repos.");
+        }
+    }
+
+    let mut raw_refs: Vec<&str> = req.refs.iter().map(String::as_str).collect();
     for extra in req.extra_refs {
-        if !all_refs.contains(&extra.as_str()) {
-            all_refs.push(extra.as_str());
+        if !raw_refs.contains(&extra.as_str()) {
+            raw_refs.push(extra.as_str());
+        }
+    }
+
+    let mut all_refs: Vec<String> = Vec::with_capacity(raw_refs.len());
+    for raw_ref in raw_refs {
+        if let Some(concrete) = req.expanded_outputs.get(raw_ref) {
+            for item_name in concrete {
+                if !all_refs.contains(item_name) {
+                    all_refs.push(item_name.clone());
+                }
+            }
+        } else if !all_refs.iter().any(|existing| existing == raw_ref) {
+            all_refs.push(raw_ref.to_owned());
         }
     }
 
@@ -81,7 +108,7 @@ pub async fn build_context_bundle(req: ContextRequest<'_>) -> Result<ContextBund
     let mut warnings = Vec::new();
     let mut total_context_bytes: usize = 0;
 
-    for raw_ref in all_refs {
+    for raw_ref in &all_refs {
         let resolved_ref = resolve_context_ref(raw_ref, req.prior_outputs, req.input_specs)
             .ok_or_else(|| {
                 MaestroError::new(
@@ -111,7 +138,7 @@ pub async fn build_context_bundle(req: ContextRequest<'_>) -> Result<ContextBund
         let sha = sha256_hex(&capped);
         let bytes = u64::try_from(capped.len()).unwrap_or(u64::MAX);
         items.push(CheckpointContextItem {
-            item_ref: raw_ref.to_owned(),
+            item_ref: raw_ref.clone(),
             sha256: sha,
             bytes,
         });
@@ -128,6 +155,42 @@ pub async fn build_context_bundle(req: ContextRequest<'_>) -> Result<ContextBund
         items,
         warnings,
     })
+}
+
+async fn git_branch_and_head(repo_root: &Path) -> (String, String) {
+    let branch = match Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(repo_root)
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if s.is_empty() {
+                "-".to_owned()
+            } else {
+                s
+            }
+        }
+        _ => "-".to_owned(),
+    };
+    let head = match Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(repo_root)
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if s.is_empty() {
+                "-".to_owned()
+            } else {
+                s
+            }
+        }
+        _ => "-".to_owned(),
+    };
+    (branch, head)
 }
 
 async fn resolve_item_content(cref: &ContextRef, req: &ContextRequest<'_>) -> Result<String> {

@@ -6,12 +6,14 @@ use maestro_core::{
 };
 use serde_json::Value;
 
+use crate::claude::command::resolve_canonical_or_lexical;
 use crate::contract::{truncate_activity, AgentEvent, StreamParser};
 
 #[derive(Debug)]
 pub struct ClaudeStreamParser {
     _requested_model: String,
     cwd: Option<PathBuf>,
+    job_roots: Vec<PathBuf>,
     model_reported: Option<String>,
     external_session_id: Option<String>,
     permission_mode: Option<String>,
@@ -35,9 +37,14 @@ pub struct ClaudeStreamParser {
 
 impl ClaudeStreamParser {
     pub fn new(requested_model: &str) -> Self {
+        Self::with_job_roots(requested_model, &[])
+    }
+
+    pub fn with_job_roots(requested_model: &str, job_roots: &[PathBuf]) -> Self {
         Self {
             _requested_model: requested_model.to_string(),
             cwd: None,
+            job_roots: job_roots.to_vec(),
             model_reported: None,
             external_session_id: None,
             permission_mode: None,
@@ -267,11 +274,21 @@ impl StreamParser for ClaudeStreamParser {
                 }
 
                 if let Some(denials) = value.get("permission_denials").and_then(Value::as_array) {
+                    let fallback_roots: Vec<PathBuf> = if self.job_roots.is_empty() {
+                        self.cwd.clone().into_iter().collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let roots = if self.job_roots.is_empty() {
+                        fallback_roots.as_slice()
+                    } else {
+                        self.job_roots.as_slice()
+                    };
                     for item in denials {
                         if let Some(tool_name) = extract_denied_tool_name(item) {
                             self.permission_denials.push(tool_name);
                         }
-                        if let Some(rule) = derive_denied_tool_rule(item, self.cwd.as_deref()) {
+                        if let Some(rule) = derive_denied_tool_rule(item, roots) {
                             if !self.denied_tool_rules.contains(&rule) {
                                 self.denied_tool_rules.push(rule);
                             }
@@ -459,7 +476,7 @@ fn extract_denied_tool_name(item: &Value) -> Option<String> {
 
 const ALLOWED_BARE_READ_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
 
-fn derive_denied_tool_rule(item: &Value, cwd: Option<&Path>) -> Option<String> {
+pub fn derive_denied_tool_rule(item: &Value, job_roots: &[PathBuf]) -> Option<String> {
     let tool_name = item
         .get("tool_name")
         .and_then(Value::as_str)
@@ -480,8 +497,8 @@ fn derive_denied_tool_rule(item: &Value, cwd: Option<&Path>) -> Option<String> {
             .and_then(|v| v.get("file_path").or_else(|| v.get("path")))
             .and_then(Value::as_str)?
             .trim();
-        let rel = resolve_repo_relative_path(raw_path, cwd)?;
-        return Some(format!("{tool_name}({rel})"));
+        let abs = resolve_job_canonical_path(raw_path, job_roots)?;
+        return Some(format!("Edit(//{abs})"));
     }
 
     ALLOWED_BARE_READ_TOOLS
@@ -508,8 +525,9 @@ fn is_forbidden_bash_rule_char(c: char) -> bool {
     )
 }
 
-fn resolve_repo_relative_path(raw_path: &str, cwd: Option<&Path>) -> Option<String> {
+fn resolve_job_canonical_path(raw_path: &str, job_roots: &[PathBuf]) -> Option<String> {
     if raw_path.is_empty()
+        || job_roots.is_empty()
         || raw_path.starts_with('~')
         || raw_path.contains('*')
         || raw_path.contains(',')
@@ -522,59 +540,57 @@ fn resolve_repo_relative_path(raw_path: &str, cwd: Option<&Path>) -> Option<Stri
     }
 
     let path = Path::new(raw_path);
-    let parts = if path.is_absolute() {
-        let base = cwd?;
-        if !base.is_absolute() {
-            return None;
-        }
-        let norm_base = normalize_lexical(base);
-        let norm_path = normalize_lexical(path);
-        let rel = norm_path.strip_prefix(&norm_base).ok()?;
-        let mut collected = Vec::new();
-        for comp in rel.components() {
-            match comp {
-                Component::Normal(seg) => collected.push(seg.to_str()?.to_string()),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-            }
-        }
-        collected
+    let candidate = if path.is_absolute() {
+        resolve_canonical_or_lexical(path)
     } else {
-        let mut collected = Vec::new();
+        // Ensure relative paths cannot pop above the cwd root.
+        let mut rel_parts: Vec<&std::ffi::OsStr> = Vec::new();
         for comp in path.components() {
             match comp {
                 Component::CurDir => {}
                 Component::ParentDir => {
-                    collected.pop()?;
+                    rel_parts.pop()?;
                 }
-                Component::Normal(seg) => collected.push(seg.to_str()?.to_string()),
+                Component::Normal(seg) => rel_parts.push(seg),
                 Component::RootDir | Component::Prefix(_) => return None,
             }
         }
-        collected
+        if rel_parts.is_empty() {
+            return None;
+        }
+        let base = job_roots.first()?;
+        if !base.is_absolute() {
+            return None;
+        }
+        let mut joined = base.clone();
+        for seg in rel_parts {
+            joined.push(seg);
+        }
+        resolve_canonical_or_lexical(&joined)
     };
 
-    if parts.is_empty() || parts.iter().any(|seg| seg == ".git") {
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::Normal(seg) if seg == ".git"))
+    {
         return None;
     }
 
-    Some(parts.join("/"))
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                _ => out.push(comp),
-            },
-            other => out.push(other),
+    let in_job = job_roots.iter().any(|root| {
+        if !root.is_absolute() {
+            return false;
         }
+        let resolved_root = resolve_canonical_or_lexical(root);
+        candidate.starts_with(&resolved_root) && candidate != resolved_root
+    });
+    if !in_job {
+        return None;
     }
-    out
+
+    let abs_str = candidate.to_str()?;
+    let stripped = abs_str.strip_prefix('/')?;
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(stripped.to_string())
 }

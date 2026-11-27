@@ -6,14 +6,14 @@ use std::time::Duration;
 use maestro_core::{
     approval_id, now_ms, AgentKind, BudgetParts, ControlQueue, ErrorCode, Event, EventEnvelope,
     EventSink, ExecutionResult, IdempotencyLedger, IdempotencyState, JobId, JobStatus, Notifier,
-    NotifyEvent, NotifyKind, Outcome, Profile, ProfileGuard, ProjectConfig, ResumeRequest,
-    RoleBackend, RoleRequest, StepBudget, StepId, StepStatus, TokenUsage,
+    NotifyEvent, NotifyKind, Outcome, Profile, ProfileGuard, ProjectConfig, RepoMount,
+    ResumeRequest, RoleBackend, RoleRequest, StepBudget, StepId, StepStatus, TokenUsage,
 };
 use maestro_supervisor::Executor;
 use tokio_util::sync::CancellationToken;
 
 use crate::exec::approval::{
-    check_cancel_control, emit_job_status, emit_step_status, format_permission_approval_summary,
+    check_cancel_control, emit_job_status, emit_step_status, format_permission_approval_for_repos,
     is_agy_command_denial, send_notification, wait_for_approval, ApprovalOutcome,
     WaitApprovalParams, CONTROL_POLL_INTERVAL,
 };
@@ -21,15 +21,23 @@ use crate::exec::artifacts::{
     ensure_job_dir, validate_json_output, write_artifact, write_checkpoint, Checkpoint,
     WriteArtifactParams, RUN_STDOUT_MAX_BYTES,
 };
-use crate::exec::context::{build_context_bundle, role_slug, ContextRequest};
+use crate::exec::context::{build_context_bundle, role_slug, ContextRequest, ITEM_MAX_BYTES};
 use crate::exec::preflight::RunPlan;
 use crate::exec::retry::{is_non_retryable_result, should_retry_on_fail};
-use crate::exec::shell::build_segment_spec;
+use crate::exec::scope_guard::{capture_scope_snapshot, verify_scope_snapshot};
+use crate::exec::shell::{build_segment_spec, ParsedCommandSegment};
 use crate::exec::when_eval::{eval_when_with_inputs, StepEvalRecord};
-use crate::model::{ApprovalShow, BudgetSpec, NotifyMode, Step, StepKind};
+use crate::model::{ApprovalShow, BudgetSpec, ForEachRepo, NotifyMode, Step, StepKind};
 
 const MAX_LOG_LINES_PER_STEP: usize = 200;
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRepo {
+    pub name: String,
+    pub path: PathBuf,
+    pub check: Option<Vec<String>>,
+}
 
 #[derive(Debug, Clone)]
 pub struct JobEnv {
@@ -38,6 +46,11 @@ pub struct JobEnv {
     pub repo_root: PathBuf,
     pub job: JobId,
     pub guard: ProfileGuard,
+    pub ticket: Option<String>,
+    pub cwd_repo: Option<String>,
+    pub job_repos: Vec<JobRepo>,
+    pub repo_mounts: Vec<RepoMount>,
+    pub locked_other_repos: HashSet<PathBuf>,
 }
 
 pub struct JobDeps {
@@ -62,8 +75,12 @@ struct ExecCtx<'a> {
     env: &'a JobEnv,
     deps: &'a JobDeps,
     job_dir: PathBuf,
+    job_repos: Vec<JobRepo>,
+    repo_mounts: Vec<RepoMount>,
+    cwd_repo: Option<String>,
     vars: BTreeMap<String, String>,
     prior_outputs: HashSet<String>,
+    expanded_outputs: BTreeMap<String, Vec<String>>,
     eval_records: BTreeMap<StepId, StepEvalRecord>,
     step_attempts: HashMap<StepId, u32>,
     recorded_sessions: HashMap<(StepId, AgentKind), String>,
@@ -105,10 +122,51 @@ pub async fn run_job(
         }
     };
 
+    let job_repos = if env.job_repos.is_empty() {
+        let primary = env.project.primary_repo();
+        vec![JobRepo {
+            name: primary.name,
+            path: env.repo_root.clone(),
+            check: primary.check.or_else(|| plan.legacy_check_argv.clone()),
+        }]
+    } else {
+        let mut repos = env.job_repos.clone();
+        if repos.len() == 1 && repos[0].check.is_none() && plan.legacy_check_argv.is_some() {
+            repos[0].check = plan.legacy_check_argv.clone();
+        }
+        repos
+    };
+
+    let repo_mounts = if env.repo_mounts.is_empty() {
+        job_repos
+            .iter()
+            .map(|r| RepoMount {
+                name: r.name.clone(),
+                path: r.path.clone(),
+                in_job: true,
+            })
+            .collect()
+    } else {
+        env.repo_mounts.clone()
+    };
+
+    let cwd_repo = env
+        .cwd_repo
+        .clone()
+        .or_else(|| job_repos.first().map(|r| r.name.clone()));
+
+    let any_repo_has_check = job_repos
+        .iter()
+        .any(|r| r.check.as_ref().is_some_and(|argv| !argv.is_empty()));
+
     let mut vars = plan.resolved_inputs.clone();
     vars.insert("job".to_owned(), env.job.as_str().to_owned());
     vars.insert("profile".to_owned(), env.profile.as_str().to_owned());
     vars.insert("project".to_owned(), env.project.id.as_str().to_owned());
+    vars.insert(
+        "job.has_check".to_owned(),
+        if any_repo_has_check { "true" } else { "false" }.to_owned(),
+    );
 
     if let Err(err) = deps.sink.append(EventEnvelope {
         seq: None,
@@ -119,6 +177,9 @@ pub async fn run_job(
         step: None,
         event: Event::JobCreated {
             workflow: plan.workflow.name.clone(),
+            ticket: env.ticket.clone(),
+            repos: job_repos.iter().map(|r| r.name.clone()).collect(),
+            cwd_repo: cwd_repo.clone(),
         },
     }) {
         return JobReport {
@@ -150,8 +211,12 @@ pub async fn run_job(
         env: &env,
         deps: &deps,
         job_dir,
+        job_repos,
+        repo_mounts,
+        cwd_repo,
         vars,
         prior_outputs: HashSet::new(),
+        expanded_outputs: BTreeMap::new(),
         eval_records: BTreeMap::new(),
         step_attempts: HashMap::new(),
         recorded_sessions: HashMap::new(),
@@ -597,6 +662,10 @@ async fn execute_run_step(
     step: &Step,
     cancel: &CancellationToken,
 ) -> StepOutcome {
+    if step.for_each_repo == Some(ForEachRepo::Job) {
+        return execute_for_each_repo_step(ctx, step, cancel).await;
+    }
+
     let Some(segments) = ctx.plan.parsed_runs.get(&step.id) else {
         return fail_running_step(ctx, &step.id, ErrorCode::WorkflowInvalid, None, false);
     };
@@ -800,6 +869,464 @@ async fn execute_run_step(
     StepOutcome::Done
 }
 
+enum SegmentOutcome {
+    Finished {
+        stdout: String,
+        stderr: String,
+        exit: maestro_core::ExitStatusInfo,
+    },
+    Cancelled,
+    TimedOut,
+    Failed(ErrorCode),
+}
+
+async fn run_segment_bounded(
+    ctx: &ExecCtx<'_>,
+    step_id: &StepId,
+    spec: &maestro_adapters::CommandSpec,
+    timeout: Duration,
+    max_capture_bytes: usize,
+    lines_emitted: &mut usize,
+    cancel: &CancellationToken,
+) -> SegmentOutcome {
+    if is_cancelled(ctx.deps, &ctx.env.job, cancel) {
+        return SegmentOutcome::Cancelled;
+    }
+
+    let mut proc = match ctx.deps.shell.spawn(spec).await {
+        Ok(p) => p,
+        Err(err) => return SegmentOutcome::Failed(err.code),
+    };
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut seg_stdout = String::new();
+    let mut truncated = false;
+
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => {
+                let _ = proc.terminate(TERMINATE_GRACE).await;
+                return SegmentOutcome::Cancelled;
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                let _ = proc.terminate(TERMINATE_GRACE).await;
+                return SegmentOutcome::TimedOut;
+            }
+            () = tokio::time::sleep(CONTROL_POLL_INTERVAL) => {
+                if check_cancel_control(&*ctx.deps.controls, &ctx.env.job).unwrap_or(false) {
+                    let _ = proc.terminate(TERMINATE_GRACE).await;
+                    return SegmentOutcome::Cancelled;
+                }
+            }
+            maybe_line = proc.next_stdout_line() => {
+                match maybe_line {
+                    Some(line) => {
+                        if *lines_emitted < MAX_LOG_LINES_PER_STEP {
+                            let _ = ctx.deps.sink.append(EventEnvelope {
+                                seq: None,
+                                ts_ms: now_ms(),
+                                profile: ctx.env.profile,
+                                project: ctx.env.project.id.clone(),
+                                job: Some(ctx.env.job.clone()),
+                                step: Some(step_id.clone()),
+                                event: Event::log_line(None, &line),
+                            });
+                            *lines_emitted += 1;
+                        }
+                        if !truncated {
+                            let extra = usize::from(!seg_stdout.is_empty()) + line.len();
+                            if seg_stdout.len() + extra <= max_capture_bytes {
+                                if !seg_stdout.is_empty() {
+                                    seg_stdout.push('\n');
+                                }
+                                seg_stdout.push_str(&line);
+                            } else {
+                                let remaining = max_capture_bytes.saturating_sub(seg_stdout.len());
+                                if remaining > 1 {
+                                    if !seg_stdout.is_empty() {
+                                        seg_stdout.push('\n');
+                                    }
+                                    let avail = max_capture_bytes.saturating_sub(seg_stdout.len());
+                                    let mut end = avail.min(line.len());
+                                    while end > 0 && !line.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    seg_stdout.push_str(&line[..end]);
+                                }
+                                truncated = true;
+                            }
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    let exit = proc.wait().await;
+    let _ = ctx.deps.sink.append(EventEnvelope {
+        seq: None,
+        ts_ms: now_ms(),
+        profile: ctx.env.profile,
+        project: ctx.env.project.id.clone(),
+        job: Some(ctx.env.job.clone()),
+        step: Some(step_id.clone()),
+        event: Event::ProcessExited {
+            pid: proc.pid(),
+            exit,
+        },
+    });
+
+    if exit.cancelled {
+        return SegmentOutcome::Cancelled;
+    }
+    if exit.timed_out {
+        return SegmentOutcome::TimedOut;
+    }
+
+    if truncated {
+        seg_stdout.push_str("\n[truncado]");
+    }
+    let stderr = proc.stderr_tail();
+    SegmentOutcome::Finished {
+        stdout: seg_stdout,
+        stderr,
+        exit,
+    }
+}
+
+async fn execute_for_each_repo_step(
+    ctx: &mut ExecCtx<'_>,
+    step: &Step,
+    cancel: &CancellationToken,
+) -> StepOutcome {
+    let budget = resolve_step_budget(
+        step,
+        ctx.plan
+            .workflow
+            .defaults
+            .as_ref()
+            .and_then(|d| d.budget.as_ref()),
+    );
+    let timeout = Duration::from_secs(u64::from(budget.minutes) * 60);
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let repos = ctx.job_repos.clone();
+    let mut lines_emitted = 0usize;
+
+    if ctx.plan.for_each_repo_check.contains(&step.id) {
+        let mut combined_checks = String::new();
+        let mut any_failed = false;
+        let mut first_fail_code = ErrorCode::Unknown;
+        let mut last_exit_code: Option<i32> = Some(0);
+        let per_repo_cap = (RUN_STDOUT_MAX_BYTES / repos.len().max(1)).max(ITEM_MAX_BYTES);
+
+        for repo in &repos {
+            let Some(argv) = repo.check.as_deref().filter(|a| !a.is_empty()) else {
+                continue;
+            };
+            let cmd_display = argv.join(" ");
+            let seg = match ParsedCommandSegment::from_argv(argv, &ctx.env.guard) {
+                Ok(seg) => seg,
+                Err((code, msg)) => {
+                    any_failed = true;
+                    first_fail_code = code;
+                    last_exit_code = None;
+                    combined_checks.push_str(&format!(
+                        "### {} — {} — exit error\n{}\n\n",
+                        repo.name, cmd_display, msg
+                    ));
+                    continue;
+                }
+            };
+            let spec = match build_segment_spec(
+                &seg,
+                &ctx.vars,
+                &repo.path,
+                &path_env,
+                home.as_deref(),
+                timeout,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    any_failed = true;
+                    first_fail_code = err.code;
+                    last_exit_code = None;
+                    combined_checks.push_str(&format!(
+                        "### {} — {} — exit error\n{}\n\n",
+                        repo.name, cmd_display, err.message
+                    ));
+                    continue;
+                }
+            };
+
+            match run_segment_bounded(
+                ctx,
+                &step.id,
+                &spec,
+                timeout,
+                per_repo_cap,
+                &mut lines_emitted,
+                cancel,
+            )
+            .await
+            {
+                SegmentOutcome::Cancelled => {
+                    return StepOutcome::Cancelled {
+                        from_waiting_approval: false,
+                    };
+                }
+                SegmentOutcome::TimedOut => {
+                    any_failed = true;
+                    first_fail_code = ErrorCode::Timeout;
+                    last_exit_code = None;
+                    combined_checks.push_str(&format!(
+                        "### {} — {} — exit timeout\n[timed out]\n\n",
+                        repo.name, cmd_display
+                    ));
+                }
+                SegmentOutcome::Failed(code) => {
+                    any_failed = true;
+                    first_fail_code = code;
+                    last_exit_code = None;
+                    combined_checks.push_str(&format!(
+                        "### {} — {} — exit error\n[spawn failed: {code}]\n\n",
+                        repo.name, cmd_display
+                    ));
+                }
+                SegmentOutcome::Finished {
+                    stdout,
+                    stderr,
+                    exit,
+                } => {
+                    let exit_label = if let Some(code) = exit.code {
+                        code.to_string()
+                    } else if let Some(sig) = exit.signal {
+                        format!("signal {sig}")
+                    } else {
+                        "error".to_owned()
+                    };
+                    let body = if stderr.is_empty() {
+                        stdout
+                    } else if stdout.is_empty() {
+                        stderr
+                    } else {
+                        format!("{stdout}\n{stderr}")
+                    };
+                    combined_checks.push_str(&format!(
+                        "### {} — {} — exit {}\n{}\n\n",
+                        repo.name, cmd_display, exit_label, body
+                    ));
+                    if exit.code != Some(0) || exit.signal.is_some() {
+                        if !any_failed {
+                            first_fail_code = ErrorCode::Unknown;
+                        }
+                        any_failed = true;
+                        last_exit_code = exit.code;
+                    }
+                }
+            }
+        }
+
+        // E11: always write checks artifact even when a check failed.
+        if let Some(out_name) = &step.out {
+            if let Err(err) = write_artifact(WriteArtifactParams {
+                repo_root: &ctx.env.repo_root,
+                job: &ctx.env.job,
+                step: &step.id,
+                profile: ctx.env.profile,
+                project: &ctx.env.project.id,
+                rel_name: out_name,
+                content: combined_checks.as_bytes(),
+                sink: &*ctx.deps.sink,
+            }) {
+                return fail_running_step(ctx, &step.id, err.code, last_exit_code, false);
+            }
+            ctx.prior_outputs.insert(out_name.clone());
+        }
+
+        if any_failed {
+            ctx.last_run_failure = Some(combined_checks);
+            return fail_running_step(ctx, &step.id, first_fail_code, last_exit_code, false);
+        }
+
+        return finalize_run_step_success(ctx, step, last_exit_code, None);
+    }
+
+    let Some(segments) = ctx.plan.parsed_runs.get(&step.id).cloned() else {
+        return fail_running_step(ctx, &step.id, ErrorCode::WorkflowInvalid, None, false);
+    };
+
+    let out_template = step.out.clone();
+    let per_repo_artifacts = out_template
+        .as_deref()
+        .is_some_and(|tpl| tpl.contains("${repo}"));
+    let mut combined_out = String::new();
+    let mut last_exit_code: Option<i32> = Some(0);
+    let mut produced_names: Vec<String> = Vec::new();
+
+    for repo in &repos {
+        let mut repo_stdout = String::new();
+        for seg in &segments {
+            let spec = match build_segment_spec(
+                seg,
+                &ctx.vars,
+                &repo.path,
+                &path_env,
+                home.as_deref(),
+                timeout,
+            ) {
+                Ok(s) => s,
+                Err(err) => return fail_running_step(ctx, &step.id, err.code, None, false),
+            };
+            let cap = if per_repo_artifacts {
+                ITEM_MAX_BYTES
+            } else {
+                RUN_STDOUT_MAX_BYTES
+            };
+            match run_segment_bounded(
+                ctx,
+                &step.id,
+                &spec,
+                timeout,
+                cap,
+                &mut lines_emitted,
+                cancel,
+            )
+            .await
+            {
+                SegmentOutcome::Cancelled => {
+                    return StepOutcome::Cancelled {
+                        from_waiting_approval: false,
+                    };
+                }
+                SegmentOutcome::TimedOut => {
+                    return fail_running_step(ctx, &step.id, ErrorCode::Timeout, None, false);
+                }
+                SegmentOutcome::Failed(code) => {
+                    return fail_running_step(ctx, &step.id, code, None, false);
+                }
+                SegmentOutcome::Finished {
+                    stdout,
+                    stderr,
+                    exit,
+                } => {
+                    last_exit_code = exit.code;
+                    if !repo_stdout.is_empty() && !stdout.is_empty() {
+                        repo_stdout.push('\n');
+                    }
+                    repo_stdout.push_str(&stdout);
+                    if exit.code != Some(0) || exit.signal.is_some() {
+                        let combined = if stderr.is_empty() {
+                            repo_stdout
+                        } else if repo_stdout.is_empty() {
+                            stderr
+                        } else {
+                            format!("{repo_stdout}\n{stderr}")
+                        };
+                        ctx.last_run_failure = Some(combined);
+                        return fail_running_step(
+                            ctx,
+                            &step.id,
+                            ErrorCode::Unknown,
+                            exit.code,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(tpl) = &out_template {
+            if per_repo_artifacts {
+                let concrete_name = tpl.replace("${repo}", &repo.name);
+                if let Err(err) = write_artifact(WriteArtifactParams {
+                    repo_root: &ctx.env.repo_root,
+                    job: &ctx.env.job,
+                    step: &step.id,
+                    profile: ctx.env.profile,
+                    project: &ctx.env.project.id,
+                    rel_name: &concrete_name,
+                    content: repo_stdout.as_bytes(),
+                    sink: &*ctx.deps.sink,
+                }) {
+                    return fail_running_step(ctx, &step.id, err.code, last_exit_code, false);
+                }
+                ctx.prior_outputs.insert(concrete_name.clone());
+                produced_names.push(concrete_name);
+            } else {
+                combined_out.push_str(&format!("### repo {}\n{}\n", repo.name, repo_stdout));
+            }
+        }
+    }
+
+    if let Some(tpl) = &out_template {
+        if per_repo_artifacts {
+            ctx.prior_outputs.insert(tpl.clone());
+            ctx.expanded_outputs.insert(tpl.clone(), produced_names);
+        } else {
+            if let Err(err) = write_artifact(WriteArtifactParams {
+                repo_root: &ctx.env.repo_root,
+                job: &ctx.env.job,
+                step: &step.id,
+                profile: ctx.env.profile,
+                project: &ctx.env.project.id,
+                rel_name: tpl,
+                content: combined_out.as_bytes(),
+                sink: &*ctx.deps.sink,
+            }) {
+                return fail_running_step(ctx, &step.id, err.code, last_exit_code, false);
+            }
+            ctx.prior_outputs.insert(tpl.clone());
+        }
+    }
+
+    finalize_run_step_success(ctx, step, last_exit_code, None)
+}
+
+fn finalize_run_step_success(
+    ctx: &mut ExecCtx<'_>,
+    step: &Step,
+    last_exit_code: Option<i32>,
+    json_out: Option<serde_json::Value>,
+) -> StepOutcome {
+    if let Some(idem_key) = &step.idempotency {
+        if let Err(err) = ctx.deps.idempotency.complete(&ctx.env.project.id, idem_key) {
+            return fail_running_step(ctx, &step.id, err.code, last_exit_code, false);
+        }
+    }
+
+    if let Err(err) = emit_step_status(
+        &*ctx.deps.sink,
+        ctx.env.profile,
+        &ctx.env.project.id,
+        &ctx.env.job,
+        &step.id,
+        StepStatus::Running,
+        StepStatus::Done,
+    ) {
+        return StepOutcome::Failed {
+            code: err.code,
+            from_waiting_approval: false,
+            no_retry: true,
+        };
+    }
+    emit_step_finished(ctx, &step.id, Outcome::Success, last_exit_code);
+
+    ctx.eval_records.insert(
+        step.id.clone(),
+        StepEvalRecord {
+            skipped: false,
+            exit_code: last_exit_code,
+            ok: Some(true),
+            status: Some(StepStatus::Done),
+            json_out,
+        },
+    );
+
+    StepOutcome::Done
+}
+
 async fn execute_role_step(
     ctx: &mut ExecCtx<'_>,
     step: &Step,
@@ -826,17 +1353,25 @@ async fn execute_role_step(
             .and_then(|d| d.budget.as_ref()),
     );
 
+    let job_repo_pairs: Vec<(String, PathBuf)> = ctx
+        .job_repos
+        .iter()
+        .map(|r| (r.name.clone(), r.path.clone()))
+        .collect();
+
     let bundle = match build_context_bundle(ContextRequest {
         role,
         skill: step.skill.as_deref(),
         refs: &step.context,
         extra_refs: extra_context,
         prior_outputs: &ctx.prior_outputs,
+        expanded_outputs: &ctx.expanded_outputs,
         input_specs: &ctx.plan.workflow.inputs,
         resolved_inputs: &ctx.vars,
         repo_root: &ctx.env.repo_root,
         job_dir: &ctx.job_dir,
         last_run_failure: ctx.last_run_failure.as_deref(),
+        job_repos: &job_repo_pairs,
     })
     .await
     {
@@ -900,13 +1435,39 @@ async fn execute_role_step(
         mcp: step.mcp.clone().unwrap_or_default(),
         budget,
         cwd: ctx.env.repo_root.clone(),
+        repos: ctx.repo_mounts.clone(),
         checkpoint: checkpoint_path.clone(),
         resume,
         extra_allowed_tools: Vec::new(),
     };
 
+    let scope_before = capture_scope_snapshot(&ctx.repo_mounts, &ctx.env.locked_other_repos).await;
     let report = run_role_with_cancel_poll(ctx, req, cancel).await;
     ctx.total_usage += report.result.usage;
+
+    if let Some(modified_repo) = verify_scope_snapshot(&scope_before).await {
+        let _ = ctx.deps.sink.append(EventEnvelope {
+            seq: None,
+            ts_ms: now_ms(),
+            profile: ctx.env.profile,
+            project: ctx.env.project.id.clone(),
+            job: Some(ctx.env.job.clone()),
+            step: Some(step.id.clone()),
+            event: Event::Warning {
+                code: ErrorCode::OutOfScopeWrite,
+                message: format!(
+                    "repo {modified_repo} modificado fuera del alcance del job (¿lo editaste a mano?)"
+                ),
+            },
+        });
+        return fail_running_step(
+            ctx,
+            &step.id,
+            ErrorCode::OutOfScopeWrite,
+            report.result.exit.code,
+            true,
+        );
+    }
 
     if let Some(sid) = &report.result.external_session_id {
         if report.result.is_success() || report.result.error_code() == Some(ErrorCode::PolicyDenied)
@@ -971,11 +1532,27 @@ async fn execute_role_step(
 
             ctx.approval_seq += 1;
             let aid = approval_id(&ctx.env.job, &step.id, ctx.approval_seq);
-            let summary = format_permission_approval_summary(
+            let formatted = format_permission_approval_for_repos(
                 report.agent,
                 &denials,
                 &report.result.denied_tool_rules,
+                &job_repo_pairs,
+                ctx.cwd_repo.as_deref(),
             );
+            if let Some(detail) = &formatted.full_detail {
+                let detail_name = format!("approval-{}.txt", ctx.approval_seq);
+                let _ = write_artifact(WriteArtifactParams {
+                    repo_root: &ctx.env.repo_root,
+                    job: &ctx.env.job,
+                    step: &step.id,
+                    profile: ctx.env.profile,
+                    project: &ctx.env.project.id,
+                    rel_name: &detail_name,
+                    content: detail.as_bytes(),
+                    sink: &*ctx.deps.sink,
+                });
+            }
+            let summary = formatted.summary;
             ctx.job_status = JobStatus::WaitingApproval;
             let approval_res = wait_for_approval(
                 WaitApprovalParams {
@@ -1049,12 +1626,38 @@ async fn execute_role_step(
                         mcp: step.mcp.clone().unwrap_or_default(),
                         budget,
                         cwd: ctx.env.repo_root.clone(),
+                        repos: ctx.repo_mounts.clone(),
                         checkpoint: checkpoint_path,
                         resume: resume_req,
                         extra_allowed_tools: extra_tools,
                     };
+                    let scope_before_retry =
+                        capture_scope_snapshot(&ctx.repo_mounts, &ctx.env.locked_other_repos).await;
                     let retry_report = run_role_with_cancel_poll(ctx, retry_req, cancel).await;
                     ctx.total_usage += retry_report.result.usage;
+                    if let Some(modified_repo) = verify_scope_snapshot(&scope_before_retry).await {
+                        let _ = ctx.deps.sink.append(EventEnvelope {
+                            seq: None,
+                            ts_ms: now_ms(),
+                            profile: ctx.env.profile,
+                            project: ctx.env.project.id.clone(),
+                            job: Some(ctx.env.job.clone()),
+                            step: Some(step.id.clone()),
+                            event: Event::Warning {
+                                code: ErrorCode::OutOfScopeWrite,
+                                message: format!(
+                                    "repo {modified_repo} modificado fuera del alcance del job (¿lo editaste a mano?)"
+                                ),
+                            },
+                        });
+                        return fail_running_step(
+                            ctx,
+                            &step.id,
+                            ErrorCode::OutOfScopeWrite,
+                            retry_report.result.exit.code,
+                            true,
+                        );
+                    }
                     match retry_report.result.outcome {
                         Outcome::Success => finalize_role_success(
                             ctx,
@@ -1396,8 +1999,9 @@ fn is_agy_success_with_only_command_denials(result: &ExecutionResult) -> bool {
         .all(|d| is_agy_command_denial(d))
 }
 
-/// Decision D8: agy command-only denials may continue with a Warning only when the workflow
-/// contains a later `checks` `run:` step whose check command is non-empty (present in `parsed_runs`).
+/// Decision D8 / 0004 E11: agy command-only denials may continue with a Warning only when the
+/// workflow contains a later `checks` `run:` step that is active (either legacy non-empty
+/// `parsed_runs` or `for_each_repo: job` where at least one job repo has a non-empty `check`).
 fn has_later_active_checks_step(ctx: &ExecCtx<'_>, current_step: &Step) -> bool {
     let Some(cur_idx) = ctx
         .plan
@@ -1408,14 +2012,22 @@ fn has_later_active_checks_step(ctx: &ExecCtx<'_>, current_step: &Step) -> bool 
     else {
         return false;
     };
+    let any_job_repo_has_check = ctx
+        .job_repos
+        .iter()
+        .any(|r| r.check.as_ref().is_some_and(|argv| !argv.is_empty()));
     ctx.plan.workflow.steps[cur_idx + 1..].iter().any(|later| {
-        later.id.as_str() == "checks"
-            && later.run.is_some()
-            && ctx
-                .plan
+        if later.id.as_str() != "checks" || later.run.is_none() {
+            return false;
+        }
+        if ctx.plan.for_each_repo_check.contains(&later.id) {
+            any_job_repo_has_check
+        } else {
+            ctx.plan
                 .parsed_runs
                 .get(&later.id)
                 .is_some_and(|segs| !segs.is_empty())
+        }
     })
 }
 

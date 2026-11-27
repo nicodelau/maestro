@@ -15,6 +15,13 @@ use crate::notify::NotifyEvent;
 use crate::redact::sha256_hex;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoMount {
+    pub name: String,
+    pub path: PathBuf,
+    pub in_job: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeRequest {
     pub agent: AgentKind,
     pub external_id: String,
@@ -32,6 +39,7 @@ pub struct RoleRequest {
     pub mcp: Vec<String>,
     pub budget: StepBudget,
     pub cwd: PathBuf,
+    pub repos: Vec<RepoMount>,
     pub checkpoint: PathBuf,
     pub resume: Option<ResumeRequest>,
     pub extra_allowed_tools: Vec<String>,
@@ -51,6 +59,7 @@ impl fmt::Debug for RoleRequest {
             .field("mcp", &self.mcp)
             .field("budget", &self.budget)
             .field("cwd", &self.cwd)
+            .field("repos", &self.repos)
             .field("checkpoint", &self.checkpoint)
             .field("resume", &self.resume)
             .field("extra_allowed_tools", &self.extra_allowed_tools)

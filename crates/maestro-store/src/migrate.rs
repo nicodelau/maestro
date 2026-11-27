@@ -5,8 +5,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 const SCHEMA_V1: &str = include_str!("schema_v1.sql");
 const SCHEMA_V2: &str = include_str!("schema_v2.sql");
+const SCHEMA_V3: &str = include_str!("schema_v3.sql");
 const SCHEMA_VERSION_V1: &str = "1";
 const SCHEMA_VERSION_V2: &str = "2";
+const SCHEMA_VERSION_V3: &str = "3";
 
 pub(crate) fn store_err(err: impl fmt::Display) -> MaestroError {
     MaestroError::new(ErrorCode::StoreError, err.to_string())
@@ -42,6 +44,7 @@ pub(crate) fn init_or_verify(conn: &mut Connection, profile: Profile) -> Result<
         )
         .map_err(store_err)?;
         tx.execute_batch(SCHEMA_V2).map_err(store_err)?;
+        tx.execute_batch(SCHEMA_V3).map_err(store_err)?;
     } else {
         let stored_profile: Option<String> = tx
             .query_row("SELECT value FROM meta WHERE key = 'profile'", [], |row| {
@@ -78,8 +81,12 @@ pub(crate) fn init_or_verify(conn: &mut Connection, profile: Profile) -> Result<
         match stored_version.as_deref() {
             Some(SCHEMA_VERSION_V1) => {
                 tx.execute_batch(SCHEMA_V2).map_err(store_err)?;
+                tx.execute_batch(SCHEMA_V3).map_err(store_err)?;
             }
-            Some(SCHEMA_VERSION_V2) => {}
+            Some(SCHEMA_VERSION_V2) => {
+                tx.execute_batch(SCHEMA_V3).map_err(store_err)?;
+            }
+            Some(SCHEMA_VERSION_V3) => {}
             Some(other) => {
                 return Err(MaestroError::new(
                     ErrorCode::StoreError,

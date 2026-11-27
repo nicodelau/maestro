@@ -177,6 +177,7 @@ async fn slots_cap_agy_profile_across_two_supervisors() {
             mcp_servers: vec![],
             timeout: Duration::from_secs(30),
             cwd: dir.path().to_path_buf(),
+            repos: vec![],
         };
         handles.push(tokio::spawn(async move {
             sup.run_step_with(req, LlmPolicy::default(), CancellationToken::new())
@@ -236,6 +237,7 @@ async fn slots_cap_agy_project_at_two_and_claude_at_one() {
             mcp_servers: vec![],
             timeout: Duration::from_secs(30),
             cwd: dir.path().to_path_buf(),
+            repos: vec![],
         };
         agy_handles.push(tokio::spawn(async move {
             sup.run_step_with(req, LlmPolicy::default(), CancellationToken::new())
@@ -278,6 +280,7 @@ async fn slots_cap_agy_project_at_two_and_claude_at_one() {
             mcp_servers: vec![],
             timeout: Duration::from_secs(30),
             cwd: dir.path().to_path_buf(),
+            repos: vec![],
         };
         claude_handles.push(tokio::spawn(async move {
             sup.run_step_with(req, LlmPolicy::default(), CancellationToken::new())
@@ -355,6 +358,7 @@ async fn slots_released_on_drop_cancel_and_failure() {
                 mcp_servers: vec![],
                 timeout: Duration::from_secs(30),
                 cwd: dir.path().to_path_buf(),
+                repos: vec![],
             },
             LlmPolicy::default(),
             cancel_tok,
@@ -387,6 +391,7 @@ async fn slots_released_on_drop_cancel_and_failure() {
                 mcp_servers: vec![],
                 timeout: Duration::from_secs(30),
                 cwd: dir.path().to_path_buf(),
+                repos: vec![],
             },
             LlmPolicy::default(),
             CancellationToken::new(),
@@ -442,6 +447,7 @@ async fn cancel_while_waiting_slot_spawns_nothing() {
                 mcp_servers: vec![],
                 timeout: Duration::from_secs(30),
                 cwd: dir.path().to_path_buf(),
+                repos: vec![],
             },
             LlmPolicy::default(),
             cancel,

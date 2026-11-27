@@ -28,7 +28,7 @@ use tempfile::tempdir;
 
 use crate::config_loader::load_profile;
 use crate::paths::ConfigPaths;
-use crate::project_cmd::create_project;
+use crate::project_cmd::{create_project, RepoInput};
 use crate::tui_runner::{
     build_app, dispatch_ui_commands_with, refresh_views_from_store, BackgroundRunSpec,
     BackgroundSpawner, DispatchContext, ExitSlot, LaunchTracker,
@@ -74,9 +74,13 @@ fn tui_tail_applies_new_events_incrementally() {
         &loaded,
         &paths,
         project.clone(),
-        "~/Projects/alpha",
         None,
-        None,
+        vec![RepoInput {
+            name: None,
+            path: "~/Projects/alpha".to_owned(),
+            primary: true,
+            check: None,
+        }],
     )
     .unwrap();
 
@@ -362,9 +366,13 @@ fn tui_commands_become_controls() {
         &loaded,
         &paths,
         project.clone(),
-        "~/Projects/alpha",
         None,
-        None,
+        vec![RepoInput {
+            name: None,
+            path: "~/Projects/alpha".to_owned(),
+            primary: true,
+            check: None,
+        }],
     )
     .unwrap();
 

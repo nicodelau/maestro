@@ -33,7 +33,7 @@ use tempfile::tempdir;
 
 use crate::config_loader::load_profile;
 use crate::paths::ConfigPaths;
-use crate::project_cmd::create_project;
+use crate::project_cmd::{create_project, RepoInput};
 use crate::tui_runner::{
     build_app, dispatch_ui_commands_with, prepare_log_file, refresh_views_and_launches,
     refresh_views_from_store, write_request_file, BackgroundRunSpec, BackgroundSpawner,
@@ -56,6 +56,15 @@ fn isolated_paths(root: &Path, profile: Profile) -> ConfigPaths {
     )
     .expect("isolated XDG paths should resolve")
     .with_maestro_home(repo_root())
+}
+
+fn single_repo(path: &str) -> Vec<RepoInput> {
+    vec![RepoInput {
+        name: None,
+        path: path.to_owned(),
+        primary: true,
+        check: None,
+    }]
 }
 
 fn plain(c: char) -> KeyEvent {
@@ -170,9 +179,8 @@ fn create_project_modal_creates_and_focuses_tab() {
         &loaded,
         &paths,
         alpha_id,
-        alpha_repo.to_str().unwrap(),
         None,
-        None,
+        single_repo(alpha_repo.to_str().unwrap()),
     )
     .unwrap();
 
@@ -240,9 +248,8 @@ fn create_project_modal_shows_error_and_stays_open() {
         &loaded,
         &paths,
         alpha_id,
-        alpha_repo.to_str().unwrap(),
         None,
-        None,
+        single_repo(alpha_repo.to_str().unwrap()),
     )
     .unwrap();
 
@@ -339,9 +346,8 @@ fn request_submit_writes_0600_file_and_spawns_once_without_request_in_argv() {
         &loaded,
         &paths,
         alpha_id.clone(),
-        alpha_repo.to_str().unwrap(),
         None,
-        None,
+        single_repo(alpha_repo.to_str().unwrap()),
     )
     .unwrap();
 
@@ -463,18 +469,16 @@ fn second_submit_same_project_is_rejected() {
         &loaded,
         &paths,
         alpha_id.clone(),
-        alpha_repo.to_str().unwrap(),
         None,
-        None,
+        single_repo(alpha_repo.to_str().unwrap()),
     )
     .unwrap();
     create_project(
         &loaded,
         &paths,
         beta_id.clone(),
-        beta_repo.to_str().unwrap(),
         None,
-        None,
+        single_repo(beta_repo.to_str().unwrap()),
     )
     .unwrap();
 
@@ -635,9 +639,8 @@ fn request_and_log_dirs_have_strict_modes() {
         &loaded,
         &paths,
         alpha_id.clone(),
-        alpha_repo.to_str().unwrap(),
         None,
-        None,
+        single_repo(alpha_repo.to_str().unwrap()),
     )
     .unwrap();
 
@@ -730,9 +733,8 @@ fn approval_summary_from_store_shows_exact_command() {
         &loaded,
         &paths,
         alpha_id.clone(),
-        alpha_repo.to_str().unwrap(),
         None,
-        None,
+        single_repo(alpha_repo.to_str().unwrap()),
     )
     .unwrap();
 
@@ -902,9 +904,8 @@ fn early_child_failure_before_job_created_shows_status_notice() {
         &loaded,
         &paths,
         alpha_id.clone(),
-        alpha_repo.to_str().unwrap(),
         None,
-        None,
+        single_repo(alpha_repo.to_str().unwrap()),
     )
     .unwrap();
 
@@ -1046,18 +1047,16 @@ fn pending_launch_blocks_duplicate_submit_until_job_created_or_timeout() {
         &loaded,
         &paths,
         alpha_id.clone(),
-        alpha_repo.to_str().unwrap(),
         None,
-        None,
+        single_repo(alpha_repo.to_str().unwrap()),
     )
     .unwrap();
     create_project(
         &loaded,
         &paths,
         beta_id.clone(),
-        beta_repo.to_str().unwrap(),
         None,
-        None,
+        single_repo(beta_repo.to_str().unwrap()),
     )
     .unwrap();
 
@@ -1151,9 +1150,8 @@ fn background_spawn_inherits_custom_repo_flag() {
         &loaded,
         &paths,
         alpha_id,
-        alpha_repo.to_str().unwrap(),
         None,
-        None,
+        single_repo(alpha_repo.to_str().unwrap()),
     )
     .unwrap();
 

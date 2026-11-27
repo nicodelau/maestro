@@ -96,6 +96,7 @@ fn sample_request(dir: &Path, project: &str, role: &str) -> RoleRequest {
             minutes: 5,
         },
         cwd: dir.to_path_buf(),
+        repos: vec![],
         checkpoint: dir.join("checkpoint.json"),
         resume: None,
         extra_allowed_tools: vec![],
@@ -732,7 +733,7 @@ fn engine_env(repo_root: &Path, project_str: &str, job_str: &str) -> JobEnv {
         id: ProjectId::new(project_str).unwrap(),
         name: "Integration Proj".to_owned(),
         profile: Profile::Personal,
-        repo: repo_root.to_string_lossy().into_owned(),
+        repo: Some(repo_root.to_string_lossy().into_owned()),
         default_branch: "main".to_owned(),
         workflows: vec![],
         router: None,
@@ -749,6 +750,11 @@ fn engine_env(repo_root: &Path, project_str: &str, job_str: &str) -> JobEnv {
         repo_root: repo_root.to_path_buf(),
         job: JobId::new(job_str).unwrap(),
         guard: engine_guard(repo_root),
+        ticket: None,
+        cwd_repo: None,
+        job_repos: Vec::new(),
+        repo_mounts: Vec::new(),
+        locked_other_repos: std::collections::HashSet::new(),
     }
 }
 
@@ -1293,6 +1299,7 @@ async fn approval_multiedit_and_webfetch_bare_are_blocked() {
             allowed_tools: &allowed,
             permission_mode: Some("default"),
             cwd: dir.path(),
+            repos: &[],
         };
         let err_adapter = ClaudeAdapter.build_command(&inv, &store_check).unwrap_err();
         assert_eq!(err_adapter.code, ErrorCode::PolicyDenied);
@@ -1311,6 +1318,7 @@ async fn approval_multiedit_and_webfetch_bare_are_blocked() {
             allowed_tools: &allowed,
             permission_mode: Some("default"),
             cwd: dir.path(),
+            repos: &[],
         };
         assert!(ClaudeAdapter.build_command(&inv, &store_check).is_ok());
     }
@@ -1432,4 +1440,107 @@ steps:
         );
         assert_eq!(store.job(&job).unwrap().unwrap().status, JobStatus::Blocked);
     }
+}
+
+#[tokio::test]
+async fn dispatcher_converts_legacy_write_rule_and_validates_against_job_roots() {
+    let dir = TempDir::new().unwrap();
+    let back = dir.path().join("back");
+    let front = dir.path().join("front");
+    let other = dir.path().join("other");
+    fs::create_dir_all(&back).unwrap();
+    fs::create_dir_all(&front).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let back_c = fs::canonicalize(&back).unwrap();
+    let front_c = fs::canonicalize(&front).unwrap();
+    let other_c = fs::canonicalize(&other).unwrap();
+
+    let store = Arc::new(Store::open_in_memory(Profile::Personal).unwrap());
+    let exec = Arc::new(
+        ScriptedExecutor::new(
+            &fixtures_root(),
+            vec![ScriptedCall {
+                program: "claude".to_owned(),
+                fixture_id: "claude/ok".to_owned(),
+                exit_code: None,
+                on_spawn: None,
+            }],
+        )
+        .unwrap(),
+    );
+    let sup = make_supervisor(exec.clone(), store.clone(), dir.path());
+    let (_, notifier) = make_notifier();
+    let dispatcher = Dispatcher::new(
+        router_yaml_personal(),
+        sup,
+        notifier,
+        store,
+        Profile::Personal,
+    );
+
+    let mut req = sample_request(&back_c, "proj-f6", "spec");
+    req.repos = vec![
+        maestro_core::RepoMount {
+            name: "back".to_owned(),
+            path: back_c.clone(),
+            in_job: true,
+        },
+        maestro_core::RepoMount {
+            name: "front".to_owned(),
+            path: front_c.clone(),
+            in_job: true,
+        },
+        maestro_core::RepoMount {
+            name: "other".to_owned(),
+            path: other_c.clone(),
+            in_job: false,
+        },
+    ];
+    req.extra_allowed_tools = vec![
+        "Write(src/lib.rs)".to_owned(),
+        format!(
+            "Edit(//{}/app.ts)",
+            front_c.to_string_lossy().trim_start_matches('/')
+        ),
+    ];
+
+    let report = dispatcher
+        .run_role(req.clone(), CancellationToken::new())
+        .await;
+    assert!(report.result.is_success());
+    let spawned = exec.spawned();
+    assert_eq!(spawned.len(), 1);
+    let expected_back = format!(
+        "Edit(//{}/src/lib.rs)",
+        back_c.to_string_lossy().trim_start_matches('/')
+    );
+    let expected_front = format!(
+        "Edit(//{}/app.ts)",
+        front_c.to_string_lossy().trim_start_matches('/')
+    );
+    let allowed_idx = spawned[0]
+        .args
+        .iter()
+        .position(|a| a == "--allowedTools")
+        .expect("--allowedTools present");
+    let allowed_val = &spawned[0].args[allowed_idx + 1];
+    assert!(allowed_val.contains(&expected_back), "got {allowed_val}");
+    assert!(allowed_val.contains(&expected_front), "got {allowed_val}");
+    assert!(spawned[0]
+        .args
+        .windows(2)
+        .any(|w| w == ["--permission-mode", "default"]));
+
+    // Out-of-job Edit(//...) is rejected before spawn
+    let mut bad_req = req;
+    bad_req.extra_allowed_tools = vec![format!(
+        "Edit(//{}/nope.rs)",
+        other_c.to_string_lossy().trim_start_matches('/')
+    )];
+    let bad_report = dispatcher.run_role(bad_req, CancellationToken::new()).await;
+    assert_eq!(
+        bad_report.result.outcome,
+        Outcome::Failure(ErrorCode::PolicyDenied)
+    );
+    assert_eq!(exec.spawned().len(), 1);
 }

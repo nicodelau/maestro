@@ -54,6 +54,7 @@ fn base_invocation(prompt: &str) -> Invocation<'_> {
         allowed_tools: &[],
         permission_mode: None,
         cwd: Path::new("/tmp/project"),
+        repos: &[],
     }
 }
 

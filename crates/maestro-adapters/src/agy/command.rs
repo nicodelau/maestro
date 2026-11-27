@@ -1,5 +1,6 @@
 use maestro_core::{AgentKind, ErrorCode, MaestroError, Result, SessionRegistry};
 
+use crate::claude::command::resolve_canonical_or_lexical;
 use crate::contract::{CommandSpec, Invocation};
 use crate::forbidden::assert_no_forbidden;
 
@@ -35,6 +36,17 @@ pub fn build_agy_command(
         }
         args.push("--conversation".to_string());
         args.push(conversation_id.to_string());
+    }
+
+    let cwd_resolved = resolve_canonical_or_lexical(inv.cwd);
+    for repo in inv.repos {
+        if repo.in_job {
+            let repo_resolved = resolve_canonical_or_lexical(&repo.path);
+            if repo_resolved != cwd_resolved {
+                args.push("--add-dir".to_string());
+                args.push(repo_resolved.to_string_lossy().into_owned());
+            }
+        }
     }
 
     let spec = CommandSpec {

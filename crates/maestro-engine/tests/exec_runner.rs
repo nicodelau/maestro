@@ -331,7 +331,8 @@ fn test_env(repo_root: &Path, job_str: &str) -> JobEnv {
         id: ProjectId::new("proj").unwrap(),
         name: "Test Proj".to_owned(),
         profile: Profile::Personal,
-        repo: repo_root.to_string_lossy().into_owned(),
+        repo: Some(repo_root.to_string_lossy().into_owned()),
+        repos: None,
         default_branch: "main".to_owned(),
         workflows: vec![],
         router: None,
@@ -348,6 +349,11 @@ fn test_env(repo_root: &Path, job_str: &str) -> JobEnv {
         repo_root: repo_root.to_path_buf(),
         job: JobId::new(job_str).unwrap(),
         guard: test_guard(repo_root),
+        ticket: None,
+        cwd_repo: None,
+        job_repos: Vec::new(),
+        repo_mounts: Vec::new(),
+        locked_other_repos: std::collections::HashSet::new(),
     }
 }
 

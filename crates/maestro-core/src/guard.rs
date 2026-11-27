@@ -66,81 +66,168 @@ impl ProfileGuard {
             ));
         }
 
-        let repo_expanded = expand_tilde(&p.repo, self.home_dir.as_deref());
-        let repo_norm = normalize_lexical(&repo_expanded);
+        let repos = p.repos();
+        if repos.is_empty() {
+            return Err(MaestroError::new(
+                ErrorCode::ConfigInvalid,
+                format!("project '{}' must define at least one repo", p.id),
+            ));
+        }
+
         let canon_home = self
             .home_dir
             .as_deref()
             .map(|h| fs::canonicalize(h).unwrap_or_else(|_| normalize_lexical(h)));
 
-        if is_sensitive_repo_path(&repo_norm, self.home_dir.as_deref()) {
-            return Err(MaestroError::new(
-                ErrorCode::PolicyDenied,
-                format!(
-                    "project '{}' repo '{}' apunta a un directorio sensible y está bloqueado por política",
-                    p.id, p.repo
-                ),
-            ));
-        }
+        let mut seen_lex: Vec<(String, PathBuf)> = Vec::with_capacity(repos.len());
+        let mut seen_canon: Vec<(String, PathBuf)> = Vec::with_capacity(repos.len());
 
-        let repo_canon = fs::canonicalize(&repo_expanded).ok();
-        if let Some(ref canon) = repo_canon {
-            if is_sensitive_repo_path(canon, canon_home.as_deref().or(self.home_dir.as_deref())) {
+        for repo in &repos {
+            let repo_expanded = expand_tilde(&repo.path, self.home_dir.as_deref());
+            let repo_norm = normalize_lexical(&repo_expanded);
+
+            if is_sensitive_repo_path(&repo_norm, self.home_dir.as_deref()) {
                 return Err(MaestroError::new(
                     ErrorCode::PolicyDenied,
                     format!(
-                        "project '{}' repo '{}' resuelve a un directorio sensible y está bloqueado por política",
-                        p.id, p.repo
+                        "project '{}' repo '{}' ({}) apunta a un directorio sensible y está bloqueado por política",
+                        p.id, repo.name, repo.path
                     ),
                 ));
             }
-        }
 
-        let repo_str = repo_norm.to_string_lossy();
-        let repo_allowed = self.allowlist.repos.iter().any(|pattern| {
-            if pattern.trim().is_empty() {
-                return false;
+            let repo_canon = fs::canonicalize(&repo_expanded).ok();
+            if let Some(ref canon) = repo_canon {
+                if is_sensitive_repo_path(canon, canon_home.as_deref().or(self.home_dir.as_deref()))
+                {
+                    return Err(MaestroError::new(
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "project '{}' repo '{}' ({}) resuelve a un directorio sensible y está bloqueado por política",
+                            p.id, repo.name, repo.path
+                        ),
+                    ));
+                }
             }
-            let pat_norm = normalize_lexical(&expand_tilde(pattern, self.home_dir.as_deref()));
-            let pat_str = pat_norm.to_string_lossy();
-            glob_match(&pat_str, &repo_str)
-        });
-        if !repo_allowed {
-            return Err(MaestroError::new(
-                ErrorCode::PolicyDenied,
-                format!(
-                    "project '{}' repo '{}' is outside allowlist.repos for profile '{}'",
-                    p.id, p.repo, self.profile
-                ),
-            ));
-        }
 
-        if let Some(ref canon) = repo_canon {
-            let canon_str = canon.to_string_lossy();
-            let canon_allowed = self.allowlist.repos.iter().any(|pattern| {
+            let repo_str = repo_norm.to_string_lossy();
+            let repo_allowed = self.allowlist.repos.iter().any(|pattern| {
                 if pattern.trim().is_empty() {
                     return false;
                 }
-                let pat_norm = normalize_lexical(&expand_tilde(
-                    pattern,
-                    canon_home.as_deref().or(self.home_dir.as_deref()),
-                ));
+                let pat_norm = normalize_lexical(&expand_tilde(pattern, self.home_dir.as_deref()));
                 let pat_str = pat_norm.to_string_lossy();
-                glob_match(&pat_str, &canon_str)
+                glob_match(&pat_str, &repo_str)
             });
-            if !canon_allowed {
+            if !repo_allowed {
                 return Err(MaestroError::new(
                     ErrorCode::PolicyDenied,
                     format!(
-                        "project '{}' repo '{}' resolves outside allowlist.repos for profile '{}'",
-                        p.id, p.repo, self.profile
+                        "project '{}' repo '{}' ({}) is outside allowlist.repos for profile '{}'",
+                        p.id, repo.name, repo.path, self.profile
                     ),
                 ));
             }
-        }
 
-        if let Some(check_argv) = &p.check {
-            self.check_argv(check_argv)?;
+            if let Some(ref canon) = repo_canon {
+                let canon_str = canon.to_string_lossy();
+                let canon_allowed = self.allowlist.repos.iter().any(|pattern| {
+                    if pattern.trim().is_empty() {
+                        return false;
+                    }
+                    let pat_norm = normalize_lexical(&expand_tilde(
+                        pattern,
+                        canon_home.as_deref().or(self.home_dir.as_deref()),
+                    ));
+                    let pat_str = pat_norm.to_string_lossy();
+                    glob_match(&pat_str, &canon_str)
+                });
+                if !canon_allowed {
+                    return Err(MaestroError::new(
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "project '{}' repo '{}' ({}) resolves outside allowlist.repos for profile '{}'",
+                            p.id, repo.name, repo.path, self.profile
+                        ),
+                    ));
+                }
+            }
+
+            for (other_name, other_lex) in &seen_lex {
+                if &repo_norm == other_lex {
+                    return Err(MaestroError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!(
+                            "project '{}' repo '{}' ({}) duplicates path of repo '{}'",
+                            p.id, repo.name, repo.path, other_name
+                        ),
+                    ));
+                }
+                if repo_norm.starts_with(other_lex) {
+                    return Err(MaestroError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!(
+                            "project '{}' repo '{}' ({}) is nested inside repo '{}'",
+                            p.id, repo.name, repo.path, other_name
+                        ),
+                    ));
+                }
+                if other_lex.starts_with(&repo_norm) {
+                    return Err(MaestroError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!(
+                            "project '{}' repo '{}' is nested inside repo '{}' ({})",
+                            p.id, other_name, repo.name, repo.path
+                        ),
+                    ));
+                }
+            }
+            seen_lex.push((repo.name.clone(), repo_norm));
+
+            if let Some(canon) = repo_canon {
+                for (other_name, other_canon) in &seen_canon {
+                    if &canon == other_canon {
+                        return Err(MaestroError::new(
+                            ErrorCode::ConfigInvalid,
+                            format!(
+                                "project '{}' repo '{}' ({}) resolves to the same canonical path as repo '{}'",
+                                p.id, repo.name, repo.path, other_name
+                            ),
+                        ));
+                    }
+                    if canon.starts_with(other_canon) {
+                        return Err(MaestroError::new(
+                            ErrorCode::ConfigInvalid,
+                            format!(
+                                "project '{}' repo '{}' ({}) resolves inside repo '{}'",
+                                p.id, repo.name, repo.path, other_name
+                            ),
+                        ));
+                    }
+                    if other_canon.starts_with(&canon) {
+                        return Err(MaestroError::new(
+                            ErrorCode::ConfigInvalid,
+                            format!(
+                                "project '{}' repo '{}' resolves inside repo '{}' ({})",
+                                p.id, other_name, repo.name, repo.path
+                            ),
+                        ));
+                    }
+                }
+                seen_canon.push((repo.name.clone(), canon));
+            }
+
+            if let Some(check_argv) = &repo.check {
+                self.check_argv(check_argv).map_err(|err| {
+                    MaestroError::new(
+                        err.code,
+                        format!(
+                            "project '{}' repo '{}' check: {}",
+                            p.id, repo.name, err.message
+                        ),
+                    )
+                })?;
+            }
         }
 
         for mcp_name in &p.mcp {
@@ -335,7 +422,7 @@ pub fn is_sensitive_repo_path(path: &Path, home: Option<&Path>) -> bool {
     false
 }
 
-fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
+pub fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
     if raw == "~" {
         return home.map_or_else(|| PathBuf::from("~"), Path::to_path_buf);
     }
@@ -352,7 +439,7 @@ fn expand_tilde_path(path: &Path, home: Option<&Path>) -> PathBuf {
     }
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

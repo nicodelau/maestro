@@ -1,10 +1,24 @@
-use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{ErrorCode, MaestroError, Result};
+use crate::guard::normalize_lexical;
 use crate::ids::ProjectId;
 use crate::profile::Profile;
 
 pub const MAX_AGY_PROCS_HARD_CAP: u8 = 3;
+pub const MAX_PROJECT_REPOS: usize = 8;
+
+const ALL_REPOS_EDITABLE_ERR: &str = "todos los repos son editables (0004 §11)";
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 
 fn default_agy_max_procs() -> u8 {
     MAX_AGY_PROCS_HARD_CAP
@@ -258,13 +272,198 @@ pub struct ProjectNotify {
     pub ntfy_topic: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+pub fn validate_repo_name(name: &str) -> Result<()> {
+    let bytes = name.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= 31
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    if !valid {
+        return Err(MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!("invalid repo name '{name}': must match ^[a-z0-9][a-z0-9-]{{0,30}}$"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn slugify_repo_name(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches('/');
+    let base = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo");
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in base.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.len() > 31 {
+        out.truncate(31);
+        while out.ends_with('-') {
+            out.pop();
+        }
+    }
+    if out.is_empty() {
+        "repo".to_owned()
+    } else {
+        out
+    }
+}
+
+pub fn validate_ticket_key(key: &str) -> Result<()> {
+    let valid = key.split_once('-').is_some_and(|(proj, num)| {
+        !num.contains('-')
+            && proj.len() >= 2
+            && proj.as_bytes()[0].is_ascii_uppercase()
+            && proj
+                .as_bytes()
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && !num.is_empty()
+            && num.as_bytes().iter().all(u8::is_ascii_digit)
+    });
+    if !valid {
+        return Err(MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!("invalid Jira ticket key '{key}': must match ^[A-Z][A-Z0-9]+-[0-9]+$"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_check_argv(check_argv: &[String], label: &str) -> Result<()> {
+    if check_argv.is_empty() {
+        return Err(MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!("{label} must not be empty when specified"),
+        ));
+    }
+    if check_argv[0].trim().is_empty() {
+        return Err(MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!("{label}[0] (binary) must not be empty"),
+        ));
+    }
+    if check_argv
+        .iter()
+        .any(|tok| tok.contains('\0') || tok.contains('\n') || tok.contains('\r'))
+    {
+        return Err(MaestroError::new(
+            ErrorCode::ConfigInvalid,
+            format!("{label} tokens must not contain newlines or NUL bytes"),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepoConfig {
+    pub name: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<Vec<String>>,
+}
+
+impl<'de> Deserialize<'de> for RepoConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RepoConfigVisitor;
+
+        impl<'de> Visitor<'de> for RepoConfigVisitor {
+            type Value = RepoConfig;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a repo mapping with fields name, path, optional primary and check")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut name: Option<String> = None;
+                let mut path: Option<String> = None;
+                let mut primary: Option<bool> = None;
+                let mut check: Option<Option<Vec<String>>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => {
+                            if name.is_some() {
+                                return Err(de::Error::duplicate_field("name"));
+                            }
+                            name = Some(map.next_value()?);
+                        }
+                        "path" => {
+                            if path.is_some() {
+                                return Err(de::Error::duplicate_field("path"));
+                            }
+                            path = Some(map.next_value()?);
+                        }
+                        "primary" => {
+                            if primary.is_some() {
+                                return Err(de::Error::duplicate_field("primary"));
+                            }
+                            primary = Some(map.next_value()?);
+                        }
+                        "check" => {
+                            if check.is_some() {
+                                return Err(de::Error::duplicate_field("check"));
+                            }
+                            check = Some(map.next_value()?);
+                        }
+                        "mode" | "include" => {
+                            let _: serde_yaml::Value = map.next_value()?;
+                            return Err(de::Error::custom(ALL_REPOS_EDITABLE_ERR));
+                        }
+                        other => {
+                            return Err(de::Error::unknown_field(
+                                other,
+                                &["name", "path", "primary", "check"],
+                            ));
+                        }
+                    }
+                }
+
+                let name = name.ok_or_else(|| de::Error::missing_field("name"))?;
+                let path = path.ok_or_else(|| de::Error::missing_field("path"))?;
+                Ok(RepoConfig {
+                    name,
+                    path,
+                    primary: primary.unwrap_or(false),
+                    check: check.flatten(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(RepoConfigVisitor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProjectConfig {
     pub id: ProjectId,
     pub name: String,
     pub profile: Profile,
-    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repos: Option<Vec<RepoConfig>>,
     #[serde(default = "default_branch")]
     pub default_branch: String,
     #[serde(default)]
@@ -285,13 +484,79 @@ pub struct ProjectConfig {
     pub check: Option<Vec<String>>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProjectConfig {
+    id: ProjectId,
+    name: String,
+    profile: Profile,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    repos: Option<Vec<RepoConfig>>,
+    #[serde(default = "default_branch")]
+    default_branch: String,
+    #[serde(default)]
+    workflows: Vec<String>,
+    #[serde(default)]
+    router: Option<serde_yaml::Value>,
+    #[serde(default)]
+    mcp: Vec<String>,
+    #[serde(default)]
+    budget: Option<ProjectBudget>,
+    #[serde(default = "default_layout")]
+    layout: String,
+    #[serde(default)]
+    memory: Option<ProjectMemory>,
+    #[serde(default)]
+    notify: Option<ProjectNotify>,
+    #[serde(default)]
+    check: Option<Vec<String>>,
+}
+
+impl<'de> Deserialize<'de> for ProjectConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawProjectConfig::deserialize(deserializer)?;
+        if raw.repo.is_some() && raw.repos.is_some() {
+            return Err(de::Error::custom(
+                "project cannot specify both 'repo' and 'repos'",
+            ));
+        }
+        if raw.repo.is_none() && raw.repos.is_none() {
+            return Err(de::Error::custom(
+                "project must specify either 'repo' or 'repos'",
+            ));
+        }
+        Ok(Self {
+            id: raw.id,
+            name: raw.name,
+            profile: raw.profile,
+            repo: raw.repo,
+            repos: raw.repos,
+            default_branch: raw.default_branch,
+            workflows: raw.workflows,
+            router: raw.router,
+            mcp: raw.mcp,
+            budget: raw.budget,
+            layout: raw.layout,
+            memory: raw.memory,
+            notify: raw.notify,
+            check: raw.check,
+        })
+    }
+}
+
 impl Default for ProjectConfig {
     fn default() -> Self {
         Self {
             id: ProjectId::placeholder(),
             name: String::new(),
             profile: Profile::Personal,
-            repo: String::new(),
+            repo: None,
+            repos: None,
             default_branch: default_branch(),
             workflows: Vec::new(),
             router: None,
@@ -315,6 +580,38 @@ impl ProjectConfig {
         })?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    pub fn repos(&self) -> Vec<RepoConfig> {
+        if let Some(repos) = &self.repos {
+            let mut out = repos.clone();
+            if !out.is_empty() && !out.iter().any(|r| r.primary) {
+                out[0].primary = true;
+            }
+            return out;
+        }
+        if let Some(repo) = &self.repo {
+            return vec![RepoConfig {
+                name: slugify_repo_name(repo),
+                path: repo.clone(),
+                primary: true,
+                check: self.check.clone(),
+            }];
+        }
+        Vec::new()
+    }
+
+    pub fn primary_repo(&self) -> RepoConfig {
+        let repos = self.repos();
+        if let Some(primary) = repos.iter().find(|r| r.primary) {
+            return primary.clone();
+        }
+        repos.into_iter().next().unwrap_or_else(|| RepoConfig {
+            name: "repo".to_owned(),
+            path: String::new(),
+            primary: true,
+            check: None,
+        })
     }
 
     pub fn router_max_agy_per_project(&self) -> Result<Option<u8>> {
@@ -379,11 +676,137 @@ impl ProjectConfig {
                 "project.name must not be empty",
             ));
         }
-        if self.repo.trim().is_empty() {
-            return Err(MaestroError::new(
-                ErrorCode::ConfigInvalid,
-                "project.repo must not be empty",
-            ));
+        match (&self.repo, &self.repos) {
+            (Some(_), Some(_)) => {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    "project cannot specify both 'repo' and 'repos'",
+                ));
+            }
+            (None, None) => {
+                return Err(MaestroError::new(
+                    ErrorCode::ConfigInvalid,
+                    "project must specify either 'repo' or 'repos'",
+                ));
+            }
+            (Some(repo), None) => {
+                if repo.trim().is_empty() {
+                    return Err(MaestroError::new(
+                        ErrorCode::ConfigInvalid,
+                        "project.repo must not be empty",
+                    ));
+                }
+                if let Some(check_argv) = &self.check {
+                    validate_check_argv(check_argv, "project.check")?;
+                }
+            }
+            (None, Some(list)) => {
+                if self.check.is_some() {
+                    return Err(MaestroError::new(
+                        ErrorCode::ConfigInvalid,
+                        "project.check cannot be used together with 'repos'; set check per repo",
+                    ));
+                }
+                if list.is_empty() {
+                    return Err(MaestroError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!("project '{}' must contain at least 1 repo", self.id),
+                    ));
+                }
+                if list.len() > MAX_PROJECT_REPOS {
+                    let offender = &list[MAX_PROJECT_REPOS].name;
+                    return Err(MaestroError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!(
+                            "project '{}' has {} repos (max {MAX_PROJECT_REPOS}; exceeded at repo '{offender}')",
+                            self.id,
+                            list.len()
+                        ),
+                    ));
+                }
+
+                let mut seen_names: HashSet<&str> = HashSet::with_capacity(list.len());
+                let mut seen_paths: Vec<(&str, PathBuf)> = Vec::with_capacity(list.len());
+                let mut primary_name: Option<&str> = None;
+
+                for repo in list {
+                    validate_repo_name(&repo.name).map_err(|err| {
+                        MaestroError::new(
+                            err.code,
+                            format!(
+                                "project '{}' repo '{}': {}",
+                                self.id, repo.name, err.message
+                            ),
+                        )
+                    })?;
+                    if !seen_names.insert(repo.name.as_str()) {
+                        return Err(MaestroError::new(
+                            ErrorCode::ConfigInvalid,
+                            format!(
+                                "project '{}' has duplicate repo name '{}'",
+                                self.id, repo.name
+                            ),
+                        ));
+                    }
+                    if repo.path.trim().is_empty() {
+                        return Err(MaestroError::new(
+                            ErrorCode::ConfigInvalid,
+                            format!(
+                                "project '{}' repo '{}' path must not be empty",
+                                self.id, repo.name
+                            ),
+                        ));
+                    }
+                    if repo.primary {
+                        if let Some(first_primary) = primary_name {
+                            return Err(MaestroError::new(
+                                ErrorCode::ConfigInvalid,
+                                format!(
+                                    "project '{}' has multiple primary repos: '{}' and '{}'",
+                                    self.id, first_primary, repo.name
+                                ),
+                            ));
+                        }
+                        primary_name = Some(repo.name.as_str());
+                    }
+                    if let Some(check_argv) = &repo.check {
+                        let label = format!("project '{}' repo '{}' check", self.id, repo.name);
+                        validate_check_argv(check_argv, &label)?;
+                    }
+
+                    let norm = normalize_lexical(Path::new(repo.path.trim()));
+                    for (other_name, other_norm) in &seen_paths {
+                        if &norm == other_norm {
+                            return Err(MaestroError::new(
+                                ErrorCode::ConfigInvalid,
+                                format!(
+                                    "project '{}' repo '{}' duplicates path of repo '{}'",
+                                    self.id, repo.name, other_name
+                                ),
+                            ));
+                        }
+                        if norm.starts_with(other_norm) {
+                            return Err(MaestroError::new(
+                                ErrorCode::ConfigInvalid,
+                                format!(
+                                    "project '{}' repo '{}' is nested inside repo '{}'",
+                                    self.id, repo.name, other_name
+                                ),
+                            ));
+                        }
+                        if other_norm.starts_with(&norm) {
+                            return Err(MaestroError::new(
+                                ErrorCode::ConfigInvalid,
+                                format!(
+                                    "project '{}' repo '{}' is nested inside repo '{}'",
+                                    self.id, other_name, repo.name
+                                ),
+                            ));
+                        }
+                    }
+                    seen_paths.push((repo.name.as_str(), norm));
+                }
+            }
         }
         if self.default_branch.trim().is_empty() {
             return Err(MaestroError::new(
@@ -405,29 +828,6 @@ impl ProjectConfig {
                         "project.router.limits.max_agy_per_project ({max_per_project}) \
                          must be between 1 and {MAX_AGY_PROCS_HARD_CAP}"
                     ),
-                ));
-            }
-        }
-        if let Some(check_argv) = &self.check {
-            if check_argv.is_empty() {
-                return Err(MaestroError::new(
-                    ErrorCode::ConfigInvalid,
-                    "project.check must not be empty when specified",
-                ));
-            }
-            if check_argv[0].trim().is_empty() {
-                return Err(MaestroError::new(
-                    ErrorCode::ConfigInvalid,
-                    "project.check[0] (binary) must not be empty",
-                ));
-            }
-            if check_argv
-                .iter()
-                .any(|tok| tok.contains('\0') || tok.contains('\n') || tok.contains('\r'))
-            {
-                return Err(MaestroError::new(
-                    ErrorCode::ConfigInvalid,
-                    "project.check tokens must not contain newlines or NUL bytes",
                 ));
             }
         }

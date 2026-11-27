@@ -1,10 +1,10 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use maestro_adapters::{Adapter, AgyAdapter, ClaudeAdapter};
+use maestro_adapters::{convert_legacy_write_rule, Adapter, AgyAdapter, ClaudeAdapter};
 use maestro_core::{
     now_ms, AgentKind, ErrorCode, Event, EventEnvelope, EventSink, ExecutionResult, ExitStatusInfo,
     Notifier, NotifyEvent, NotifyKind, Outcome, Profile, RoleBackend, RoleReport, RoleRequest,
@@ -13,7 +13,7 @@ use maestro_core::{
 use maestro_supervisor::{LlmPolicy, PermissionMode, StepReport, StepRun, Supervisor};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{validate_allowed_tool, Role, RouterConfig};
+use crate::config::{validate_allowed_tool_for, Role, RouterConfig};
 use crate::resolve::{candidates, next_candidate, ResolvedCandidate};
 
 /// Dispatches `role:` steps through [`Supervisor`], applying per-role tool policies and
@@ -56,11 +56,19 @@ impl Dispatcher {
     }
 
     fn build_policy(&self, role: Role, req: &RoleRequest) -> maestro_core::Result<LlmPolicy> {
+        let mut job_roots: Vec<PathBuf> = vec![req.cwd.clone()];
+        for repo in &req.repos {
+            if repo.in_job && repo.path != req.cwd {
+                job_roots.push(repo.path.clone());
+            }
+        }
+
         let mut allowed_tools = self.cfg.tools.get(&role).cloned().unwrap_or_default();
         for extra in &req.extra_allowed_tools {
-            validate_allowed_tool(extra)?;
-            if !allowed_tools.iter().any(|t| t == extra) {
-                allowed_tools.push(extra.clone());
+            let normalized = convert_legacy_write_rule(extra, &req.cwd);
+            validate_allowed_tool_for(&normalized, &job_roots)?;
+            if !allowed_tools.iter().any(|t| t == &normalized) {
+                allowed_tools.push(normalized);
             }
         }
 
@@ -115,6 +123,7 @@ impl Dispatcher {
             mcp_servers: req.mcp.clone(),
             timeout: Duration::from_secs(u64::from(req.budget.minutes).saturating_mul(60)),
             cwd: req.cwd.clone(),
+            repos: req.repos.clone(),
         };
 
         self.supervisor

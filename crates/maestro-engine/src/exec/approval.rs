@@ -1,8 +1,10 @@
+use std::fs;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use maestro_core::{
-    now_ms, AgentKind, Control, ControlQueue, Event, EventEnvelope, EventSink, JobId, JobStatus,
-    Notifier, NotifyEvent, NotifyKind, Profile, ProjectId, Result, StepId,
+    normalize_lexical, now_ms, AgentKind, Control, ControlQueue, Event, EventEnvelope, EventSink,
+    JobId, JobStatus, Notifier, NotifyEvent, NotifyKind, Profile, ProjectId, Result, StepId,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -16,6 +18,12 @@ pub enum ApprovalOutcome {
     Cancelled,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormattedApproval {
+    pub summary: String,
+    pub full_detail: Option<String>,
+}
+
 pub fn truncate_summary(raw: &str) -> String {
     raw.chars().take(SUMMARY_MAX_CHARS).collect()
 }
@@ -27,7 +35,7 @@ pub fn is_agy_command_denial(denial: &str) -> bool {
 
 /// Builds the human-readable approval summary (<= 200 chars) for a permission denial.
 ///
-/// - Claude: lists exact derived rules (`Bash(cargo test --workspace)`, `Write(src/x.rs)`), falling
+/// - Claude: lists exact derived rules (`Bash(cargo test --workspace)`, `Edit(//...)`), falling
 ///   back to denied tool names when no exact rule was derived.
 /// - agy: lists exact denied `run_command` command lines as `comando: <cmd>` (plus any non-command
 ///   denials if present), falling back to raw denial labels otherwise.
@@ -36,7 +44,16 @@ pub fn format_permission_approval_summary(
     denials: &[String],
     denied_tool_rules: &[String],
 ) -> String {
-    let raw = match agent {
+    let raw = build_raw_permission_body(agent, denials, denied_tool_rules);
+    truncate_summary(&raw)
+}
+
+fn build_raw_permission_body(
+    agent: AgentKind,
+    denials: &[String],
+    denied_tool_rules: &[String],
+) -> String {
+    match agent {
         AgentKind::Claude => {
             if !denied_tool_rules.is_empty() {
                 format!("permiso: {}", denied_tool_rules.join(", "))
@@ -62,8 +79,102 @@ pub fn format_permission_approval_summary(
             }
         }
         AgentKind::Grok => format!("permiso: {}", denials.join(", ")),
+    }
+}
+
+fn match_repo_for_rule<'a>(
+    rule: &str,
+    job_repos: &'a [(String, PathBuf)],
+    cwd_repo: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some((_, rest)) = rule.split_once('(') {
+        if let Some(spec) = rest.strip_suffix(')') {
+            if let Some(after_double) = spec.trim().strip_prefix("//") {
+                let abs = PathBuf::from(format!("/{after_double}"));
+                let norm_abs = normalize_lexical(&abs);
+                for (name, root) in job_repos {
+                    let norm_root = normalize_lexical(root);
+                    if norm_abs.starts_with(&norm_root) {
+                        return Some(name.as_str());
+                    }
+                    if let Ok(canon_root) = fs::canonicalize(root) {
+                        if norm_abs.starts_with(&canon_root) {
+                            return Some(name.as_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cwd_repo
+}
+
+/// Multi-repo permission approval formatter (0004 criterion 13 + E15):
+/// prefixes `[<repo>]` before the exact rule/command and NEVER silently truncates when
+/// exceeding 200 characters — returns a short `"ver detalle"` summary plus `full_detail`.
+pub fn format_permission_approval_for_repos(
+    agent: AgentKind,
+    denials: &[String],
+    denied_tool_rules: &[String],
+    job_repos: &[(String, PathBuf)],
+    cwd_repo: Option<&str>,
+) -> FormattedApproval {
+    let (raw, single_repo) = match agent {
+        AgentKind::Claude if !denied_tool_rules.is_empty() => {
+            let resolved: Vec<Option<&str>> = denied_tool_rules
+                .iter()
+                .map(|r| match_repo_for_rule(r, job_repos, cwd_repo))
+                .collect();
+            let first = resolved.first().copied().flatten();
+            let all_same = first.is_some() && resolved.iter().all(|r| *r == first);
+            if let Some(repo) = first.filter(|_| all_same) {
+                (
+                    format!("[{repo}] permiso: {}", denied_tool_rules.join(", ")),
+                    Some(repo),
+                )
+            } else if resolved.iter().any(Option::is_some) {
+                let parts: Vec<String> = denied_tool_rules
+                    .iter()
+                    .zip(resolved.iter())
+                    .map(|(rule, repo)| match repo {
+                        Some(r) => format!("[{r}] {rule}"),
+                        None => rule.clone(),
+                    })
+                    .collect();
+                (format!("permiso: {}", parts.join(", ")), None)
+            } else {
+                (format!("permiso: {}", denied_tool_rules.join(", ")), None)
+            }
+        }
+        _ => {
+            let body = build_raw_permission_body(agent, denials, denied_tool_rules);
+            match cwd_repo {
+                Some(repo) => (format!("[{repo}] {body}"), Some(repo)),
+                None => (body, None),
+            }
+        }
     };
-    truncate_summary(&raw)
+
+    if raw.chars().count() <= SUMMARY_MAX_CHARS {
+        return FormattedApproval {
+            summary: raw,
+            full_detail: None,
+        };
+    }
+
+    let kind_label = if agent == AgentKind::Agy && !denied_tool_rules.is_empty() {
+        "comando"
+    } else {
+        "permiso"
+    };
+    let short = match single_repo {
+        Some(repo) => format!("[{repo}] {kind_label}: ver detalle"),
+        None => format!("{kind_label}: ver detalle"),
+    };
+    FormattedApproval {
+        summary: truncate_summary(&short),
+        full_detail: Some(raw),
+    }
 }
 
 pub struct WaitApprovalParams<'a> {

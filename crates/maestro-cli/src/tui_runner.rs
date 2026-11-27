@@ -797,8 +797,18 @@ fn create_project_from_modal(
         )
     })?;
     let repo = raw_repo.trim();
-    let _created =
-        project_cmd::create_project(ctx.loaded, ctx.paths, project_id.clone(), repo, None, check)?;
+    let _created = project_cmd::create_project(
+        ctx.loaded,
+        ctx.paths,
+        project_id.clone(),
+        None,
+        vec![project_cmd::RepoInput {
+            name: None,
+            path: repo.to_owned(),
+            primary: true,
+            check,
+        }],
+    )?;
 
     let (projects, _load_errors) = config_loader::load_projects(ctx.paths, ctx.loaded);
     let repo_roots = build_repo_roots(&projects);
@@ -905,7 +915,10 @@ fn build_repo_roots(projects: &[ProjectConfig]) -> BTreeMap<ProjectId, PathBuf> 
     let home = dirs::home_dir().or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     let mut repo_roots = BTreeMap::new();
     for proj in projects {
-        repo_roots.insert(proj.id.clone(), expand_tilde(&proj.repo, home.as_deref()));
+        repo_roots.insert(
+            proj.id.clone(),
+            expand_tilde(&proj.primary_repo().path, home.as_deref()),
+        );
     }
     repo_roots
 }

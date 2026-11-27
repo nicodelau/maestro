@@ -63,7 +63,7 @@ use crate::cancel_cmd::run_cancel;
 use crate::config_loader::load_profile;
 use crate::jobs_cmd::run_jobs;
 use crate::paths::ConfigPaths;
-use crate::project_cmd::create_project;
+use crate::project_cmd::{create_project, RepoInput};
 use crate::run_cmd::{execute_run_with, RunOptions};
 use crate::wiring::{
     build_shell_executor, recover_stale_jobs, ActiveGroups, JobBackends, STALE_AFTER_MS,
@@ -253,9 +253,13 @@ fn setup_sleep_workflow_env(dir: &Path) -> (ConfigPaths, PathBuf, PathBuf, Proje
         &loaded,
         &paths,
         project_id.clone(),
-        "~/Projects/scratch",
         None,
-        None,
+        vec![RepoInput {
+            name: None,
+            path: "~/Projects/scratch".to_owned(),
+            primary: true,
+            check: None,
+        }],
     )
     .unwrap();
 
@@ -464,6 +468,8 @@ async fn cancel_cmd_cancels_running_job_and_kills_group() {
             RunOptions {
                 workflow: "sleep-job",
                 project: Some(&project_id),
+                ticket: None,
+                repos: None,
                 inputs: &[],
                 cwd: &repo_dir,
                 home: Some(&home),

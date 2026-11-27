@@ -114,6 +114,12 @@ impl fmt::Display for SkipReason {
 pub enum Event {
     JobCreated {
         workflow: String,
+        #[serde(default)]
+        ticket: Option<String>,
+        #[serde(default)]
+        repos: Vec<String>,
+        #[serde(default)]
+        cwd_repo: Option<String>,
     },
     JobStatusChanged {
         from: JobStatus,

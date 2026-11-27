@@ -169,6 +169,7 @@ async fn agy_permits_cap_profile_at_max_procs() {
             mcp_servers: vec![],
             timeout: Duration::from_secs(30),
             cwd: dir.path().to_path_buf(),
+            repos: vec![],
         };
         handles.push(tokio::spawn(async move {
             sup.run_step(req, CancellationToken::new()).await
@@ -226,6 +227,7 @@ async fn agy_permits_cap_project_at_max_agy_per_project() {
             mcp_servers: vec![],
             timeout: Duration::from_secs(30),
             cwd: dir.path().to_path_buf(),
+            repos: vec![],
         };
         handles.push(tokio::spawn(async move {
             sup.run_step(req, CancellationToken::new()).await
@@ -276,6 +278,7 @@ async fn permits_released_on_failure_timeout_and_cancel() {
                 mcp_servers: vec![],
                 timeout: Duration::from_secs(10),
                 cwd: dir.path().to_path_buf(),
+                repos: vec![],
             },
             CancellationToken::new(),
         )
@@ -319,6 +322,7 @@ async fn permits_released_on_failure_timeout_and_cancel() {
                 mcp_servers: vec![],
                 timeout: Duration::from_millis(20),
                 cwd: dir.path().to_path_buf(),
+                repos: vec![],
             },
             CancellationToken::new(),
         )
@@ -362,6 +366,7 @@ async fn permits_released_on_failure_timeout_and_cancel() {
                 mcp_servers: vec![],
                 timeout: Duration::from_secs(30),
                 cwd: dir.path().to_path_buf(),
+                repos: vec![],
             },
             token,
         )
@@ -412,6 +417,7 @@ async fn claude_permits_serialize_llm_steps() {
             mcp_servers: vec![],
             timeout: Duration::from_secs(30),
             cwd: dir.path().to_path_buf(),
+            repos: vec![],
         };
         handles.push(tokio::spawn(async move {
             sup.run_step(req, CancellationToken::new()).await

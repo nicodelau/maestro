@@ -20,6 +20,9 @@ pub enum ErrorCode {
     Cancelled,
     BudgetExceeded,
     StoreError,
+    OutOfScopeWrite,
+    RepoLocked,
+    TicketBusy,
 }
 
 impl ErrorCode {
@@ -39,6 +42,9 @@ impl ErrorCode {
         Self::Cancelled,
         Self::BudgetExceeded,
         Self::StoreError,
+        Self::OutOfScopeWrite,
+        Self::RepoLocked,
+        Self::TicketBusy,
     ];
 
     pub fn is_fallback_eligible(self) -> bool {
@@ -62,6 +68,9 @@ impl ErrorCode {
             Self::Cancelled => "CANCELLED",
             Self::BudgetExceeded => "BUDGET_EXCEEDED",
             Self::StoreError => "STORE_ERROR",
+            Self::OutOfScopeWrite => "OUT_OF_SCOPE_WRITE",
+            Self::RepoLocked => "REPO_LOCKED",
+            Self::TicketBusy => "TICKET_BUSY",
         }
     }
 }

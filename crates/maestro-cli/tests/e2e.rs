@@ -110,6 +110,7 @@ async fn execute_validated_step(
                     mcp_servers: Vec::new(),
                     timeout: Duration::from_secs(30),
                     cwd,
+                    repos: Vec::new(),
                 },
                 CancellationToken::new(),
             )
@@ -244,6 +245,7 @@ async fn e2e_claude_fixture_to_store_to_tui_snapshot() {
                 mcp_servers: Vec::new(),
                 timeout: Duration::from_secs(30),
                 cwd: dir.path().to_path_buf(),
+                repos: Vec::new(),
             },
             CancellationToken::new(),
         )

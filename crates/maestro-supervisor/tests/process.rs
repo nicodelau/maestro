@@ -84,6 +84,7 @@ async fn real_timeout_kills_whole_process_group() {
                 mcp_servers: vec![],
                 timeout: Duration::from_millis(350),
                 cwd: dir.path().to_path_buf(),
+                repos: vec![],
             },
             CancellationToken::new(),
         )
@@ -198,6 +199,7 @@ async fn real_cancel_returns_cancelled_and_kills_group() {
                 mcp_servers: vec![],
                 timeout: Duration::from_secs(30),
                 cwd: dir.path().to_path_buf(),
+                repos: vec![],
             },
             cancel,
         )
