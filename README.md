@@ -3,6 +3,10 @@
 Orquestá tus agentes de código (Claude Code, agy y Grok Build opcional) desde una sola terminal,
 con workflows YAML que gastan pocos tokens.
 
+![Demo de la TUI de maestro (modo `--demo`)](docs/demo/maestro-demo.gif)
+
+*Grabación de la TUI en modo `--demo`: datos de ejemplo, sin agentes reales. El tape para reproducirla está en `docs/demo/maestro-demo.tape`.*
+
 ## Qué hace
 - Corre los CLI en modo headless y muestra su progreso, tokens y aprobaciones en una TUI.
 - Ejecuta "partituras" (workflows YAML): los pasos deterministas son scripts y solo los pasos de juicio usan un LLM.
