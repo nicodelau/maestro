@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>maestro · orchestrate your coding agents from one terminal</title>
+<meta name="description" content="maestro is a Rust + Ratatui TUI that orchestrates coding agents (Claude Code, agy, optional Grok Build) with YAML workflows: spec, test-first implementation, checks and review. Pre-alpha, open source.">
+<meta property="og:title" content="maestro · orchestrate your coding agents from one terminal">
+<meta property="og:description" content="Spec-driven, test-first, token-frugal workflows for coding agents, in a terminal UI. Pre-alpha, open source.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://maestro.delauretis.com.ar">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,wght@0,400;0,500;1,400;1,500&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<script>
+try{var s=localStorage.getItem('theme');var d=s?s==='dark':matchMedia('(prefers-color-scheme: dark)').matches;
+document.documentElement.classList.toggle('dark',d);
+var l=localStorage.getItem('lang')||((navigator.language||'').toLowerCase().startsWith('es')?'es':'en');
+document.documentElement.lang=l;}catch(e){}
+</script>
+<style>
+:root{--bg:#faf7f0;--fg:#1c1917;--muted:#6b645b;--line:#e4dccb;--card:#fffdf8;--accent:#b45309;--accent2:#d97706;--code:#f1ebdc}
+.dark{--bg:#111110;--fg:#f5f3ec;--muted:#a39d90;--line:#2a2824;--card:#181715;--accent:#f59e0b;--accent2:#fbbf24;--code:#1c1b19}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,sans-serif;line-height:1.65;-webkit-font-smoothing:antialiased;transition:background .3s,color .3s}
+::selection{background:#f59e0b55}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+.wrap{max-width:1000px;margin:0 auto;padding:0 24px}
+header{position:fixed;top:14px;left:0;right:0;z-index:10;display:flex;justify-content:center;padding:0 16px}
+nav{width:100%;max-width:1000px;display:flex;align-items:center;gap:18px;padding:10px 18px;border:1px solid var(--line);border-radius:999px;background:color-mix(in srgb,var(--bg) 82%,transparent);backdrop-filter:blur(12px)}
+nav .logo{font-family:'Newsreader',Georgia,serif;font-style:italic;font-size:22px;color:var(--fg);margin-right:auto}
+nav .logo span{color:var(--accent)}
+nav a.l{color:var(--muted);font-size:14px}
+nav a.l:hover{color:var(--fg);text-decoration:none}
+.btn{font:inherit;font-size:13px;border:1px solid var(--line);background:transparent;color:var(--fg);padding:5px 12px;border-radius:999px;cursor:pointer}
+.btn:hover{border-color:var(--accent)}
+.hide-sm{display:inline}
+@media(max-width:700px){.hide-sm{display:none}}
+.hero{padding:150px 0 50px}
+.eyebrow,.mono{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace}
+.eyebrow{font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent)}
+h1{font-family:'Newsreader',Georgia,serif;font-weight:400;font-size:clamp(42px,7vw,76px);line-height:1.04;margin:14px 0 20px;letter-spacing:-.02em}
+h1 em{color:var(--accent)}
+.lead{font-size:20px;color:var(--muted);max-width:680px;margin:0 0 28px}
+.cta{display:flex;gap:12px;flex-wrap:wrap}
+.cta a{padding:11px 22px;border-radius:999px;font-weight:600;font-size:15px}
+.cta a.p{background:var(--accent);color:#fff}
+.dark .cta a.p{color:#111110}
+.cta a.s{border:1px solid var(--line);color:var(--fg)}
+.cta a:hover{text-decoration:none;opacity:.88}
+.badge{display:inline-block;margin-top:26px;font-size:13px;color:var(--muted);border:1px dashed var(--line);padding:4px 12px;border-radius:999px}
+.demo{margin:30px 0 10px;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:#1e1e2e;box-shadow:0 20px 60px -30px #0008}
+.demo video,.demo img{display:block;width:100%;height:auto}
+.cap{font-size:13px;color:var(--muted);margin:10px 4px 0}
+section{padding:64px 0}
+.num{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--accent);letter-spacing:.1em}
+h2{font-family:'Newsreader',Georgia,serif;font-weight:400;font-size:clamp(30px,4.5vw,44px);margin:6px 0 10px;letter-spacing:-.01em}
+.sub{color:var(--muted);max-width:640px;margin:0 0 30px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:16px}
+.card{border:1px solid var(--line);background:var(--card);border-radius:14px;padding:22px}
+.card h3{margin:0 0 6px;font-size:17px}
+.card p{margin:0;color:var(--muted);font-size:15px}
+.steps{counter-reset:s;list-style:none;padding:0;margin:0;display:grid;gap:14px}
+.steps li{counter-increment:s;display:grid;grid-template-columns:54px 1fr;gap:16px;border:1px solid var(--line);background:var(--card);border-radius:14px;padding:20px 22px}
+.steps li::before{content:counter(s,decimal-leading-zero);font-family:'Newsreader',serif;font-style:italic;font-size:34px;color:var(--accent);line-height:1}
+.steps b{display:block;font-size:17px;margin-bottom:2px}
+.steps span{color:var(--muted);font-size:15px}
+.tag{font-family:'JetBrains Mono',monospace;font-size:12px;background:var(--code);border:1px solid var(--line);border-radius:6px;padding:1px 7px;color:var(--fg)}
+pre{background:var(--code);border:1px solid var(--line);border-radius:12px;padding:18px 20px;overflow:auto;font-family:'JetBrains Mono',monospace;font-size:13.5px;line-height:1.6;margin:0}
+.not li{margin:6px 0;color:var(--muted)}
+footer{border-top:1px solid var(--line);padding:34px 0 50px;color:var(--muted);font-size:14px}
+footer .wrap{display:flex;flex-wrap:wrap;gap:12px 28px;justify-content:space-between}
+[data-l]{display:none}
+html[lang=en] [data-l=en],html[lang=es] [data-l=es]{display:revert}
+html[lang=en] span[data-l=en],html[lang=es] span[data-l=es],html[lang=en] em[data-l=en],html[lang=es] em[data-l=es],html[lang=en] b[data-l=en],html[lang=es] b[data-l=es],html[lang=en] a[data-l=en],html[lang=es] a[data-l=es]{display:inline}
+</style>
+</head>
+<body>
+<header><nav>
+  <a class="logo" href="#top">maestro<span>.</span></a>
+  <a class="l hide-sm" href="#how"><span data-l="en">How it works</span><span data-l="es">Cómo funciona</span></a>
+  <a class="l hide-sm" href="#features"><span data-l="en">Features</span><span data-l="es">Funciones</span></a>
+  <a class="l hide-sm" href="#status"><span data-l="en">Status</span><span data-l="es">Estado</span></a>
+  <a class="l" href="https://github.com/nicodelau/maestro">GitHub</a>
+  <button class="btn" id="lang" aria-label="Language">ES</button>
+  <button class="btn" id="theme" aria-label="Theme">☾</button>
+</nav></header>
+
+<main id="top">
+<div class="wrap">
+  <div class="hero">
+    <div class="eyebrow">pre-alpha · open source · Rust + Ratatui</div>
+    <h1>
+      <span data-l="en">One terminal to <em>conduct</em> your coding agents.</span>
+      <span data-l="es">Una terminal para <em>dirigir</em> a tus agentes de código.</span>
+    </h1>
+    <p class="lead">
+      <span data-l="en">maestro runs Claude Code, agy and (optionally) Grok Build as headless CLIs and drives them through YAML workflows: spec first, tests first, automatic checks, then review. Deterministic steps are plain scripts, so LLM tokens go only where judgment is needed.</span>
+      <span data-l="es">maestro corre Claude Code, agy y (opcional) Grok Build como CLIs headless y los maneja con workflows YAML: primero spec, primero tests, checks automáticos y después review. Los pasos deterministas son scripts, así que los tokens del LLM se gastan solo donde hace falta criterio.</span>
+    </p>
+    <div class="cta">
+      <a class="p" href="https://github.com/nicodelau/maestro"><span data-l="en">View on GitHub</span><span data-l="es">Ver en GitHub</span></a>
+      <a class="s" href="#demo"><span data-l="en">Watch the demo</span><span data-l="es">Ver el demo</span></a>
+    </div>
+    <div class="badge"><span data-l="en">Pre-alpha: it works, it moves fast, expect rough edges.</span><span data-l="es">Pre-alfa: funciona, avanza rápido, esperá bordes ásperos.</span></div>
+
+    <div class="demo" id="demo">
+      <video poster="/assets/poster.png" autoplay muted loop playsinline preload="metadata" aria-label="maestro TUI demo">
+        <source src="/assets/maestro-demo.mp4" type="video/mp4">
+        <img src="/assets/maestro-demo.gif" alt="maestro TUI demo">
+      </video>
+    </div>
+    <p class="cap"><span data-l="en">The TUI in <span class="tag">--demo</span> mode: project tabs, project picker, new-project dialog, request line, log zoom and help. Sample data, no real agents running.</span><span data-l="es">La TUI en modo <span class="tag">--demo</span>: pestañas de proyectos, selector, diálogo de proyecto nuevo, línea de pedido, zoom del log y ayuda. Datos de ejemplo, sin agentes reales.</span></p>
+  </div>
+
+  <section id="how">
+    <div class="num">01 // <span data-l="en">HOW IT WORKS</span><span data-l="es">CÓMO FUNCIONA</span></div>
+    <h2><span data-l="en">Spec → test-first → checks → review</span><span data-l="es">Spec → test-first → checks → review</span></h2>
+    <p class="sub"><span data-l="en">Each request goes through a YAML workflow. Specialized agents handle each role, and you approve the plan from the TUI (or from a phone notification via ntfy) before any code is written.</span><span data-l="es">Cada pedido pasa por un workflow YAML. Agentes especializados cubren cada rol, y vos aprobás el plan desde la TUI (o desde una notificación en el celu con ntfy) antes de que se escriba código.</span></p>
+    <ol class="steps">
+      <li><div><b><span data-l="en">Spec (SDD)</span><span data-l="es">Spec (SDD)</span> <span class="tag">role: spec</span></b><span data-l="en">A spec agent drafts a short plan from your request. You read it and approve or reject it in the TUI. Nothing moves until you say so.</span><span data-l="es">Un agente de spec arma un plan corto a partir de tu pedido. Lo leés y lo aprobás o rechazás en la TUI. Nada avanza hasta que digas que sí.</span></div></li>
+      <li><div><b><span data-l="en">Implementation, test-first (TDD)</span><span data-l="es">Implementación, test-first (TDD)</span> <span class="tag">role: implement</span></b><span data-l="en">A specialized implementation agent works from the approved plan, tests first. Independent subtasks can fan out in parallel across separate git worktrees.</span><span data-l="es">Un agente de implementación especializado trabaja desde el plan aprobado, empezando por los tests. Las subtareas independientes pueden salir en paralelo en git worktrees separados.</span></div></li>
+      <li><div><b><span data-l="en">Automatic checks</span><span data-l="es">Checks automáticos</span> <span class="tag">run: ${check}</span></b><span data-l="en">Your project's own check command (for example <span class="tag">cargo test</span>) runs as a deterministic step, no LLM involved, and workflows can wire a failure into a single bounded retry of the implementation.</span><span data-l="es">El comando de checks de tu proyecto (por ejemplo <span class="tag">cargo test</span>) corre como paso determinista, sin LLM, y los workflows pueden conectar una falla a un único reintento acotado de la implementación.</span></div></li>
+      <li><div><b><span data-l="en">Review</span><span data-l="es">Review</span> <span class="tag">role: review</span></b><span data-l="en">A review agent reads the plan, the handoff and the real git diff, and writes the verdict. Merge and deploy stay with you.</span><span data-l="es">Un agente de review lee el plan, el handoff y el diff real de git, y escribe el veredicto. El merge y el deploy los decidís vos.</span></div></li>
+    </ol>
+    <p class="sub" style="margin-top:22px"><span data-l="en">Workflows are declarative YAML validated against a JSON Schema before anything runs, with per-step token budgets and an allowlist of binaries.</span><span data-l="es">Los workflows son YAML declarativo validado contra un JSON Schema antes de ejecutar nada, con presupuestos de tokens por paso y una allowlist de binarios.</span></p>
+<pre><span style="color:var(--muted)"># workflows/work/ask.yaml (simplified)</span>
+steps:
+  - id: plan        # role: spec      → plan.md
+  - id: approve-plan # human gate      (TUI / ntfy)
+  - id: implement   # role: implement → handoff.md
+  - id: checks      # run: ${check}   (deterministic)
+  - id: diff        # run: git diff HEAD
+  - id: review      # role: review    → review.md</pre>
+  </section>
+
+  <section id="features">
+    <div class="num">02 // <span data-l="en">FEATURES</span><span data-l="es">FUNCIONES</span></div>
+    <h2><span data-l="en">Built for people who live in the terminal</span><span data-l="es">Hecho para quienes viven en la terminal</span></h2>
+    <p class="sub"><span data-l="en">Small surface, strict rules, low token spend.</span><span data-l="es">Superficie chica, reglas estrictas, poco gasto de tokens.</span></p>
+    <div class="grid">
+      <div class="card"><h3><span data-l="en">tmux-like project spaces</span><span data-l="es">Espacios de proyecto tipo tmux</span></h3><p><span data-l="en">One tab per project with its own jobs, approvals and logs. Switch with <span class="tag">Ctrl-a 1..9</span>, fuzzy picker, zoom, and your session is restored.</span><span data-l="es">Una pestaña por proyecto con sus jobs, aprobaciones y logs. Cambiá con <span class="tag">Ctrl-a 1..9</span>, selector difuso, zoom, y la sesión se restaura.</span></p></div>
+      <div class="card"><h3><span data-l="en">Dynamic YAML workflows</span><span data-l="es">Workflows YAML dinámicos</span></h3><p><span data-l="en">Steps are scripts, LLM roles, human approvals or parallel fan-out, with conditions and a single bounded retry. Validate with <span class="tag">maestro validate</span>.</span><span data-l="es">Los pasos son scripts, roles LLM, aprobaciones humanas o fan-out paralelo, con condiciones y un único reintento acotado. Validá con <span class="tag">maestro validate</span>.</span></p></div>
+      <div class="card"><h3><span data-l="en">Specialized agents by role</span><span data-l="es">Agentes especializados por rol</span></h3><p><span data-l="en">Specs and review go to Claude (top model, configurable), implementation to agy, parallel workers to several agy instances. Grok Build is optional / fallback.</span><span data-l="es">Spec y review van a Claude (modelo top, configurable), implementación a agy, workers paralelos a varias instancias de agy. Grok Build es opcional / fallback.</span></p></div>
+      <div class="card"><h3><span data-l="en">Token-frugal by design</span><span data-l="es">Frugal en tokens por diseño</span></h3><p><span data-l="en">Deterministic work never touches an LLM. Judgment steps get explicit token budgets and bounded context, so a run can't quietly burn your quota.</span><span data-l="es">Lo determinista nunca toca un LLM. Los pasos de criterio tienen presupuestos de tokens explícitos y contexto acotado, así una corrida no te quema la cuota sin que te des cuenta.</span></p></div>
+      <div class="card"><h3><span data-l="en">Tickets in, approvals out</span><span data-l="es">Tickets de entrada, aprobaciones de salida</span></h3><p><span data-l="en">A <span class="tag">ticket-to-pr</span> workflow starts from a ticket key. maestro never merges, deploys or edits your tracker without your explicit approval.</span><span data-l="es">Un workflow <span class="tag">ticket-to-pr</span> arranca desde la key de un ticket. maestro nunca hace merge, deploy ni cambios en tu tracker sin tu aprobación explícita.</span></p></div>
+      <div class="card"><h3><span data-l="en">Separate profiles</span><span data-l="es">Perfiles separados</span></h3><p><span data-l="en"><span class="tag">work</span> and <span class="tag">personal</span> profiles keep config, state and allowlists fully apart. Uses your existing CLI subscriptions: no paid API keys, no bypassed permissions.</span><span data-l="es">Los perfiles <span class="tag">work</span> y <span class="tag">personal</span> mantienen config, estado y allowlists totalmente separados. Usa las suscripciones de tus CLIs: sin API keys pagas ni permisos salteados.</span></p></div>
+    </div>
+  </section>
+
+  <section id="try">
+    <div class="num">03 // <span data-l="en">TRY IT</span><span data-l="es">PROBALO</span></div>
+    <h2><span data-l="en">Run the demo in a minute</span><span data-l="es">Corré el demo en un minuto</span></h2>
+    <p class="sub"><span data-l="en">Needs Rust stable. The demo mode uses fake data and launches no external process.</span><span data-l="es">Requiere Rust estable. El modo demo usa datos falsos y no lanza ningún proceso externo.</span></p>
+<pre>git clone https://github.com/nicodelau/maestro
+cd maestro
+cargo run -p maestro-cli -- --profile personal --demo</pre>
+  </section>
+
+  <section id="status">
+    <div class="num">04 // <span data-l="en">STATUS</span><span data-l="es">ESTADO</span></div>
+    <h2>Pre-alpha</h2>
+    <p class="sub"><span data-l="en">maestro is an actively developed personal project. The core (workflow engine, SQLite event store, adapters, TUI, approvals, retry) is in place and tested against recorded fixtures; the real-agent end-to-end flow is still being hardened. Linux only for now. Feedback and issues are welcome.</span><span data-l="es">maestro es un proyecto personal en desarrollo activo. El núcleo (motor de workflows, store de eventos en SQLite, adapters, TUI, aprobaciones, reintentos) está hecho y probado contra fixtures grabados; el flujo end-to-end con agentes reales todavía se está endureciendo. Solo Linux por ahora. Feedback e issues son bienvenidos.</span></p>
+    <div class="cta"><a class="p" href="https://github.com/nicodelau/maestro"><span data-l="en">Star / follow on GitHub</span><span data-l="es">Seguilo en GitHub</span></a><a class="s" href="https://github.com/nicodelau/maestro/issues"><span data-l="en">Open an issue</span><span data-l="es">Abrir un issue</span></a></div>
+  </section>
+</div>
+</main>
+
+<footer><div class="wrap">
+  <span><span data-l="en">Built by</span><span data-l="es">Hecho por</span> <a href="https://nicolas.delauretis.com.ar">Nicolás De Lauretis</a> · Buenos Aires</span>
+  <span><a href="https://github.com/nicodelau/maestro">GitHub</a> · <a href="https://nicolas.delauretis.com.ar">nicolas.delauretis.com.ar</a></span>
+</div></footer>
+
+<script>
+(function(){
+  var h=document.documentElement,lb=document.getElementById('lang'),tb=document.getElementById('theme');
+  function sync(){lb.textContent=h.lang==='es'?'EN':'ES';tb.textContent=h.classList.contains('dark')?'☀':'☾';}
+  lb.onclick=function(){h.lang=h.lang==='es'?'en':'es';try{localStorage.setItem('lang',h.lang)}catch(e){}sync();};
+  tb.onclick=function(){h.classList.toggle('dark');try{localStorage.setItem('theme',h.classList.contains('dark')?'dark':'light')}catch(e){}sync();};
+  sync();
+})();
+</script>
+</body>
+</html>
